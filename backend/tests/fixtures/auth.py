@@ -1,0 +1,225 @@
+import uuid
+
+import pytest
+import pytest_asyncio
+from app.core.security import create_access_token, hash_password
+from app.models.permission import Permission
+from app.models.role import Role
+from app.models.role_permission import RolePermission
+from app.models.tenant import Tenant
+from app.models.ticket import Ticket
+from app.models.user import User
+from app.models.user_role import UserRole
+from sqlalchemy import delete, select
+
+from tests.fixtures.database import TestSessionLocal
+
+TICKET_PERMISSIONS = [
+    ("工单读取", "ticket:read"),
+    ("工单创建", "ticket:create"),
+    ("工单更新", "ticket:update"),
+    ("工单删除", "ticket:delete"),
+]
+
+
+async def get_or_create_permission(db, name: str, code: str) -> Permission:
+    result = await db.execute(select(Permission).where(Permission.code == code))
+    permission = result.scalar_one_or_none()
+
+    if permission is None:
+        permission = Permission(name=name, code=code)
+        db.add(permission)
+        await db.flush()
+
+    return permission
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def test_tenant():
+    """创建独立测试租户，并预置 customer 和 agent 角色。"""
+
+    async with TestSessionLocal() as db:
+        tenant_code = f"pytest-{uuid.uuid4().hex[:12]}"
+
+        tenant = Tenant(
+            name="自动化测试企业",
+            code=tenant_code,
+        )
+        db.add(tenant)
+        await db.flush()
+
+        customer_role = Role(
+            tenant_id=tenant.id,
+            name="客户",
+            code="customer",
+        )
+
+        agent_role = Role(
+            tenant_id=tenant.id,
+            name="客服",
+            code="agent",
+        )
+
+        db.add_all([customer_role, agent_role])
+        await db.flush()
+
+        permissions = {}
+
+        for name, code in TICKET_PERMISSIONS:
+            permissions[code] = await get_or_create_permission(
+                db,
+                name,
+                code,
+            )
+
+        # 客户拥有读取和创建工单权限
+        for code in ["ticket:read", "ticket:create"]:
+            db.add(
+                RolePermission(
+                    role_id=customer_role.id,
+                    permission_id=permissions[code].id,
+                )
+            )
+
+        # 客服拥有全部工单权限
+        for code in [
+            "ticket:read",
+            "ticket:create",
+            "ticket:update",
+            "ticket:delete",
+        ]:
+            db.add(
+                RolePermission(
+                    role_id=agent_role.id,
+                    permission_id=permissions[code].id,
+                )
+            )
+
+        await db.commit()
+
+        tenant_id = tenant.id
+        customer_role_id = customer_role.id
+        agent_role_id = agent_role.id
+
+    yield {
+        "id": tenant_id,
+        "code": tenant_code,
+        "customer_role_id": customer_role_id,
+        "agent_role_id": agent_role_id,
+    }
+
+    async with TestSessionLocal() as db:
+        # 清理顺序按照外键依赖关系进行
+        # 1. 工单
+        await db.execute(delete(Ticket).where(Ticket.tenant_id == tenant_id))
+
+        # 2. 角色权限关联
+        await db.execute(
+            delete(RolePermission).where(
+                RolePermission.role_id.in_([customer_role_id, agent_role_id])
+            )
+        )
+
+        # 3. 用户角色关联
+        await db.execute(delete(UserRole).where(UserRole.tenant_id == tenant_id))
+
+        # 4. 用户
+        await db.execute(delete(User).where(User.tenant_id == tenant_id))
+
+        # 5. 角色
+        await db.execute(delete(Role).where(Role.tenant_id == tenant_id))
+
+        # 6. 租户
+        tenant = await db.get(Tenant, tenant_id)
+        if tenant is not None:
+            await db.delete(tenant)
+
+        await db.commit()
+
+
+async def create_test_user(
+    tenant_id,
+    tenant_code,
+    role_id,
+    username: str,
+    email: str,
+):
+    """创建测试用户，并绑定指定角色。"""
+
+    async with TestSessionLocal() as db:
+        user = User(
+            tenant_id=tenant_id,
+            username=username,
+            email=email,
+            password=hash_password("TestPassword123"),
+            is_active=True,
+        )
+
+        db.add(user)
+        await db.flush()
+
+        db.add(
+            UserRole(
+                tenant_id=tenant_id,
+                user_id=user.id,
+                role_id=role_id,
+            )
+        )
+
+        await db.commit()
+
+        user_id = user.id
+
+    return {
+        "id": user_id,
+        "tenant_id": tenant_id,
+        "tenant_code": tenant_code,
+        "username": username,
+        "email": email,
+    }
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def test_user(test_tenant):
+    """创建客户测试用户。"""
+
+    return await create_test_user(
+        tenant_id=test_tenant["id"],
+        tenant_code=test_tenant["code"],
+        role_id=test_tenant["customer_role_id"],
+        username="pytest_customer",
+        email="pytest_customer@example.com",
+    )
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def test_agent(test_tenant):
+    """创建客服测试用户。"""
+
+    return await create_test_user(
+        tenant_id=test_tenant["id"],
+        tenant_code=test_tenant["code"],
+        role_id=test_tenant["agent_role_id"],
+        username="pytest_agent",
+        email="pytest_agent@example.com",
+    )
+
+
+@pytest.fixture
+def test_token(test_user):
+    """生成客户 JWT。"""
+
+    return create_access_token(
+        user_id=str(test_user["id"]),
+        tenant_id=str(test_user["tenant_id"]),
+    )
+
+
+@pytest.fixture
+def agent_token(test_agent):
+    """生成客服 JWT。"""
+
+    return create_access_token(
+        user_id=str(test_agent["id"]),
+        tenant_id=str(test_agent["tenant_id"]),
+    )

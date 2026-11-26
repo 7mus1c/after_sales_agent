@@ -1,0 +1,60 @@
+services:
+  postgres:
+    # 选用预装 pgvector 的 PostgreSQL 17 镜像：
+    # 后续做 RAG 向量检索时无需更换数据库镜像，直接用 CREATE EXTENSION vector 即可
+    image: pgvector/pgvector:pg17
+
+    # 容器异常退出时自动重启（手动 stop 除外），保证数据库服务长期可用
+    restart: unless-stopped
+
+    # 通过 .env 注入初始化参数，避免把账号密码写死在配置文件里
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB} # 首次启动时自动创建的数据库名
+      POSTGRES_USER: ${POSTGRES_USER} # 数据库用户名
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD} # 用户密码
+
+    # 只绑定到宿主机回环地址，外部网络无法直接访问数据库，降低暴露风险
+    # 宿主机端口由 .env 的 POSTGRES_PORT 决定，容器内固定 5432
+    # 本机IP:本机端口:容器端口
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+
+    # 它让数据库数据保存在 Docker Volume 中，而不是只存在容器内部。
+    # 即使删除并重新创建 PostgreSQL 容器，数据也不会因为容器删除而自动消
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    # 定期检查 PostgreSQL 是否真正可以接受连接，而不只是容器进程已经启动。
+    healthcheck:
+      test:
+        - CMD-SHELL
+        # pg_isready 检测数据库是否接受连接；用变量而非硬编码账号库名
+        - pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}
+      interval: 5s # 每 5 秒检查一次
+      timeout: 5s # 单次检查超时 5 秒
+      retries: 5 # 连续 5 次失败才判定为 unhealthy，约 25 秒后触发
+
+  redis:
+    image: redis:8
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:6379:6379"
+    
+    # 开启 AOF（append-only file）持久化：
+    # 每次写命令都落盘，容器重启后数据不丢，代价是少量写入性能损耗
+    command: redis-server --appendonly yes
+
+    volumes:
+      - redis_data:/data
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+# 顶层声明命名卷，由 Docker 管理生命周期，不会随容器删除而消失
+volumes:
+  postgres_data:
+  redis_data:
