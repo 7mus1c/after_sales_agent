@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     # JWT 访问令牌过期时间（分钟）
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
 
+    # DeepSeek API 密钥
+    DEEPSEEK_API_KEY: str
+    # DeepSeek 模型
+    DEEPSEEK_MODEL: str = "deepseek-flash"
+
     model_config = SettingsConfigDict(
         # 从项目根目录的 .env 文件读取配置
         env_file="../.env",

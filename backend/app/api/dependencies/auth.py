@@ -6,23 +6,21 @@ from app.core.security import decode_access_token
 from app.models.tenant import Tenant
 from app.models.user import User
 from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 
-# OAuth2PasswordBearer: 负责提取 Bearer Token。
-# oauth2_scheme: 后续作为 FastAPI Depends 依赖使用。
-oauth2_scheme = OAuth2PasswordBearer(
-    # 告诉 Swagger 登录接口在哪里。
-    tokenUrl="/api/v1/auth/login",
-)
+# HTTPBearer: 负责提取 Bearer Token。
+bearer_scheme = HTTPBearer()
 
 
 async def get_current_user(
     db: DBSession,
-    token: str = Depends(oauth2_scheme),
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer_scheme)],
 ):
     """验证 JWT 并获取当前登录用户。"""
+
     # 1. 验证 JWT 签名、有效期和必要字段
+    token = credentials.credentials
     payload = decode_access_token(token)
 
     if payload is None:
