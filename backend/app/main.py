@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from sqlalchemy import select
 
@@ -9,6 +10,8 @@ from app.api.deps import DBSession
 from app.api.v1 import api_router
 from app.models.tenant import Tenant
 from app.services.tenant_service import get_tenant_by_code
+
+load_dotenv()
 
 
 @asynccontextmanager

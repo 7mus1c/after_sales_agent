@@ -1,4 +1,5 @@
 # BaseSettings 配置模型基类 SettingsConfigDict 配置行为字典
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,8 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str
     # DeepSeek 模型
     DEEPSEEK_MODEL: str = "deepseek-flash"
+
+    AGENT_RUN_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
 
     model_config = SettingsConfigDict(
         # 从项目根目录的 .env 文件读取配置

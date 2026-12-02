@@ -1,0 +1,9 @@
+.chat-panel { max-width: 920px; overflow: hidden; }
+.chat-history { min-height: 240px; max-height: 62vh; overflow: auto; padding: clamp(14px, 4vw, 25px); display: grid; align-content: start; gap: 16px; }
+.chat-turn { display: grid; justify-items: start; gap: 9px; }
+.bubble { max-width: 90%; padding: 9px 13px; border-radius: 10px; background: #f0f3ee; }
+.user-bubble { justify-self: end; background: #dfeee2; }
+.bubble.failed { background: #fdf0ef; color: #842424; }
+.message-label { display: block; color: var(--muted); font-size: .81rem; font-weight: 650; }
+.composer { display: grid; gap: 9px; padding: 16px; border-top: 1px solid var(--line); }
+.composer button { justify-self: end; min-width: 82px; }

@@ -160,6 +160,7 @@ async def get_ticket_tool(
                 ticket_id=ticket_id,
                 requester_id=context.user_id,
             )
+            context.ticket_ids.add(ticket.id)
 
             return {
                 "success": True,
@@ -259,7 +260,9 @@ async def create_ticket_tool(
                 tenant_id=context.tenant_id,
                 customer_id=context.user_id,
                 data=ticket_data,
+                commit=context.commit_ticket_writes,
             )
+            context.ticket_ids.add(ticket.id)
 
             return {
                 "success": True,
@@ -307,7 +310,9 @@ async def update_ticket_tool(
                 ticket_id=ticket_id,
                 data=update_data,
                 requester_id=context.user_id,
+                commit=context.commit_ticket_writes,
             )
+            context.ticket_ids.add(ticket.id)
 
             return {
                 "success": True,
@@ -351,7 +356,9 @@ async def change_ticket_status_tool(
                 ticket_id=ticket_id,
                 new_status=new_status,
                 requester_id=context.user_id,
+                commit=context.commit_ticket_writes,
             )
+            context.ticket_ids.add(ticket.id)
 
             return {
                 "success": True,

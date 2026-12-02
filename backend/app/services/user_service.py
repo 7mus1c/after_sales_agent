@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -5,6 +7,23 @@ from app.core.security import hash_password, verify_password
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.schemas.user import UserLoginRequest, UserRegisterRequest
+
+
+async def get_active_user(
+    db: AsyncSession, user_id: UUID, tenant_id: UUID
+) -> User | None:
+    """按 ID 查找指定租户中的用户，只有用户和租户都启用时才返回。"""
+
+    return await db.scalar(
+        select(User)
+        .join(Tenant, User.tenant_id == Tenant.id)
+        .where(
+            User.id == user_id,
+            User.tenant_id == tenant_id,
+            User.is_active.is_(True),
+            Tenant.is_active.is_(True),
+        )
+    )
 
 
 async def register_user(db: AsyncSession, data: UserRegisterRequest) -> User:

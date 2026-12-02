@@ -1,0 +1,8 @@
+.login-layout { display: grid; place-items: center; min-height: 100vh; padding: 24px; }
+.login-card {
+  width: min(100%, 440px); padding: clamp(24px, 6vw, 42px); background: white;
+  border: 1px solid var(--line); border-radius: 17px; box-shadow: 0 12px 44px #3048330c;
+}
+.login-card .brand { margin-bottom: 32px; }
+.login-card h1 { margin-bottom: 8px; }
+.login-card .form { margin-top: 23px; }

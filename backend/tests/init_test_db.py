@@ -5,11 +5,14 @@
 
 import asyncio
 
+from sqlalchemy.ext.asyncio import create_async_engine
+
+import app.models  # noqa: F401
+
 # settings: 读取 .env 里的数据库连接配置（含 TEST_DATABASE_URL）
 # Base: 所有 ORM 模型的声明基类，其 metadata 收集了全部表结构
 from app.core.config import settings
 from app.db.base import Base
-from sqlalchemy.ext.asyncio import create_async_engine
 
 
 async def main():

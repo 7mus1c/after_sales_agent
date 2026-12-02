@@ -31,11 +31,11 @@ def build_ticket_agent_graph(model):
     # LangChain：绑定工具
     model_with_tools = model.bind_tools(TICKET_TOOLS)
 
-    # LangChain：构建 Prompt
+    # LangChain：构建 Prompt 定义聊天模型的消息模板
     prompt = ChatPromptTemplate.from_messages(
         [
             ("system", SYSTEM_PROMPT),
-            # 包含用户请求和历史消息 动态消息历史记录
+            # 包含用户请求和历史消息 需要将动态消息历史记录加入 Prompt。
             MessagesPlaceholder(variable_name="messages"),
         ]
     )

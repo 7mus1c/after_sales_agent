@@ -18,11 +18,32 @@ ALLOWED_STATUS_TRANSITIONS = {
 }
 
 
+async def _save_ticket(db: AsyncSession, ticket: Ticket, *, commit: bool) -> Ticket:
+    """写入工单并重新读取数据库生成的字段。
+
+    commit=False 时，flush 会把 SQL 发给数据库，事务仍由调用方管理。
+    Worker 用这个模式把工单变更和 Run 成功状态一起提交。
+    """
+
+    try:
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+        await db.refresh(ticket)
+        return ticket
+    except Exception:
+        await db.rollback()
+        raise
+
+
 async def create_ticket(
     db: AsyncSession,
     tenant_id: UUID,
     customer_id: UUID,
     data: TicketCreate,
+    *,
+    commit: bool = True,
 ) -> Ticket:
     """创建工单。"""
 
@@ -34,16 +55,8 @@ async def create_ticket(
         priority=data.priority,
     )
 
-    try:
-        db.add(ticket)
-        # commit 提交事务；refresh 让 ORM 对象拿到数据库生成的字段（id、created_at 等）
-        await db.commit()
-        await db.refresh(ticket)
-        return ticket
-    except Exception:
-        # 任何异常都回滚事务，避免半成品数据留在会话中，然后原样抛出给上层处理
-        await db.rollback()
-        raise
+    db.add(ticket)
+    return await _save_ticket(db, ticket, commit=commit)
 
 
 async def get_ticket(
@@ -146,6 +159,8 @@ async def update_ticket(
     ticket_id: UUID,
     data: TicketUpdate,
     requester_id: UUID,
+    *,
+    commit: bool = True,
 ) -> Ticket:
     """更新工单基本信息，仅允许工单处理人员操作。"""
 
@@ -177,13 +192,7 @@ async def update_ticket(
     for field, value in update_data.items():
         setattr(ticket, field, value)
 
-    try:
-        await db.commit()
-        await db.refresh(ticket)
-        return ticket
-    except Exception:
-        await db.rollback()
-        raise
+    return await _save_ticket(db, ticket, commit=commit)
 
 
 async def assign_ticket(
@@ -277,6 +286,8 @@ async def change_ticket_status(
     ticket_id: UUID,
     new_status: str,
     requester_id: UUID,
+    *,
+    commit: bool = True,
 ) -> Ticket:
     """按照状态机规则变更工单状态。"""
 
@@ -303,13 +314,7 @@ async def change_ticket_status(
 
     ticket.status = new_status
 
-    try:
-        await db.commit()
-        await db.refresh(ticket)
-        return ticket
-    except Exception:
-        await db.rollback()
-        raise
+    return await _save_ticket(db, ticket, commit=commit)
 
 
 async def _is_staff_member(

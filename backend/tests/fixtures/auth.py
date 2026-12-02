@@ -2,7 +2,10 @@ import uuid
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import delete, select
+
 from app.core.security import create_access_token, hash_password
+from app.models.agent_run import AgentRun
 from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
@@ -10,8 +13,6 @@ from app.models.tenant import Tenant
 from app.models.ticket import Ticket
 from app.models.user import User
 from app.models.user_role import UserRole
-from sqlalchemy import delete, select
-
 from tests.fixtures.database import TestSessionLocal
 
 TICKET_PERMISSIONS = [
@@ -110,6 +111,8 @@ async def test_tenant():
 
     async with TestSessionLocal() as db:
         # 清理顺序按照外键依赖关系进行
+        await db.execute(delete(AgentRun).where(AgentRun.tenant_id == tenant_id))
+
         # 1. 工单
         await db.execute(delete(Ticket).where(Ticket.tenant_id == tenant_id))
 

@@ -1,13 +1,13 @@
 from typing import Annotated
 from uuid import UUID
 
-from app.api.deps import DBSession
-from app.core.security import decode_access_token
-from app.models.tenant import Tenant
-from app.models.user import User
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+
+from app.api.deps import DBSession
+from app.core.security import decode_access_token
+from app.models.user import User
+from app.services.user_service import get_active_user
 
 # HTTPBearer: 负责提取 Bearer Token。
 bearer_scheme = HTTPBearer()
@@ -42,22 +42,7 @@ async def get_current_user(
         )
 
     # 3. 查询用户，同时检查所属租户是否启用
-    statement = (
-        select(User)
-        .join(
-            Tenant,
-            User.tenant_id == Tenant.id,
-        )
-        .where(
-            User.id == user_id,
-            User.tenant_id == tenant_id,
-            User.is_active.is_(True),
-            Tenant.is_active.is_(True),
-        )
-    )
-
-    result = await db.execute(statement)
-    user = result.scalar_one_or_none()
+    user = await get_active_user(db, user_id, tenant_id)
 
     # 4. 用户不存在、已停用或租户已停用
     if user is None:

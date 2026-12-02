@@ -1,0 +1,23 @@
+.workspace { display: grid; grid-template-columns: 222px minmax(0, 1fr); min-height: 100vh; }
+.sidebar {
+  display: flex; flex-direction: column; gap: 40px; padding: 30px 16px;
+  background: #eff3ec; border-right: 1px solid var(--line);
+}
+.sidebar .brand { padding: 0 8px; }
+.sidebar nav { display: grid; gap: 6px; }
+.sidebar nav a {
+  padding: 10px 12px; border-radius: 8px; color: var(--muted);
+  font-weight: 600; text-decoration: none;
+}
+.sidebar nav a:hover, .sidebar nav a[aria-current] { color: var(--green); background: #dfebdf; }
+.sidebar .logout { align-self: flex-start; margin-top: auto; background: transparent; }
+.content { width: 100%; max-width: 1400px; margin: 0 auto; padding: 48px clamp(24px, 5vw, 76px); }
+
+@media (max-width: 740px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 13px 16px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .sidebar .brand { padding: 0; }
+  .sidebar nav { grid-row: 2; grid-column: 1 / -1; display: flex; flex-wrap: wrap; }
+  .sidebar .logout { grid-row: 1; grid-column: 2; margin-top: 0; }
+  .content { padding: 25px 16px; }
+}
