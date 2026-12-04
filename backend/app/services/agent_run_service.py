@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent_run import AgentRun, AgentRunStatus
+from app.services.run_event_service import record_status_event
 
 RUN_PERMISSION = "ticket:read"
 MAX_ATTEMPTS = 3
@@ -111,6 +112,8 @@ async def cancel_run(
     if run.status not in (AgentRunStatus.QUEUED, AgentRunStatus.RUNNING):
         raise RunConflict("只有排队中或执行中的 Run 可以取消。")
 
+    # 记录取消时间，更新状态为已取消。
+    # 并清除截止时间，因为取消后没有截止时间了。
     finished_at = await db.scalar(select(func.clock_timestamp()))
     run.status = AgentRunStatus.CANCELLED
     run.finished_at = finished_at
@@ -213,6 +216,11 @@ async def complete_run(
         )
         .returning(AgentRun.id)
     )
+    if completed_id is not None:
+        # 状态确实变成了 completed，才留下这条事件。它和结果在同一个事务里。
+        await record_status_event(
+            db, run.id, status=AgentRunStatus.COMPLETED, attempt=run.attempt
+        )
     return completed_id is not None
 
 
@@ -236,6 +244,11 @@ async def fail_run(db: AsyncSession, run: AgentRun, error: str) -> bool:
         .values(**_failed_values(error))
         .returning(AgentRun.id)
     )
+    if failed_id is not None:
+        # 失败原因写进事件后，不会被之后的重试清空，事后仍能查到。
+        await record_status_event(
+            db, run.id, status=AgentRunStatus.FAILED, attempt=run.attempt, error=error
+        )
     return failed_id is not None
 
 

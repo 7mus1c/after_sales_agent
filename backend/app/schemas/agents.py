@@ -4,6 +4,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.agent_run import AgentRunStatus
+from app.models.run_event import RunEventType
 
 
 class AgentChatRequest(BaseModel):
@@ -52,3 +53,16 @@ class AgentRunRetryRequest(BaseModel):
     """指定要重试的失败尝试，避免旧请求误触发新一轮重试。"""
 
     attempt: int = Field(ge=1, description="要重试的失败尝试编号")
+
+
+class RunEventResponse(BaseModel):
+    """一条状态变更事件。历史查询和之后的 SSE 推送共用这个结构。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    seq: int = Field(description="Run 内的序号，从 1 开始递增")
+    event_type: RunEventType
+    status: AgentRunStatus
+    attempt: int = Field(description="事件所属的执行尝试编号")
+    error: str | None = Field(description="失败原因，只有 failed 事件有值")
+    created_at: datetime

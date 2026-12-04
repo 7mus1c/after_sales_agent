@@ -14,8 +14,9 @@ from app.schemas.agents import (
     AgentRunResponse,
     AgentRunRetryRequest,
     AgentRunSummary,
+    RunEventResponse,
 )
-from app.services import agent_run_service
+from app.services import agent_run_service, run_event_service
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 
 router = APIRouter(
@@ -122,6 +123,23 @@ async def get_agent_run(run_id: UUID, db: DBSession, current_user: CurrentUser):
         db, current_user.tenant_id, current_user.id, run_id
     )
     return _require_run(run)
+
+
+@runs_router.get("/{run_id}/events", response_model=list[RunEventResponse])
+async def list_agent_run_events(
+    run_id: UUID,
+    db: DBSession,
+    current_user: CurrentUser,
+    after_seq: Annotated[int, Query(ge=0)] = 0,
+):
+    """按序号升序返回本人 Run 的状态事件，after_seq 指定从第几条之后接着取。"""
+
+    # 先按租户和发起人确认这条 Run 归当前用户，再读它的事件。
+    run = await agent_run_service.get_run(
+        db, current_user.tenant_id, current_user.id, run_id
+    )
+    _require_run(run)
+    return await run_event_service.list_run_events(db, run_id, after_seq)
 
 
 @runs_router.post("/{run_id}/cancel", response_model=AgentRunResponse)
