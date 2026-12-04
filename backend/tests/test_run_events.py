@@ -349,34 +349,63 @@ async def test_expire_records_failed_event_for_each_run(client, test_token):
 
 
 async def test_concurrent_expire_scans_do_not_duplicate_events(client, test_token):
-    """两个 Worker 同时扫描超时任务：每条 Run 只有一个 failed 事件。"""
+    """确定性验证 SKIP LOCKED：一条 Run 被锁住时，扫描跳过它并处理其余 Run。"""
 
     run_ids = [await _submit(client, test_token, f"扫描-{index}") for index in range(2)]
+    locked_id = UUID(run_ids[0])
+    unlocked_id = UUID(run_ids[1])
     await _claim()
     await _claim()
     async with TestSessionLocal.begin() as db:
         await db.execute(
             update(AgentRun)
-            .where(AgentRun.id.in_([UUID(run_id) for run_id in run_ids]))
+            .where(AgentRun.id.in_([locked_id, unlocked_id]))
             .values(deadline_at=func.now())
         )
 
-    started = asyncio.Event()
-    arrived = 0
+    # 事务 A：独立会话显式锁定第一条 Run，持有到事务 B 完成以后。
+    session_a = TestSessionLocal()
+    try:
+        locked = await session_a.scalar(
+            select(AgentRun.id).where(AgentRun.id == locked_id).with_for_update()
+        )
+        assert locked == locked_id
 
-    async def scan():
-        nonlocal arrived
-        arrived += 1
-        if arrived == 2:
-            started.set()
-        await started.wait()
-        async with TestSessionLocal.begin() as db:
-            await agent_run_service.expire_runs(db)
+        # 事务 B：独立会话扫描。若用普通 FOR UPDATE 会一直阻塞在 A 的行锁上；
+        # SKIP LOCKED 则跳过它，只处理未锁定的那条。
+        async with TestSessionLocal() as db_b:
+            async with db_b.begin():
+                await asyncio.wait_for(
+                    agent_run_service.expire_runs(db_b), timeout=5
+                )
 
-    await asyncio.gather(scan(), scan())
+        # B 已提交而 A 仍持锁：被锁的 Run 仍是 running，另一条已经 failed。
+        async with TestSessionLocal() as db_check:
+            rows = (
+                await db_check.execute(
+                    select(AgentRun.id, AgentRun.status).where(
+                        AgentRun.id.in_([locked_id, unlocked_id])
+                    )
+                )
+            ).all()
+        statuses = {row.id: row.status for row in rows}
+        assert statuses[locked_id] == AgentRunStatus.RUNNING
+        assert statuses[unlocked_id] == AgentRunStatus.FAILED
 
+        # A 没有修改数据，提交即释放行锁。
+        await session_a.commit()
+    finally:
+        await session_a.close()
+
+    # 锁释放后再扫描一次，处理此前被跳过的那条 Run。
+    async with TestSessionLocal.begin() as db:
+        await agent_run_service.expire_runs(db)
+
+    # 两条 Run 各自只有一条 failed 事件，序号连续、attempt 与错误原因正确。
     for run_id in run_ids:
-        assert _timeline(await _events(client, test_token, run_id)) == [
+        events = await _events(client, test_token, run_id)
+        assert len(events) == 3
+        assert _timeline(events) == [
             (1, "queued", 0, None),
             (2, "running", 1, None),
             (3, "failed", 1, agent_run_service.TIMEOUT_ERROR),
