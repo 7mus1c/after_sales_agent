@@ -14,7 +14,8 @@ from app.models import (
     User,
     UserRole,
 )
-from app.services import agent_run_service
+from app.models.agent_run import AgentRunStatus
+from app.services import agent_run_service, run_event_service
 from app.workers import agent_runs
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
@@ -281,6 +282,16 @@ async def test_restarted_worker_expires_abandoned_attempt(client, test_token):
     assert detail["status"] == "failed"
     assert detail["error"] == agent_run_service.TIMEOUT_ERROR
     async with TestSessionLocal.begin() as db:
+        events = await run_event_service.list_run_events(db, run_id)
+    assert [(e.seq, e.status, e.attempt, e.error) for e in events] == [
+        (1, AgentRunStatus.QUEUED, 0, None),
+        (2, AgentRunStatus.RUNNING, 1, None),
+        (3, AgentRunStatus.FAILED, 1, agent_run_service.TIMEOUT_ERROR),
+    ]
+    async with TestSessionLocal.begin() as db:
         assert not await agent_run_service.complete_run(
             db, abandoned, result="过期结果", ticket_id=None
         )
+    async with TestSessionLocal.begin() as db:
+        events = await run_event_service.list_run_events(db, run_id)
+    assert all(e.status != AgentRunStatus.COMPLETED for e in events)

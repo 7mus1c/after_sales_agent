@@ -1,10 +1,11 @@
-"""验证 Run 写回结果时留下可查询的状态事件。"""
+"""验证 Run 的每次状态变化都会留下可查询的事件。"""
 
 import asyncio
+from uuid import UUID
 
 import pytest
 from langchain_core.messages import AIMessage
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
@@ -81,9 +82,14 @@ async def test_failed_attempt_survives_retry(client, test_token):
     await agent_runs.execute_run(build_ticket_agent_graph(failing), run, 30)
 
     events = await _events(client, test_token, run_id)
-    assert _timeline(events) == [(1, "failed", 1, MODEL_UNAVAILABLE)]
-    assert events[0]["event_type"] == "status_changed"
-    assert events[0]["created_at"]
+    # 创建、领取、失败各有自己的事件，失败原因落在 attempt 1 上。
+    assert _timeline(events) == [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+        (3, "failed", 1, MODEL_UNAVAILABLE),
+    ]
+    assert events[-1]["event_type"] == "status_changed"
+    assert events[-1]["created_at"]
 
     retry = await client.post(
         f"{RUNS_URL}/{run_id}/retry",
@@ -94,7 +100,10 @@ async def test_failed_attempt_survives_retry(client, test_token):
     # agent_runs.error 已被重试清空，事件里仍留着第一次的原因。
     assert (await _detail(client, test_token, run_id))["error"] is None
     assert _timeline(await _events(client, test_token, run_id)) == [
-        (1, "failed", 1, MODEL_UNAVAILABLE)
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+        (3, "failed", 1, MODEL_UNAVAILABLE),
+        (4, "queued", 1, None),
     ]
 
     retried = await _claim()
@@ -104,12 +113,16 @@ async def test_failed_attempt_survives_retry(client, test_token):
 
     events = await _events(client, test_token, run_id)
     assert _timeline(events) == [
-        (1, "failed", 1, MODEL_UNAVAILABLE),
-        (2, "completed", 2, None),
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+        (3, "failed", 1, MODEL_UNAVAILABLE),
+        (4, "queued", 1, None),
+        (5, "running", 2, None),
+        (6, "completed", 2, None),
     ]
     # after_seq 从指定序号之后接着取，供之后的断线补齐使用。
-    assert await _events(client, test_token, run_id, after_seq=1) == [events[1]]
-    assert await _events(client, test_token, run_id, after_seq=2) == []
+    assert await _events(client, test_token, run_id, after_seq=5) == [events[5]]
+    assert await _events(client, test_token, run_id, after_seq=6) == []
 
 
 async def test_events_are_visible_only_to_the_owner(client, test_token, test_agent):
@@ -121,7 +134,25 @@ async def test_events_are_visible_only_to_the_owner(client, test_token, test_age
     assert (
         await client.get(url, headers=_auth(_token_for(test_agent)))
     ).status_code == 404
-    assert await _events(client, test_token, run_id) == []
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None)
+    ]
+
+
+async def test_cancel_records_event_once(client, test_token):
+    """取消留下 cancelled 事件，重复取消不会追加第二条。"""
+
+    run_id = await _submit(client, test_token)
+    for _ in range(2):
+        response = await client.post(
+            f"{RUNS_URL}/{run_id}/cancel", headers=_auth(test_token)
+        )
+        assert response.status_code == 200
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None),
+        (2, "cancelled", 0, None),
+    ]
+    assert await _claim() is None
 
 
 async def test_stale_write_back_records_no_event(client, test_token):
@@ -139,21 +170,36 @@ async def test_stale_write_back_records_no_event(client, test_token):
             db, run, result="过期结果", ticket_id=None
         )
     events = await _events(client, test_token, run_id)
-    assert [event for event in events if event["status"] == "completed"] == []
+    # 取消本身有事件，旧 Worker 的写回没有产生虚假的 completed 事件。
+    assert _timeline(events) == [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+        (3, "cancelled", 1, None),
+    ]
 
 
 async def test_rolled_back_write_back_leaves_no_event(client, test_token):
-    """写回事务回滚时，状态和事件一起消失，不会出现有事件没状态。"""
+    """回滚写回事务时，本次的 completed 事件随状态消失，已提交的事件保留。"""
 
     run_id = await _submit(client, test_token)
     run = await _claim()
+    committed = await _events(client, test_token, run_id)
+    assert _timeline(committed) == [(1, "queued", 0, None), (2, "running", 1, None)]
 
     async def write_back_then_fail(db: AsyncSession):
         assert await agent_run_service.complete_run(
             db, run, result="不会生效的结果", ticket_id=None
         )
-        # 事务内事件已经写入，回滚后它应当随状态一起消失。
-        assert len(await run_event_service.list_run_events(db, run_id)) == 1
+        # 事务内 completed 事件已经写入，回滚后它应当随状态一起消失。
+        statuses = [
+            event.status
+            for event in await run_event_service.list_run_events(db, run_id)
+        ]
+        assert statuses == [
+            AgentRunStatus.QUEUED,
+            AgentRunStatus.RUNNING,
+            AgentRunStatus.COMPLETED,
+        ]
         raise RuntimeError("synthetic failure before commit")
 
     with pytest.raises(RuntimeError, match="synthetic failure before commit"):
@@ -162,34 +208,176 @@ async def test_rolled_back_write_back_leaves_no_event(client, test_token):
 
     detail = await _detail(client, test_token, run_id)
     assert detail["status"] == "running" and detail["result"] is None
-    assert await _events(client, test_token, run_id) == []
+    # 之前已提交的 queued / running 两条事件仍然保留。
+    assert await _events(client, test_token, run_id) == committed
 
 
 async def test_concurrent_writers_get_distinct_sequence_numbers(client, test_token):
-    """多个写入方同时给同一条 Run 记事件时，先锁行再取号，序号不会重复。"""
+    """独立会话真实并发写同一 Run：序号唯一、事件数量正确、没有丢失。"""
 
     run_id = await _submit(client, test_token)
-
-    async def writer(status):
-        async with TestSessionLocal.begin() as db:
-            # 与 cancel_run、retry_run 相同：先锁住 Run 行，提交时才释放。
-            await db.scalar(
-                select(AgentRun).where(AgentRun.id == run_id).with_for_update()
-            )
-            await run_event_service.record_status_event(
-                db, run_id, status=status, attempt=0
-            )
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None)
+    ]
 
     statuses = [
         AgentRunStatus.RUNNING,
         AgentRunStatus.CANCELLED,
         AgentRunStatus.COMPLETED,
     ]
+    # 每个写入方用自己的会话和真实事务；屏障让它们同时抢同一行的锁。
+    sessions = [TestSessionLocal() for _ in statuses]
+    assert len({id(session) for session in sessions}) == len(statuses)
+    started = asyncio.Event()
+    arrived = 0
+
+    async def writer(db: AsyncSession, status: AgentRunStatus):
+        nonlocal arrived
+        async with db:
+            async with db.begin():
+                arrived += 1
+                if arrived == len(statuses):
+                    started.set()
+                await started.wait()
+                locked = await db.scalar(
+                    select(AgentRun.id)
+                    .where(AgentRun.id == UUID(run_id))
+                    .with_for_update()
+                )
+                assert locked == UUID(run_id)
+                await run_event_service.record_status_event(
+                    db, UUID(run_id), status=status, attempt=0
+                )
+
     # 谁先拿到锁不确定，所以只断言序号集合和状态集合，不断言顺序。
-    await asyncio.gather(*(writer(status) for status in statuses))
+    await asyncio.gather(
+        *(writer(db, status) for db, status in zip(sessions, statuses))
+    )
 
     events = await _events(client, test_token, run_id)
-    assert sorted(event["seq"] for event in events) == [1, 2, 3]
+    assert len(events) == len(statuses) + 1
+    assert sorted(event["seq"] for event in events) == list(range(1, len(statuses) + 2))
     assert sorted(event["status"] for event in events) == sorted(
-        status.value for status in statuses
+        ["queued", *(status.value for status in statuses)]
     )
+
+
+async def test_concurrent_cancel_and_complete_leave_one_event(client, test_token):
+    """取消和完成真并发争用同一行时只有一条生效，不产生虚假事件。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+    ]
+
+    started = asyncio.Event()
+    arrived = 0
+
+    async def cancel_via_api():
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            started.set()
+        await started.wait()
+        return await client.post(
+            f"{RUNS_URL}/{run_id}/cancel", headers=_auth(test_token)
+        )
+
+    async def complete_via_db():
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            started.set()
+        await started.wait()
+        async with TestSessionLocal.begin() as db:
+            return await agent_run_service.complete_run(
+                db, run, result="争用结果", ticket_id=None
+            )
+
+    cancelled, completed = await asyncio.gather(cancel_via_api(), complete_via_db())
+    events = await _events(client, test_token, run_id)
+    assert len(events) == 3
+    assert sorted(event["seq"] for event in events) == [1, 2, 3]
+
+    if cancelled.status_code == 200:
+        assert completed is False
+        assert _timeline(events)[-1] == (3, "cancelled", 1, None)
+        assert (await _detail(client, test_token, run_id))["status"] == "cancelled"
+    else:
+        assert cancelled.status_code == 409
+        assert completed is True
+        assert _timeline(events)[-1] == (3, "completed", 1, None)
+        assert (await _detail(client, test_token, run_id))["status"] == "completed"
+
+
+async def test_expire_records_failed_event_for_each_run(client, test_token):
+    """多条 Run 同时超时：每条都有自己的 failed 事件，且旧 Worker 无法再写回。"""
+
+    first_id = await _submit(client, test_token, "第一条")
+    second_id = await _submit(client, test_token, "第二条")
+    first = await _claim()
+    second = await _claim()
+
+    async with TestSessionLocal.begin() as db:
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id.in_([UUID(first_id), UUID(second_id)]))
+            .values(deadline_at=func.now())
+        )
+        await agent_run_service.expire_runs(db)
+
+    expected = [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+        (3, "failed", 1, agent_run_service.TIMEOUT_ERROR),
+    ]
+    assert first.id != second.id
+    for run_id in (first_id, second_id):
+        assert _timeline(await _events(client, test_token, run_id)) == expected
+
+    # 超时的尝试已失去写回资格，不会产生 completed 事件。
+    async with TestSessionLocal.begin() as db:
+        assert not await agent_run_service.complete_run(
+            db, first, result="过期结果", ticket_id=None
+        )
+    assert not any(
+        event["status"] == "completed"
+        for event in await _events(client, test_token, first_id)
+    )
+
+
+async def test_concurrent_expire_scans_do_not_duplicate_events(client, test_token):
+    """两个 Worker 同时扫描超时任务：每条 Run 只有一个 failed 事件。"""
+
+    run_ids = [await _submit(client, test_token, f"扫描-{index}") for index in range(2)]
+    await _claim()
+    await _claim()
+    async with TestSessionLocal.begin() as db:
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id.in_([UUID(run_id) for run_id in run_ids]))
+            .values(deadline_at=func.now())
+        )
+
+    started = asyncio.Event()
+    arrived = 0
+
+    async def scan():
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            started.set()
+        await started.wait()
+        async with TestSessionLocal.begin() as db:
+            await agent_run_service.expire_runs(db)
+
+    await asyncio.gather(scan(), scan())
+
+    for run_id in run_ids:
+        assert _timeline(await _events(client, test_token, run_id)) == [
+            (1, "queued", 0, None),
+            (2, "running", 1, None),
+            (3, "failed", 1, agent_run_service.TIMEOUT_ERROR),
+        ]

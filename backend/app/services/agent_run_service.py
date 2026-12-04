@@ -48,6 +48,7 @@ async def enqueue_run(
     # db.scalar(...) 异步执行这条语句，并直接取出返回的那一个 AgentRun 实例。
     run = await db.scalar(statement.returning(AgentRun))
     if run is None:
+        # 幂等命中旧记录：没有发生状态变化，不追加新的 queued 事件。
         run = (
             await db.scalars(
                 select(AgentRun).where(
@@ -59,6 +60,11 @@ async def enqueue_run(
         ).one()
         if run.message != message:
             raise RunConflict("该幂等键已用于另一条消息。")
+    else:
+        # 新插入的行由本次事务持锁，事件和 Run 一起提交。
+        await record_status_event(
+            db, run.id, status=AgentRunStatus.QUEUED, attempt=run.attempt
+        )
 
     # 提交后，Worker 才能用自己的数据库会话读到新 Run。
     await db.commit()
@@ -118,6 +124,9 @@ async def cancel_run(
     run.status = AgentRunStatus.CANCELLED
     run.finished_at = finished_at
     run.deadline_at = None
+    await record_status_event(
+        db, run.id, status=AgentRunStatus.CANCELLED, attempt=run.attempt
+    )
     await db.commit()
     return run
 
@@ -145,6 +154,10 @@ async def retry_run(
     run.started_at = None
     run.finished_at = None
     run.error = None
+    # 沿用失败尝试号；Worker 下次领取时才递增。旧 failed 事件保持不变。
+    await record_status_event(
+        db, run.id, status=AgentRunStatus.QUEUED, attempt=run.attempt
+    )
     await db.commit()
     return run
 
@@ -164,7 +177,7 @@ async def claim_next_run(db: AsyncSession, timeout_seconds: int) -> AgentRun | N
         .with_for_update(skip_locked=True)
         .scalar_subquery()
     )
-    return await db.scalar(
+    run = await db.scalar(
         update(AgentRun)
         .where(AgentRun.id == queued_run)
         .values(
@@ -175,6 +188,12 @@ async def claim_next_run(db: AsyncSession, timeout_seconds: int) -> AgentRun | N
         )
         .returning(AgentRun)
     )
+    if run is not None:
+        # RETURNING 拿到的是递增后的 attempt；UPDATE 已锁住该行，取号安全。
+        await record_status_event(
+            db, run.id, status=AgentRunStatus.RUNNING, attempt=run.attempt
+        )
+    return run
 
 
 def _running_attempt(run: AgentRun):
@@ -255,14 +274,33 @@ async def fail_run(db: AsyncSession, run: AgentRun, error: str) -> bool:
 async def expire_runs(db: AsyncSession) -> None:
     """将超过截止时间的运行记录标记为失败，由调用方提交事务。
 
-    Worker 进程中途退出时，后续 Worker 用这次扫描收尾。
+    Worker 进程中途退出时，后续 Worker 用这次扫描收尾。逐条处理是为了给每条
+    Run 留下自己的失败事件；SKIP LOCKED 让多个 Worker 分工，避免重复扫描。
     """
 
-    await db.execute(
-        update(AgentRun)
-        .where(
-            AgentRun.status == AgentRunStatus.RUNNING,
-            AgentRun.deadline_at <= func.statement_timestamp(),
+    expired = (
+        await db.execute(
+            select(AgentRun.id, AgentRun.attempt)
+            .where(
+                AgentRun.status == AgentRunStatus.RUNNING,
+                AgentRun.deadline_at <= func.statement_timestamp(),
+            )
+            .with_for_update(skip_locked=True)
         )
-        .values(**_failed_values(TIMEOUT_ERROR))
-    )
+    ).all()
+    for run_id, attempt in expired:
+        # 行已被上面的 SELECT FOR UPDATE 锁住，RETURNING 再确认一次更新生效。
+        updated_id = await db.scalar(
+            update(AgentRun)
+            .where(AgentRun.id == run_id)
+            .values(**_failed_values(TIMEOUT_ERROR))
+            .returning(AgentRun.id)
+        )
+        if updated_id is not None:
+            await record_status_event(
+                db,
+                run_id,
+                status=AgentRunStatus.FAILED,
+                attempt=attempt,
+                error=TIMEOUT_ERROR,
+            )
