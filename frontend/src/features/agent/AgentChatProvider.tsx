@@ -374,6 +374,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         patchEntry(id, undefined, (prev) => ({
           ...prev,
           creationState: 'submitting',
+          failed: false,
           connection: 'connecting',
           reply: '正在确认创建结果…',
         }))
@@ -387,6 +388,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           runStatus: accepted.status,
           creationState: 'confirmed',
           idempotencyConflict: undefined,
+          failed: false,
+          error: undefined,
           connection: 'connecting',
           reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
           detailError: undefined,

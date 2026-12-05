@@ -781,6 +781,20 @@ describe('AgentChatProvider 业务重试与取消', () => {
     expect(renderLog.length).toBe(logAtUnmount)
   })
 
+  it('创建失败后重发成功，failed 清除为 false', async () => {
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('创建失败', 422))
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(screen.getByTestId('failed-0').textContent).toBe('true'))
+
+    await clickButton('resend')
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('failed-0').textContent).toBe('false')
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+  })
+
   it('创建 409 幂等冲突标记冲突且禁止原键重发', async () => {
     mocks.createAgentRun.mockRejectedValueOnce(new ApiError('该幂等键已用于另一条消息。', 409))
     renderProvider()

@@ -44,13 +44,17 @@ export function AgentPage() {
           return <div key={entry.id} className="chat-turn" data-entry-id={entry.id}>
             <div className="run-meta">
               <span className={`run-badge ${badge.kind}`} data-testid={`run-badge-${entry.id}`}>{badge.text}</span>
-              <span
-                className={`conn-chip conn-${entry.connection}`}
-                data-testid={`conn-chip-${entry.id}`}
-                title={CONNECTION_HINT[entry.connection]}
-              >
-                {CONNECTION_LABEL[entry.connection]}
-              </span>
+              {/* SSE 连接状态仅在 Run 已创建（或仍处于提交在途）时展示；
+                  创建失败/结果未知/本地停止的条目不渲染，避免误导为订阅异常。 */}
+              {(entry.runId || entry.creationState === 'submitting') && (
+                <span
+                  className={`conn-chip conn-${entry.connection}`}
+                  data-testid={`conn-chip-${entry.id}`}
+                  title={CONNECTION_HINT[entry.connection]}
+                >
+                  {CONNECTION_LABEL[entry.connection]}
+                </span>
+              )}
               {entry.attempt !== undefined && (
                 <span className="run-attempt" data-testid={`attempt-${entry.id}`}>第 {entry.attempt} 次尝试</span>
               )}

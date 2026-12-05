@@ -219,8 +219,8 @@ describe('AgentPage Run 时间线与状态展示', () => {
 
     expect(screen.queryByTestId('resend-0')).toBeNull()
     expect(screen.getByTestId('body-0').textContent).toBe('该幂等键已被其他消息占用，无法使用原键重发')
-    expect(screen.getByTestId('conn-chip-0').textContent).toBe('连接异常')
-    // 创建失败不得显示为 SSE 连接异常
+    // 无 runId 时创建失败不得显示为 SSE 连接异常：芯片整体不渲染
+    expect(screen.queryByTestId('conn-chip-0')).toBeNull()
     expect(screen.queryByText('连接异常，事件暂不可用')).toBeNull()
     expect(screen.queryByTestId('notices-0')).toBeNull()
   })
@@ -239,6 +239,36 @@ describe('AgentPage Run 时间线与状态展示', () => {
     expect(mocks.createAgentRun.mock.calls[0][2]).toBe(mocks.createAgentRun.mock.calls[1][2])
     await waitFor(() => expect(screen.getByTestId('run-badge-0').textContent).toBe('排队中'))
     expect(screen.queryByTestId('resend-0')).toBeNull()
+  })
+
+  it('创建失败后重发成功，不再显示「请求未完成」', async () => {
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('创建失败', 422))
+    renderPage()
+    await send()
+    await waitFor(() => expect(screen.getByTestId('run-badge-0').textContent).toBe('创建失败'))
+    expect(screen.getByText('请求未完成')).toBeDefined()
+
+    await clickResend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+
+    expect(screen.queryByText('请求未完成')).toBeNull()
+    expect(screen.getByTestId('run-badge-0').textContent).toBe('排队中')
+    // 重发成功拿到 runId，SSE 芯片恢复展示
+    expect(screen.getByTestId('conn-chip-0').textContent).toBe('连接恢复中')
+  })
+
+  it('无 runId 的 409/429 不显示 SSE 连接状态芯片', async () => {
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    renderPage()
+    await send()
+    await waitFor(() => expect(screen.getByTestId('run-badge-0').textContent).toBe('创建失败'))
+    expect(screen.queryByTestId('conn-chip-0')).toBeNull()
+
+    // 429：结果未知，同样不渲染 SSE 芯片
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('限流', 429))
+    await send()
+    await waitFor(() => expect(screen.getByTestId('run-badge-1').textContent).toBe('创建结果待确认'))
+    expect(screen.queryByTestId('conn-chip-1')).toBeNull()
   })
 
   it('本地停止等待后仅显示重发入口', async () => {
