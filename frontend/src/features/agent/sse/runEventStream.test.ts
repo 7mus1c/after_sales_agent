@@ -577,4 +577,82 @@ describe('RunEvent 事件类型与专属字段', () => {
     await waitFor(() => errors.length === 1)
     expect(errors[0]).toBe('parse')
   })
+
+  it('tool_started 携带 error 时拒绝（后端 CHECK 不允许）', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'tool_started',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          error: '不应该有错误信息',
+        }),
+      ]),
+    ])
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: () => undefined,
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => errors.length === 1)
+    expect(errors[0]).toBe('parse')
+  })
+
+  it('tool_completed 携带 error 时拒绝（后端 CHECK 不允许）', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'tool_completed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          success: false,
+          error: '不应该有错误信息',
+        }),
+      ]),
+    ])
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: () => undefined,
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => errors.length === 1)
+    expect(errors[0]).toBe('parse')
+  })
+
+  it('tool_failed 允许 error 为 string 或 null', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'tool_failed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          error_type: 'RuntimeError',
+          error: '工具执行异常，本次工具调用已中止。（RuntimeError）',
+        }),
+        rawFrame(2, {
+          event_type: 'tool_failed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          error_type: 'RuntimeError',
+          error: null,
+        }),
+        eventFrame(3, 'failed', { error: '失败' }),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    subscribe({ fetchImpl: impl, onEvent: (event) => { events.push(event) } })
+
+    await waitFor(() => events.length === 3)
+    expect(events[0].error).toContain('工具执行异常')
+    expect(events[1].error).toBeNull()
+    expect(events[1].error_type).toBe('RuntimeError')
+  })
 })

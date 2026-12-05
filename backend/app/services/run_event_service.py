@@ -40,6 +40,11 @@ def _validate_event_structure(
 ) -> None:
     """Python 层事件结构校验；数据库 CHECK 约束是第二层保护。"""
 
+    # success 只允许 True/False/None。bool 是 int 的子类，必须用 type() 精确判断，
+    # 否则 1/0 会被当作布尔值写入，非法类型也不能在 Python 层及时暴露。
+    if success is not None and type(success) is not bool:
+        raise ValueError("success 只允许 True/False/None。")
+
     if event_type == RunEventType.STATUS_CHANGED:
         if status is None:
             raise ValueError("status_changed 事件必须携带 status。")

@@ -86,6 +86,7 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
     return null
   }
   const success = typeof value.success === 'boolean' ? value.success : null
+  const error = (value.error ?? null) as string | null
 
   // 事件专属字段互斥，与后端 CHECK 约束保持一致。
   if (eventType === 'status_changed') {
@@ -100,6 +101,8 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
     if (eventType === 'tool_completed' && errorType.value) return null
     if (eventType !== 'tool_completed' && success !== null) return null
     if (eventType !== 'tool_failed' && errorType.value) return null
+    // 与后端 CHECK 一致：只有 tool_failed 允许携带 error。
+    if (eventType !== 'tool_failed' && error !== null) return null
   }
 
   return {
@@ -108,7 +111,7 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
     event_type: eventType,
     status,
     attempt: value.attempt,
-    error: (value.error ?? null) as string | null,
+    error,
     step_id: stepId.value,
     step_name: stepName.value,
     tool_id: toolId.value,

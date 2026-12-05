@@ -1150,3 +1150,53 @@ async def test_history_api_serializes_legacy_events_without_tool_fields(
     assert payload[2]["success"] is None
     assert payload[2]["error_type"] is None
     assert payload[2]["step_id"] == str(step_id)
+
+
+@pytest.mark.parametrize(
+    "success,accepted",
+    [(True, True), (False, True), (None, True), (1, False), (0, False), ("true", False)],
+    ids=["true", "false", "none", "int-1", "int-0", "str-true"],
+)
+async def test_tool_success_requires_strict_bool(
+    client, test_token, success, accepted
+):
+    """success 只接受 True/False/None；1、0、"true" 必须在 Python 层被拒绝。
+
+    bool 是 int 的子类，若只用 isinstance 判断，1/0 会被当成布尔值写入，
+    非法类型就只能靠数据库报错暴露。
+    """
+
+    run_id = await _submit(client, test_token)
+    await _claim()
+    run_uuid = UUID(run_id)
+
+    async with TestSessionLocal.begin() as db:
+        if accepted:
+            event = await run_event_service.record_tool_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_COMPLETED,
+                attempt=1,
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+                success=success,
+            )
+            assert event is not None
+            # 严格相等：不接受 1/0 被当成 True/False
+            assert event.success is success
+        else:
+            with pytest.raises(ValueError, match="success 只允许 True/False/None"):
+                await run_event_service.record_event(
+                    db,
+                    run_uuid,
+                    event_type=RunEventType.TOOL_COMPLETED,
+                    attempt=1,
+                    tool_id=uuid4(),
+                    tool_name="get_ticket_tool",
+                    success=success,
+                )
+
+    payload = await _events(client, test_token, run_id)
+    assert len(payload) == 2 + (1 if accepted else 0)
+    if accepted:
+        assert payload[2]["success"] is success
