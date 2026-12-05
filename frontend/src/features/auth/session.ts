@@ -7,6 +7,8 @@ export const SessionContext = createContext<{
   logIn: (token: string) => void
   logOut: () => void
   api: AuthenticatedRequest
+  /** 供 SSE 等原生 fetch 调用方复用现有的 401 会话过期处理。 */
+  onUnauthorized: () => void
 } | null>(null)
 
 export function useSession() {

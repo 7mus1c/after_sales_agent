@@ -22,18 +22,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setToken(null)
   }
 
+  function expireIfCurrent(current: string | null) {
+    if (current && sessionStorage.getItem(sessionKey) === current) {
+      sessionStorage.removeItem(sessionKey)
+      setExpired(true)
+      setToken(null)
+    }
+  }
+
+  const onUnauthorized = useCallback(() => expireIfCurrent(token), [token])
+
   const api = useCallback<AuthenticatedRequest>(async (path, options) => {
     try {
       return await request(path, { ...options, token: token ?? undefined })
     } catch (error) {
-      if (token && error instanceof ApiError && error.status === 401 && sessionStorage.getItem(sessionKey) === token) {
-        sessionStorage.removeItem(sessionKey)
-        setExpired(true)
-        setToken(null)
-      }
+      if (error instanceof ApiError && error.status === 401) expireIfCurrent(token)
       throw error
     }
   }, [token])
 
-  return <SessionContext.Provider value={{ token, expired, logIn, logOut, api }}>{children}</SessionContext.Provider>
+  return <SessionContext.Provider value={{ token, expired, logIn, logOut, api, onUnauthorized }}>{children}</SessionContext.Provider>
 }
