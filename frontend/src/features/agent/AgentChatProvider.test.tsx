@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../shared/http'
 import { useAgentChat } from './chat'
+import { AgentChatProvider } from './AgentChatProvider'
 import type { RunEventPayload, SseError, SubscribeOptions, Subscription } from './sse/types'
 
 const mocks = vi.hoisted(() => ({
   createAgentRun: vi.fn(),
   getAgentRun: vi.fn(),
+  retryAgentRun: vi.fn(),
+  cancelAgentRun: vi.fn(),
   subscribeRunEvents: vi.fn(),
   onUnauthorized: vi.fn(),
 }))
@@ -14,6 +18,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./api', () => ({
   createAgentRun: mocks.createAgentRun,
   getAgentRun: mocks.getAgentRun,
+  retryAgentRun: mocks.retryAgentRun,
+  cancelAgentRun: mocks.cancelAgentRun,
   sendAgentMessage: vi.fn(),
 }))
 
@@ -29,12 +35,14 @@ vi.mock('../auth/session', () => ({
   }),
 }))
 
-import { AgentChatProvider } from './AgentChatProvider'
-
 const RUN_ID = 'run-1'
 
-let closeMock: ReturnType<typeof vi.fn>
-let captured: SubscribeOptions
+interface SubscribeCall {
+  options: SubscribeOptions
+  close: ReturnType<typeof vi.fn>
+}
+
+const subscribeCalls: SubscribeCall[] = []
 let uuidCounter = 0
 const renderLog: string[] = []
 
@@ -55,13 +63,30 @@ function eventFrame(
   }
 }
 
+function detailOf(status: RunEventPayload['status'], overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    run_id: RUN_ID,
+    status,
+    message: '查询我的工单',
+    attempt: 1,
+    created_at: '2026-12-05T00:00:00Z',
+    started_at: null,
+    finished_at: null,
+    ticket_id: null,
+    result: null,
+    error: null,
+    ...overrides,
+  }
+}
+
 function Harness() {
-  const { entries, busy, send, retry, cancel } = useAgentChat()
+  const { entries, busy, send, retry, resend, cancel } = useAgentChat()
   renderLog.push(entries.map((entry) => entry.reply ?? '').join('|'))
   return (
     <div>
       <button onClick={() => send('查询我的工单')}>send</button>
       <button onClick={() => retry(0)}>retry</button>
+      <button onClick={() => resend(0)}>resend</button>
       <button onClick={() => cancel(0)}>cancel</button>
       <span data-testid="busy">{String(busy)}</span>
       <span data-testid="count">{entries.length}</span>
@@ -75,6 +100,8 @@ function Harness() {
           <span data-testid={`result-${entry.id}`}>{entry.result ?? ''}</span>
           <span data-testid={`detailError-${entry.id}`}>{entry.detailError ?? ''}</span>
           <span data-testid={`error-${entry.id}`}>{entry.error ?? ''}</span>
+          <span data-testid={`cancelError-${entry.id}`}>{entry.cancelError ?? ''}</span>
+          <span data-testid={`syncError-${entry.id}`}>{entry.syncError ?? ''}</span>
         </div>
       ))}
     </div>
@@ -85,35 +112,34 @@ function renderProvider() {
   return render(<AgentChatProvider><Harness /></AgentChatProvider>)
 }
 
-async function clickSend() {
+async function clickButton(label: string) {
   await act(async () => {
-    screen.getByText('send').click()
+    screen.getByText(label).click()
   })
 }
 
+const clickSend = () => clickButton('send')
+
 async function emit(event: RunEventPayload) {
   await act(async () => {
-    await captured.onEvent(event)
+    await subscribeCalls[subscribeCalls.length - 1].options.onEvent(event)
   })
 }
 
 beforeEach(() => {
   uuidCounter = 0
   renderLog.length = 0
+  subscribeCalls.length = 0
   vi.stubGlobal('crypto', {
     randomUUID: () => `key-${++uuidCounter}`,
   })
-  closeMock = vi.fn()
-  captured = undefined as unknown as SubscribeOptions
   mocks.createAgentRun.mockReset().mockResolvedValue({ run_id: RUN_ID, status: 'queued' })
-  mocks.getAgentRun.mockReset().mockResolvedValue({
-    run_id: RUN_ID,
-    result: '最终回答',
-    status: 'completed',
-  })
+  mocks.getAgentRun.mockReset().mockResolvedValue(detailOf('completed', { result: '最终回答' }))
+  mocks.retryAgentRun.mockReset().mockResolvedValue({ run_id: RUN_ID, status: 'queued' })
+  mocks.cancelAgentRun.mockReset().mockResolvedValue(detailOf('cancelled'))
   mocks.subscribeRunEvents.mockReset().mockImplementation((options: SubscribeOptions) => {
-    captured = options
-    return { close: closeMock } as Subscription
+    subscribeCalls.push({ options, close: vi.fn() })
+    return { close: subscribeCalls[subscribeCalls.length - 1].close } as Subscription
   })
   mocks.onUnauthorized.mockReset()
 })
@@ -123,14 +149,23 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('AgentChatProvider 后台 Run 模式', () => {
+async function setupFailedRun() {
+  renderProvider()
+  await clickSend()
+  await waitFor(() => expect(subscribeCalls.length).toBe(1))
+  const first = subscribeCalls[0]
+  await emit(eventFrame(1, 'failed', { error: '模型不可用', attempt: 1 }))
+  return first
+}
+
+describe('AgentChatProvider 后台 Run 模式：基础流程', () => {
   it('创建 Run 后初始化状态并建立订阅', async () => {
     renderProvider()
     await clickSend()
 
-    await waitFor(() => expect(mocks.subscribeRunEvents).toHaveBeenCalledTimes(1))
-    expect(captured.runId).toBe(RUN_ID)
-    expect(captured.token).toBe('test-token')
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    expect(subscribeCalls[0].options.runId).toBe(RUN_ID)
+    expect(subscribeCalls[0].options.token).toBe('test-token')
     expect(screen.getByTestId('status-0').textContent).toBe('queued')
     expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
     expect(screen.getByTestId('busy').textContent).toBe('false')
@@ -142,32 +177,47 @@ describe('AgentChatProvider 后台 Run 模式', () => {
     await clickSend()
 
     await waitFor(() => expect(screen.getByTestId('failed-0').textContent).toBe('true'))
-    expect(mocks.subscribeRunEvents).not.toHaveBeenCalled()
+    expect(subscribeCalls.length).toBe(0)
     expect(screen.getByTestId('reply-0').textContent).toBe('创建失败')
   })
 
-  it('每条消息使用独立幂等键，重试复用原键', async () => {
+  it('不同消息使用不同幂等键', async () => {
     renderProvider()
     await clickSend()
     await clickSend()
 
     expect(mocks.createAgentRun.mock.calls[0][2]).toBe('key-1')
     expect(mocks.createAgentRun.mock.calls[1][2]).toBe('key-2')
+  })
 
-    await act(async () => { screen.getByText('retry').click() })
-    await waitFor(() => expect(mocks.createAgentRun).toHaveBeenCalledTimes(3))
-    expect(mocks.createAgentRun.mock.calls[2][2]).toBe('key-1')
+  it('创建重发复用原幂等键，且不产生重复 Run', async () => {
+    let resolveCreate: ((value: { run_id: string; status: 'queued' }) => void) | undefined
+    mocks.createAgentRun.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCreate = resolve }),
+    )
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.createAgentRun).toHaveBeenCalledTimes(1))
+
+    await clickButton('resend')
+    await waitFor(() => expect(mocks.createAgentRun).toHaveBeenCalledTimes(2))
+    expect(mocks.createAgentRun.mock.calls[0][2]).toBe('key-1')
+    expect(mocks.createAgentRun.mock.calls[1][2]).toBe('key-1')
+
+    await act(async () => { resolveCreate?.({ run_id: RUN_ID, status: 'queued' }) })
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    expect(subscribeCalls[0].options.runId).toBe(RUN_ID)
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(2)
   })
 
   it('重复 seq 不重复处理，seq 高水位按 run_id 维护', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'running'))
     await emit(eventFrame(1, 'running'))
     await emit(eventFrame(2, 'completed'))
-    mocks.getAgentRun.mockResolvedValue({ result: '最终回答' })
     await emit(eventFrame(2, 'completed'))
 
     expect(screen.getByTestId('seq-0').textContent).toBe('2')
@@ -178,7 +228,7 @@ describe('AgentChatProvider 后台 Run 模式', () => {
   it('completed 后获取详情并关闭订阅', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'completed'))
 
@@ -186,20 +236,20 @@ describe('AgentChatProvider 后台 Run 模式', () => {
     expect(screen.getByTestId('result-0').textContent).toBe('最终回答')
     expect(screen.getByTestId('status-0').textContent).toBe('completed')
     expect(screen.getByTestId('failed-0').textContent).toBe('false')
-    expect(closeMock).toHaveBeenCalled()
+    expect(subscribeCalls[0].close).toHaveBeenCalled()
   })
 
   it('completed 详情读取失败不改变业务状态', async () => {
     mocks.getAgentRun.mockRejectedValue(new Error('详情失败'))
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'completed'))
 
     expect(screen.getByTestId('status-0').textContent).toBe('completed')
     expect(screen.getByTestId('failed-0').textContent).toBe('false')
-    expect(screen.getByTestId('detailError-0').textContent).toBe('详情失败')
+    expect(screen.getByTestId('detailError-0').textContent).toBe('结果读取失败')
     expect(screen.getByTestId('error-0').textContent).toBe('')
     // 处理未成功，不能提前推进本地高水位。
     expect(screen.getByTestId('seq-0').textContent).toBe('0')
@@ -208,35 +258,35 @@ describe('AgentChatProvider 后台 Run 模式', () => {
   it('failed 事件写入业务错误并关闭订阅', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'failed', { error: '模型不可用' }))
 
     expect(screen.getByTestId('status-0').textContent).toBe('failed')
     expect(screen.getByTestId('error-0').textContent).toBe('模型不可用')
     expect(screen.getByTestId('failed-0').textContent).toBe('true')
-    expect(closeMock).toHaveBeenCalled()
+    expect(subscribeCalls[0].close).toHaveBeenCalled()
   })
 
   it('cancelled 事件不标记 failed', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'cancelled'))
 
     expect(screen.getByTestId('status-0').textContent).toBe('cancelled')
     expect(screen.getByTestId('failed-0').textContent).toBe('false')
-    expect(closeMock).toHaveBeenCalled()
+    expect(subscribeCalls[0].close).toHaveBeenCalled()
   })
 
   it('onRetry 只更新连接状态，不改业务状态', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'running'))
-    await act(async () => { captured.onRetry?.(1, 500) })
+    await act(async () => { subscribeCalls[0].options.onRetry?.(1, 500) })
 
     expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
     expect(screen.getByTestId('status-0').textContent).toBe('running')
@@ -246,30 +296,30 @@ describe('AgentChatProvider 后台 Run 模式', () => {
   it('重试上限只清理订阅，不改 runStatus', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'running'))
     await act(async () => {
-      captured.onError?.({ code: 'limit', retryable: false } as SseError)
+      subscribeCalls[0].options.onError?.({ code: 'limit', retryable: false } as SseError)
     })
 
     expect(screen.getByTestId('connection-0').textContent).toBe('error')
     expect(screen.getByTestId('status-0').textContent).toBe('running')
     expect(screen.getByTestId('failed-0').textContent).toBe('false')
-    expect(closeMock).toHaveBeenCalled()
+    expect(subscribeCalls[0].close).toHaveBeenCalled()
   })
 
   it('不可重试错误触发清理，401 复用 Session 过期回调', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await act(async () => {
-      captured.onError?.({ code: 'http', retryable: false } as SseError)
-      captured.onUnauthorized?.()
+      subscribeCalls[0].options.onError?.({ code: 'http', retryable: false } as SseError)
+      subscribeCalls[0].options.onUnauthorized?.()
     })
 
-    expect(closeMock).toHaveBeenCalled()
+    expect(subscribeCalls[0].close).toHaveBeenCalled()
     expect(mocks.onUnauthorized).toHaveBeenCalledTimes(1)
     expect(screen.getByTestId('status-0').textContent).toBe('queued')
   })
@@ -287,7 +337,7 @@ describe('AgentChatProvider 后台 Run 模式', () => {
     view.unmount()
 
     expect(createSignal?.aborted).toBe(true)
-    expect(closeMock).not.toHaveBeenCalled()
+    expect(subscribeCalls.length).toBe(0)
   })
 
   it('并行 Run 的事件不会串数据', async () => {
@@ -296,13 +346,15 @@ describe('AgentChatProvider 后台 Run 模式', () => {
 
     mocks.createAgentRun.mockResolvedValueOnce({ run_id: 'run-2', status: 'queued' })
     await clickSend()
-    await waitFor(() => expect(mocks.subscribeRunEvents).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
 
-    const first = mocks.subscribeRunEvents.mock.calls[0][0] as SubscribeOptions
-    const second = mocks.subscribeRunEvents.mock.calls[1][0] as SubscribeOptions
-    await act(async () => { await first.onEvent(eventFrame(1, 'running', { run_id: 'run-1' })) })
     await act(async () => {
-      await second.onEvent(eventFrame(1, 'failed', { run_id: 'run-2', error: '第二条失败' }))
+      await subscribeCalls[0].options.onEvent(eventFrame(1, 'running', { run_id: 'run-1' }))
+    })
+    await act(async () => {
+      await subscribeCalls[1].options.onEvent(
+        eventFrame(1, 'failed', { run_id: 'run-2', error: '第二条失败' }),
+      )
     })
 
     expect(screen.getByTestId('status-0').textContent).toBe('running')
@@ -313,7 +365,7 @@ describe('AgentChatProvider 后台 Run 模式', () => {
   it('queued 与 running 事件只更新业务状态和 connection', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
     await emit(eventFrame(1, 'running', { attempt: 2 }))
 
@@ -325,9 +377,9 @@ describe('AgentChatProvider 后台 Run 模式', () => {
   it('onRetry 后的业务事件会把 connection 恢复为 live', async () => {
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
-    await act(async () => { captured.onRetry?.(1, 500) })
+    await act(async () => { subscribeCalls[0].options.onRetry?.(1, 500) })
     expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
 
     await emit(eventFrame(1, 'running'))
@@ -346,8 +398,7 @@ describe('AgentChatProvider 后台 Run 模式', () => {
     view.unmount()
     await act(async () => { resolveCreate?.({ run_id: RUN_ID, status: 'queued' }) })
 
-    expect(mocks.subscribeRunEvents).not.toHaveBeenCalled()
-    expect(closeMock).not.toHaveBeenCalled()
+    expect(subscribeCalls.length).toBe(0)
   })
 
   it('Detail 返回时 Provider 已卸载，不更新状态', async () => {
@@ -357,9 +408,9 @@ describe('AgentChatProvider 后台 Run 模式', () => {
     )
     const view = renderProvider()
     await clickSend()
-    await waitFor(() => expect(captured).toBeDefined())
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
-    const pending = captured.onEvent(eventFrame(1, 'completed'))
+    const pending = subscribeCalls[0].options.onEvent(eventFrame(1, 'completed'))
     await waitFor(() => expect(resolveDetail).toBeDefined())
 
     view.unmount()
@@ -381,33 +432,363 @@ describe('AgentChatProvider 后台 Run 模式', () => {
     await waitFor(() => expect(screen.getByTestId('failed-0').textContent).toBe('true'))
 
     await clickSend()
-    await waitFor(() => expect(mocks.subscribeRunEvents).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
 
-    const second = mocks.subscribeRunEvents.mock.calls[0][0] as SubscribeOptions
-    await act(async () => { await second.onEvent(eventFrame(1, 'running')) })
+    await act(async () => {
+      await subscribeCalls[0].options.onEvent(eventFrame(1, 'running'))
+    })
 
     expect(screen.getByTestId('failed-0').textContent).toBe('true')
     expect(screen.getByTestId('status-1').textContent).toBe('running')
     expect(screen.getByTestId('failed-1').textContent).toBe('false')
   })
 
-  it('用户主动取消不会误判为创建失败', async () => {
-    mocks.createAgentRun.mockImplementation(
-      (_api, _message, _key, signal: AbortSignal) =>
-        new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => {
-            reject(new DOMException('Aborted', 'AbortError'))
-          })
-        }),
-    )
+  it('创建结果未知时取消，只停止本地等待，不伪造 runStatus', async () => {
+    let createSignal: AbortSignal | undefined
+    mocks.createAgentRun.mockImplementation(async (_api, _message, _key, signal) => {
+      createSignal = signal
+      return new Promise(() => undefined)
+    })
     renderProvider()
     await clickSend()
-    await waitFor(() => expect(mocks.createAgentRun).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(createSignal).toBeDefined())
 
-    await act(async () => { screen.getByText('cancel').click() })
-    await waitFor(() => expect(screen.getByTestId('connection-0').textContent).toBe('closed'))
+    await clickButton('cancel')
+    await waitFor(() => expect(createSignal?.aborted).toBe(true))
 
+    expect(mocks.cancelAgentRun).not.toHaveBeenCalled()
+    expect(screen.getByTestId('status-0').textContent).toBe('')
+    expect(screen.getByTestId('reply-0').textContent).toBe('已停止等待创建结果')
     expect(screen.getByTestId('failed-0').textContent).toBe('false')
-    expect(mocks.subscribeRunEvents).not.toHaveBeenCalled()
+  })
+})
+
+describe('AgentChatProvider 业务重试与取消', () => {
+  it('failed Run 重试调用后端 retry 接口并携带正确参数', async () => {
+    const first = await setupFailedRun()
+
+    await clickButton('retry')
+    await waitFor(() => expect(mocks.retryAgentRun).toHaveBeenCalledTimes(1))
+
+    expect(mocks.retryAgentRun.mock.calls[0][1]).toBe(RUN_ID)
+    expect(mocks.retryAgentRun.mock.calls[0][2]).toBe(1)
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(1)
+    expect(first.options.signal?.aborted).toBe(true)
+    expect(first.close).toHaveBeenCalled()
+  })
+
+  it('retry 成功后复用原 Run ID 订阅，seenSeq 高水位延续', async () => {
+    await setupFailedRun()
+
+    await clickButton('retry')
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+
+    expect(subscribeCalls[1].options.runId).toBe(RUN_ID)
+    expect(subscribeCalls[1].options.afterSeq).toBe(1)
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('failed-0').textContent).toBe('false')
+
+    await emit(eventFrame(2, 'running'))
+    expect(screen.getByTestId('seq-0').textContent).toBe('2')
+    expect(screen.getByTestId('status-0').textContent).toBe('running')
+  })
+
+  it('非 failed 状态不允许业务重试', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+
+    await clickButton('retry')
+
+    expect(mocks.retryAgentRun).not.toHaveBeenCalled()
+  })
+
+  it('retry 409 后以 Detail failed 状态清理，不伪造成功', async () => {
+    await setupFailedRun()
+    mocks.retryAgentRun.mockRejectedValueOnce(new ApiError('只能重试当前失败的尝试', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(
+      detailOf('failed', { error: '模型不可用', result: null }),
+    )
+
+    await clickButton('retry')
+    await waitFor(() => expect(mocks.getAgentRun).toHaveBeenCalledTimes(1))
+
+    expect(subscribeCalls.length).toBe(1)
+    expect(screen.getByTestId('status-0').textContent).toBe('failed')
+    expect(screen.getByTestId('connection-0').textContent).toBe('closed')
+    expect(screen.getByTestId('reply-0').textContent).toBe('模型不可用')
+    expect(screen.getByTestId('syncError-0').textContent).toBe('')
+  })
+
+  it('retry 409 后 Detail 为 queued 时恢复订阅', async () => {
+    await setupFailedRun()
+    mocks.retryAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(detailOf('queued', { attempt: 2 }))
+
+    await clickButton('retry')
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+
+    expect(subscribeCalls[1].options.runId).toBe(RUN_ID)
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
+  })
+
+  it('retry 409 后 Detail 同步失败时保留 failed 并记录 syncError', async () => {
+    await setupFailedRun()
+    mocks.retryAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockRejectedValueOnce(new Error('详情服务不可用'))
+
+    await clickButton('retry')
+    await waitFor(() => expect(screen.getByTestId('syncError-0').textContent).toBe('详情服务不可用'))
+
+    expect(subscribeCalls.length).toBe(1)
+    expect(screen.getByTestId('status-0').textContent).toBe('failed')
+    expect(screen.getByTestId('failed-0').textContent).toBe('true')
+    expect(screen.getByTestId('connection-0').textContent).toBe('error')
+  })
+
+  it('runId 已存在时 resend 不执行，不重复创建', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+
+    await clickButton('resend')
+
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(1)
+    expect(subscribeCalls.length).toBe(1)
+  })
+
+  it('Run 已创建时取消调用后端 cancel 并以响应状态为准', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    const first = subscribeCalls[0]
+
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.cancelAgentRun).toHaveBeenCalledTimes(1))
+
+    expect(mocks.cancelAgentRun.mock.calls[0][1]).toBe(RUN_ID)
+    expect(first.options.signal).toBeDefined()
+    expect(screen.getByTestId('status-0').textContent).toBe('cancelled')
+    expect(screen.getByTestId('failed-0').textContent).toBe('false')
+    expect(first.close).toHaveBeenCalled()
+    expect(first.options.signal?.aborted).toBe(true)
+  })
+
+  it('cancel 409 后 Detail 为 running 时保留订阅，不伪造 cancelled', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('只有排队中或执行中的 Run 可以取消', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(detailOf('queued', { attempt: 1 }))
+
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.getAgentRun).toHaveBeenCalledTimes(1))
+
+    // Detail running：保留订阅
+    expect(subscribeCalls[0].close).not.toHaveBeenCalled()
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
+  })
+
+  it('cancel 409 后 Detail 为 completed 时清理资源', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(detailOf('completed', { result: '早已完成' }))
+
+    await clickButton('cancel')
+    await waitFor(() => expect(subscribeCalls[0].close).toHaveBeenCalled())
+
+    expect(screen.getByTestId('status-0').textContent).toBe('completed')
+    expect(screen.getByTestId('result-0').textContent).toBe('早已完成')
+    expect(screen.getByTestId('connection-0').textContent).toBe('closed')
+  })
+
+  it('Detail 的 attempt 回退时丢弃同步结果，不覆盖新事件', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+
+    await emit(eventFrame(1, 'queued'))
+    await emit(eventFrame(2, 'running', { attempt: 2 }))
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(detailOf('queued', { attempt: 1 }))
+
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.getAgentRun).toHaveBeenCalledTimes(1))
+
+    expect(screen.getByTestId('status-0').textContent).toBe('running')
+    expect(screen.getByTestId('seq-0').textContent).toBe('2')
+    expect(screen.getByTestId('syncError-0').textContent).toBe('')
+  })
+
+  it('cancel 409 后 Detail 同步失败保留订阅并记录 syncError', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockRejectedValueOnce(new Error('详情服务不可用'))
+
+    await clickButton('cancel')
+    await waitFor(() => expect(screen.getByTestId('syncError-0').textContent).toBe('详情服务不可用'))
+
+    expect(subscribeCalls[0].close).not.toHaveBeenCalled()
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('cancelError-0').textContent).toBe('')
+  })
+
+  it('cancel 其他失败保留真实状态并展示错误', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('网络异常', 500))
+
+    await clickButton('cancel')
+    await waitFor(() => expect(screen.getByTestId('cancelError-0').textContent).toBe('网络异常'))
+
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
+    expect(subscribeCalls[0].close).not.toHaveBeenCalled()
+  })
+
+  it('取消后旧订阅事件不再被处理', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    const first = subscribeCalls[0]
+
+    await clickButton('cancel')
+    await waitFor(() => expect(first.close).toHaveBeenCalled())
+
+    await act(async () => {
+      await first.options.onEvent(eventFrame(1, 'running'))
+    })
+
+    expect(screen.getByTestId('status-0').textContent).toBe('cancelled')
+    expect(screen.getByTestId('seq-0').textContent).toBe('0')
+  })
+
+  it('retry 进行中 cancel 被互斥阻塞，retry 结束后可取消', async () => {
+    await setupFailedRun()
+    let resolveRetry: ((value: { run_id: string; status: 'queued' }) => void) | undefined
+    mocks.retryAgentRun.mockImplementation(
+      () => new Promise((resolve) => { resolveRetry = resolve }),
+    )
+
+    await clickButton('retry')
+    await waitFor(() => expect(mocks.retryAgentRun).toHaveBeenCalledTimes(1))
+
+    await clickButton('cancel')
+    expect(mocks.cancelAgentRun).not.toHaveBeenCalled()
+
+    await act(async () => { resolveRetry?.({ run_id: RUN_ID, status: 'queued' }) })
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.cancelAgentRun).toHaveBeenCalledTimes(1))
+  })
+
+  it('resend 与 retry 互斥，retry 期间不触发创建重发', async () => {
+    await setupFailedRun()
+    let resolveRetry: ((value: { run_id: string; status: 'queued' }) => void) | undefined
+    mocks.retryAgentRun.mockImplementation(
+      () => new Promise((resolve) => { resolveRetry = resolve }),
+    )
+
+    await clickButton('retry')
+    await waitFor(() => expect(mocks.retryAgentRun).toHaveBeenCalledTimes(1))
+
+    await clickButton('resend')
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(1)
+
+    await act(async () => { resolveRetry?.({ run_id: RUN_ID, status: 'queued' }) })
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+  })
+
+  it('eventRevision 防止旧 Detail 覆盖较新的 SSE 事件', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'queued'))
+
+    let resolveDetail: ((value: ReturnType<typeof detailOf>) => void) | undefined
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockImplementation(
+      () => new Promise((resolve) => { resolveDetail = resolve }),
+    )
+    await clickButton('cancel')
+    await waitFor(() => expect(resolveDetail).toBeDefined())
+
+    // 同一 generation 内处理了更新的事件。
+    await emit(eventFrame(2, 'running'))
+
+    await act(async () => { resolveDetail?.(detailOf('queued', { attempt: 1 })) })
+    await Promise.resolve()
+
+    expect(screen.getByTestId('status-0').textContent).toBe('running')
+    expect(screen.getByTestId('seq-0').textContent).toBe('2')
+    expect(screen.getByTestId('syncError-0').textContent).toBe('')
+  })
+
+  it('卸载时中止进行中的 cancel 请求并丢弃结果', async () => {
+    const view = renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+
+    let cancelSignal: AbortSignal | undefined
+    mocks.cancelAgentRun.mockImplementation(
+      async (_api, _runId, signal) => {
+        cancelSignal = signal
+        return new Promise(() => undefined)
+      },
+    )
+    await clickButton('cancel')
+    await waitFor(() => expect(cancelSignal).toBeDefined())
+
+    view.unmount()
+    expect(cancelSignal?.aborted).toBe(true)
+
+    const logAtUnmount = renderLog.length
+    await act(async () => { await Promise.resolve() })
+    expect(renderLog.length).toBe(logAtUnmount)
+  })
+
+  it('卸载时中止进行中的 Detail 同步并丢弃结果', async () => {
+    const view = renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'failed', { error: '模型不可用', attempt: 1 }))
+
+    let syncSignal: AbortSignal | undefined
+    mocks.retryAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockImplementation(
+      async (_api, _runId, signal) => {
+        syncSignal = signal
+        return new Promise(() => undefined)
+      },
+    )
+    await clickButton('retry')
+    await waitFor(() => expect(syncSignal).toBeDefined())
+
+    view.unmount()
+    expect(syncSignal?.aborted).toBe(true)
+
+    const logAtUnmount = renderLog.length
+    await act(async () => { await Promise.resolve() })
+    expect(renderLog.length).toBe(logAtUnmount)
+  })
+
+  it('seenSeq 跨 retry 保留：重试后旧 seq 不重放处理', async () => {
+    await setupFailedRun()
+    await clickButton('retry')
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+
+    await emit(eventFrame(1, 'failed', { error: '重放' }))
+
+    expect(screen.getByTestId('seq-0').textContent).toBe('1')
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('error-0').textContent).toBe('')
   })
 })

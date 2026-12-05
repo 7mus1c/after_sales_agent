@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { errorMessage } from '../../shared/http'
+import { ApiError, errorMessage } from '../../shared/http'
 import { useSession } from '../auth/session'
-import { createAgentRun, getAgentRun } from './api'
+import { cancelAgentRun, createAgentRun, getAgentRun, retryAgentRun } from './api'
+import type { AgentRunDetail } from './api'
 import { AgentChatContext } from './chat'
 import type { ChatEntry } from './chat'
 import { subscribeRunEvents } from './sse/runEventStream'
-import type { RunEventPayload, Subscription } from './sse/types'
+import { TERMINAL_STATUSES } from './sse/types'
+import type { RunEventPayload, SseError, Subscription } from './sse/types'
+
+type OperationKind = 'retry' | 'cancel' | 'resend'
 
 export function AgentChatProvider({ children }: { children: ReactNode }) {
   const { api, token, onUnauthorized } = useSession()
@@ -18,39 +22,75 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true)
   const creating = useRef(0)
 
-  // 去重权威按 run_id 隔离，不依赖 React 闭包里的 entries。
+  // 竞态守卫的权威状态，全部放在 ref 中，不依赖 React 闭包。
+  const entriesRef = useRef<ChatEntry[]>([])
+  const generations = useRef(new Map<number, number>())
+  const eventRevisions = useRef(new Map<number, number>())
   const seenSeq = useRef(new Map<string, number>())
   const subscriptions = useRef(new Map<number, Subscription>())
   const controllers = useRef(new Map<number, AbortController>())
+  const cancelControllers = useRef(new Map<number, AbortController>())
+  const syncControllers = useRef(new Map<number, AbortController>())
+  const activeOps = useRef(new Map<number, OperationKind>())
   const idempotencyKeys = useRef(new Map<number, string>())
   const messages = useRef(new Map<number, string>())
 
   useEffect(() => {
     const subscriptionMap = subscriptions.current
     const controllerMap = controllers.current
+    const cancelMap = cancelControllers.current
+    const syncMap = syncControllers.current
+    const generationMap = generations.current
+    const revisionMap = eventRevisions.current
     const seenMap = seenSeq.current
+    const opMap = activeOps.current
     const keyMap = idempotencyKeys.current
     const messageMap = messages.current
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      for (const subscription of subscriptionMap.values()) subscription.close()
-      subscriptionMap.clear()
+      // 1. 先让所有在途回调失效。
+      for (const [id, gen] of generationMap) {
+        generationMap.set(id, gen + 1)
+      }
+      // 2. abort 全部请求 Controller。
       for (const controller of controllerMap.values()) controller.abort()
+      for (const controller of cancelMap.values()) controller.abort()
+      for (const controller of syncMap.values()) controller.abort()
+      // 3. 关闭全部订阅。
+      for (const subscription of subscriptionMap.values()) subscription.close()
+      // 4. 清空全部 Map。
+      subscriptionMap.clear()
       controllerMap.clear()
+      cancelMap.clear()
+      syncMap.clear()
       seenMap.clear()
+      revisionMap.clear()
+      opMap.clear()
       keyMap.clear()
       messageMap.clear()
     }
   }, [])
+
+  function isCurrent(id: number, gen: number) {
+    return mountedRef.current && generations.current.get(id) === gen
+  }
+
+  function deleteIfCurrent<T>(map: Map<number, T>, id: number, expected: T) {
+    if (map.get(id) === expected) map.delete(id)
+  }
+
+  function updateEntries(updater: (previous: ChatEntry[]) => ChatEntry[]) {
+    entriesRef.current = updater(entriesRef.current)
+    if (mountedRef.current) setEntries(entriesRef.current)
+  }
 
   function patchEntry(
     id: number,
     runId: string | undefined,
     patch: (entry: ChatEntry) => ChatEntry,
   ) {
-    if (!mountedRef.current) return
-    setEntries((previous) =>
+    updateEntries((previous) =>
       previous.map((entry) =>
         entry.id === id && (runId === undefined || entry.runId === runId)
           ? patch(entry)
@@ -59,15 +99,47 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     )
   }
 
+  function findEntry(id: number) {
+    return entriesRef.current.find((entry) => entry.id === id)
+  }
+
   function releaseSubscription(id: number) {
     subscriptions.current.get(id)?.close()
     subscriptions.current.delete(id)
   }
 
-  function makeEventHandlers(id: number, runId: string, controller: AbortController) {
+  /** 订阅被永久关闭（终态/错误清理/取消成功）后，让旧回调整体失效。 */
+  function invalidateGeneration(id: number) {
+    generations.current.set(id, (generations.current.get(id) ?? 0) + 1)
+  }
+
+  function abortRunController(id: number) {
+    const controller = controllers.current.get(id)
+    if (controller) {
+      controller.abort()
+      deleteIfCurrent(controllers.current, id, controller)
+    }
+  }
+
+  function acquireOp(id: number, op: OperationKind) {
+    if (activeOps.current.has(id)) return false
+    activeOps.current.set(id, op)
+    return true
+  }
+
+  function releaseOp(id: number, op: OperationKind) {
+    deleteIfCurrent(activeOps.current, id, op)
+  }
+
+  function makeEventHandlers(
+    id: number,
+    runId: string,
+    controller: AbortController,
+    gen: number,
+  ) {
     return {
       onEvent: async (event: RunEventPayload) => {
-        if (!mountedRef.current || event.run_id !== runId) return
+        if (!isCurrent(id, gen) || event.run_id !== runId) return
         const high = seenSeq.current.get(runId) ?? 0
         if (event.seq <= high) return
 
@@ -84,41 +156,43 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
 
           try {
             const detail = await getAgentRun(api, runId, controller.signal)
-            if (!mountedRef.current || !controllers.current.has(id)) return
-            patchEntry(id, runId, (entry) => ({
-              ...entry,
-              result: detail.result ?? '',
-              reply: detail.result || '已完成（无回复内容）',
-              failed: false,
-              detailError: undefined,
-            }))
+            // 事件本体已成功处理；详情只补充展示，失败不阻断高水位推进。
+            if (isCurrent(id, gen)) {
+              patchEntry(id, runId, (entry) => ({
+                ...entry,
+                result: detail.result ?? '',
+                reply: detail.result || '已完成（无回复内容）',
+                failed: false,
+                detailError: undefined,
+              }))
+            }
             succeeded = true
-          } catch (error) {
-            if (!mountedRef.current || controller.signal.aborted) return
+          } catch {
+            if (!isCurrent(id, gen)) return
             patchEntry(id, runId, (entry) => ({
               ...entry,
-              detailError: errorMessage(error),
+              detailError: '结果读取失败',
               reply: '已完成，但结果读取失败',
               failed: false,
             }))
-            // 详情没有成功读取，不推进本地高水位。
-          } finally {
-            // completed 的 Controller 必须等详情读取结束才清理。
-            if (mountedRef.current) controllers.current.delete(id)
+            // 详情读取不完整，不推进本地高水位。
           }
+          // 终态后订阅已停，abort 旧 Controller 防止残留请求继续工作。
+          controller.abort()
+          deleteIfCurrent(controllers.current, id, controller)
         } else if (event.status === 'failed') {
-          const reason = event.error || 'Run 执行失败'
           patchEntry(id, runId, (entry) => ({
             ...entry,
             runStatus: 'failed',
             attempt: event.attempt,
             error: event.error ?? undefined,
-            reply: reason,
+            reply: event.error || 'Run 执行失败',
             failed: true,
             connection: 'closed',
           }))
           releaseSubscription(id)
-          controllers.current.delete(id)
+          controller.abort()
+          deleteIfCurrent(controllers.current, id, controller)
           succeeded = true
         } else if (event.status === 'cancelled') {
           patchEntry(id, runId, (entry) => ({
@@ -130,7 +204,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
             connection: 'closed',
           }))
           releaseSubscription(id)
-          controllers.current.delete(id)
+          controller.abort()
+          deleteIfCurrent(controllers.current, id, controller)
           succeeded = true
         } else {
           patchEntry(id, runId, (entry) => ({
@@ -143,37 +218,57 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           succeeded = true
         }
 
-        // 只有事件成功处理后才推进高水位。
-        if (!succeeded) return
+        if (!isCurrent(id, gen) || !succeeded) return
+        eventRevisions.current.set(id, (eventRevisions.current.get(id) ?? 0) + 1)
         seenSeq.current.set(runId, event.seq)
         patchEntry(id, runId, (entry) => ({
           ...entry,
           lastSeq: Math.max(entry.lastSeq, event.seq),
         }))
+        // 终态后订阅已永久关闭，旧回调不得再处理迟到的重放事件。
+        if (TERMINAL_STATUSES.has(event.status)) invalidateGeneration(id)
       },
 
       // 暂时性错误由 SSE Client 自行退避，这里只更新连接状态。
       onRetry: () => {
+        if (!isCurrent(id, gen)) return
         patchEntry(id, runId, (entry) => ({ ...entry, connection: 'connecting' }))
       },
 
-      onError: (error: { retryable: boolean; code: string }) => {
-        if (!mountedRef.current) return
+      onError: (error: SseError) => {
+        if (!isCurrent(id, gen)) return
         if (!error.retryable || error.code === 'limit') {
           releaseSubscription(id)
-          controllers.current.delete(id)
+          deleteIfCurrent(controllers.current, id, controller)
           patchEntry(id, runId, (entry) => ({ ...entry, connection: 'error' }))
+          invalidateGeneration(id)
         }
       },
 
       onUnauthorized: () => {
+        // 会话过期是全局事件，不受 generation 限制，必须通知 Session。
         if (!mountedRef.current) return
         releaseSubscription(id)
-        controllers.current.delete(id)
+        deleteIfCurrent(controllers.current, id, controller)
         patchEntry(id, runId, (entry) => ({ ...entry, connection: 'error' }))
+        invalidateGeneration(id)
         onUnauthorized()
       },
     }
+  }
+
+  /** 建立订阅：generation 递增，并以 seenSeq 高水位作为恢复起点。 */
+  function subscribeToRun(id: number, runId: string, controller: AbortController) {
+    const gen = (generations.current.get(id) ?? 0) + 1
+    generations.current.set(id, gen)
+    const subscription = subscribeRunEvents({
+      runId,
+      token: token ?? '',
+      signal: controller.signal,
+      afterSeq: seenSeq.current.get(runId),
+      ...makeEventHandlers(id, runId, controller, gen),
+    })
+    subscriptions.current.set(id, subscription)
   }
 
   function startRun(id: number, message: string, key: string, controller: AbortController) {
@@ -192,16 +287,10 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           connection: 'connecting',
           reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
         }))
-        seenSeq.current.set(accepted.run_id, 0)
-
-        const handlers = makeEventHandlers(id, accepted.run_id, controller)
-        const subscription = subscribeRunEvents({
-          runId: accepted.run_id,
-          token: token ?? '',
-          signal: controller.signal,
-          ...handlers,
-        })
-        subscriptions.current.set(id, subscription)
+        if (!seenSeq.current.has(accepted.run_id)) {
+          seenSeq.current.set(accepted.run_id, 0)
+        }
+        subscribeToRun(id, accepted.run_id, controller)
       } catch (error) {
         if (!mountedRef.current || controller.signal.aborted) return
         patchEntry(id, undefined, (entry) => ({
@@ -210,7 +299,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           connection: 'error',
           reply: errorMessage(error),
         }))
-        controllers.current.delete(id)
+        deleteIfCurrent(controllers.current, id, controller)
       } finally {
         creating.current -= 1
         if (mountedRef.current && creating.current === 0) setBusy(false)
@@ -227,7 +316,9 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     idempotencyKeys.current.set(id, key)
     messages.current.set(id, message)
     controllers.current.set(id, controller)
-    setEntries((previous) => [
+    generations.current.set(id, 0)
+    eventRevisions.current.set(id, 0)
+    updateEntries((previous) => [
       ...previous,
       {
         id,
@@ -242,44 +333,301 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     return true
   }
 
-  /** 重试用同一条本地消息的原始幂等键，UI 暂未接入。 */
-  function retry(id: number) {
+  /** 创建重发：复用原 Idempotency-Key 确认创建结果，不是业务重试。 */
+  function resend(id: number) {
     if (!mountedRef.current || !token) return false
-    const key = idempotencyKeys.current.get(id)
-    const message = messages.current.get(id)
-    if (!key || !message) return false
+    if (!acquireOp(id, 'resend')) return false
 
-    const controller = new AbortController()
-    controllers.current.set(id, controller)
-    patchEntry(id, undefined, (entry) => ({
-      ...entry,
-      failed: false,
-      connection: 'idle',
-      reply: '正在提交…',
-      detailError: undefined,
-      error: undefined,
-    }))
-    startRun(id, message, key, controller)
+    void (async () => {
+      try {
+        const entry = findEntry(id)
+        const key = idempotencyKeys.current.get(id)
+        const message = messages.current.get(id)
+        if (!key || !message || entry?.runId) return
+
+        // 固定清理顺序：失效旧回调 → 关旧订阅 → abort 旧 Controller → 身份删除 → 新建。
+        invalidateGeneration(id)
+        releaseSubscription(id)
+        abortRunController(id)
+        const controller = new AbortController()
+        controllers.current.set(id, controller)
+
+        patchEntry(id, undefined, (prev) => ({
+          ...prev,
+          connection: 'connecting',
+          reply: '正在确认创建结果…',
+        }))
+
+        const accepted = await createAgentRun(api, message, key, controller.signal)
+        if (!mountedRef.current || controllers.current.get(id) !== controller) return
+
+        patchEntry(id, undefined, (prev) => ({
+          ...prev,
+          runId: accepted.run_id,
+          runStatus: accepted.status,
+          connection: 'connecting',
+          reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
+          detailError: undefined,
+          cancelError: undefined,
+          syncError: undefined,
+        }))
+        if (!seenSeq.current.has(accepted.run_id)) {
+          seenSeq.current.set(accepted.run_id, 0)
+        }
+        subscribeToRun(id, accepted.run_id, controller)
+      } catch (error) {
+        if (!mountedRef.current) return
+        patchEntry(id, undefined, (entry) => ({
+          ...entry,
+          connection: 'error',
+          reply: errorMessage(error),
+        }))
+      } finally {
+        releaseOp(id, 'resend')
+      }
+    })()
     return true
   }
 
-  /** 主动取消只终止创建请求或订阅，不写成业务失败。 */
+  /** 业务重试：调用后端 retry 接口复用原 Run ID，不走创建请求。 */
+  function retry(id: number) {
+    if (!mountedRef.current || !token) return false
+    if (!acquireOp(id, 'retry')) return false
+
+    void (async () => {
+      const entryAtStart = findEntry(id)
+      const runId = entryAtStart?.runId
+      let controller: AbortController | null = null
+      try {
+        if (!runId || entryAtStart?.runStatus !== 'failed') return
+
+        // 重试前清理旧订阅与旧 Controller，并使旧回调失效。
+        invalidateGeneration(id)
+        releaseSubscription(id)
+        abortRunController(id)
+        controller = new AbortController()
+        controllers.current.set(id, controller)
+
+        patchEntry(id, runId, (prev) => ({
+          ...prev,
+          connection: 'connecting',
+          reply: '正在重试…',
+          syncError: undefined,
+          cancelError: undefined,
+        }))
+
+        let attempt = entryAtStart.attempt ?? 0
+        if (attempt < 1) {
+          const detail = await getAgentRun(api, runId, controller?.signal)
+          if (!mountedRef.current || controllers.current.get(id) !== controller) return
+          attempt = detail.attempt
+        }
+
+        const accepted = await retryAgentRun(api, runId, attempt, controller?.signal)
+        if (!mountedRef.current || controllers.current.get(id) !== controller) return
+
+        patchEntry(id, runId, (prev) => ({
+          ...prev,
+          runStatus: accepted.status,
+          failed: false,
+          error: undefined,
+          detailError: undefined,
+          result: undefined,
+          connection: 'connecting',
+          reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
+        }))
+        if (controller) subscribeToRun(id, runId, controller)
+      } catch (error) {
+        if (!mountedRef.current) return
+        if (error instanceof ApiError && error.status === 409) {
+          // 409 后以 GET Detail 的权威状态协调，不凭错误文案猜测。
+          const gen = generations.current.get(id) ?? 0
+          const detail = await syncRunDetail(id, runId ?? '', gen)
+          if (!isCurrent(id, gen)) return
+          if (!detail) {
+            // 权威状态同步失败：保留 failed 真实状态，连接标记为 error。
+            patchEntry(id, runId ?? '', (entry) => ({
+              ...entry,
+              connection: 'error',
+            }))
+            return
+          }
+          if (TERMINAL_STATUSES.has(detail.status)) {
+            releaseSubscription(id)
+            abortRunController(id)
+            patchEntry(id, runId ?? '', (entry) => ({
+              ...entry,
+              connection: 'closed',
+              reply: terminalReplyFor(entry),
+            }))
+            invalidateGeneration(id)
+            return
+          }
+          // queued / running：用当前 Controller 恢复订阅（afterSeq 延续高水位）。
+          if (controller) subscribeToRun(id, runId ?? '', controller)
+          return
+        }
+        patchEntry(id, runId ?? '', (entry) => ({
+          ...entry,
+          connection: 'error',
+          reply: errorMessage(error),
+        }))
+      } finally {
+        releaseOp(id, 'retry')
+      }
+    })()
+    return true
+  }
+
+  function terminalReplyFor(entry: ChatEntry) {
+    if (entry.runStatus === 'completed') return entry.result || '已完成'
+    if (entry.runStatus === 'cancelled') return '任务已取消'
+    if (entry.runStatus === 'failed') return entry.error || 'Run 执行失败'
+    return 'Run 已结束'
+  }
+
+  /** 409 后刷新权威状态；只有仍有效的请求才能写入 syncError。 */
+  function syncRunDetail(
+    id: number,
+    runId: string,
+    gen: number,
+  ): Promise<AgentRunDetail | null> {
+    const revisionBefore = eventRevisions.current.get(id) ?? 0
+    const previous = syncControllers.current.get(id)
+    if (previous) {
+      // 新请求开始前 abort 旧请求，并身份检查删除。
+      previous.abort()
+      deleteIfCurrent(syncControllers.current, id, previous)
+    }
+    const controller = new AbortController()
+    syncControllers.current.set(id, controller)
+
+    return (async () => {
+      try {
+        const detail = await getAgentRun(api, runId, controller.signal)
+        if (!isCurrent(id, gen)) return null
+        if ((eventRevisions.current.get(id) ?? 0) !== revisionBefore) return null
+        patchEntry(id, runId, (entry) => {
+          if (detail.attempt < (entry.attempt ?? 0)) return entry
+          return {
+            ...entry,
+            runStatus: detail.status,
+            attempt: detail.attempt,
+            error: detail.status === 'failed' ? detail.error ?? undefined : undefined,
+            result:
+              detail.status === 'completed' ? detail.result ?? undefined : entry.result,
+            failed: detail.status === 'failed',
+            reply:
+              detail.status === 'completed'
+                ? detail.result || '已完成'
+                : detail.status === 'failed'
+                  ? detail.error || 'Run 执行失败'
+                  : detail.status === 'cancelled'
+                    ? '任务已取消'
+                    : entry.reply,
+          }
+        })
+        return detail
+      } catch (error) {
+        // 被替换、已 abort 或 generation 已变化的旧请求，不得写入 syncError。
+        if (!isCurrent(id, gen) || controller.signal.aborted) return null
+        patchEntry(id, runId, (entry) => ({
+          ...entry,
+          syncError: errorMessage(error),
+        }))
+        return null
+      } finally {
+        deleteIfCurrent(syncControllers.current, id, controller)
+      }
+    })()
+  }
+
+  /** 取消：两个分支全程持有 activeOps 锁。 */
   function cancel(id: number) {
     if (!mountedRef.current) return
-    const controller = controllers.current.get(id)
-    releaseSubscription(id)
-    controllers.current.delete(id)
-    controller?.abort()
-    patchEntry(id, undefined, (entry) => ({
-      ...entry,
-      reply: '已取消',
-      failed: false,
-      connection: 'closed',
-    }))
+    if (!acquireOp(id, 'cancel')) return
+    const gen = generations.current.get(id) ?? 0
+
+    void (async () => {
+      try {
+        const entry = findEntry(id)
+        const runId = entry?.runId
+
+        if (!runId) {
+          // 创建结果未知：只停止本地等待，不伪造 runStatus。
+          invalidateGeneration(id)
+          releaseSubscription(id)
+          abortRunController(id)
+          patchEntry(id, undefined, (prev) => ({
+            ...prev,
+            reply: '已停止等待创建结果',
+            failed: false,
+            connection: 'closed',
+          }))
+          return
+        }
+
+        if (cancelControllers.current.has(id)) return
+        const cancelController = new AbortController()
+        cancelControllers.current.set(id, cancelController)
+
+        try {
+          const detail = await cancelAgentRun(api, runId, cancelController.signal)
+          if (!isCurrent(id, gen)) return
+          patchEntry(id, runId, (prev) => ({
+            ...prev,
+            runStatus: detail.status,
+            failed: detail.status === 'failed',
+            reply:
+              detail.status === 'cancelled'
+                ? '任务已取消'
+                : detail.status === 'completed'
+                  ? detail.result || '已完成'
+                  : detail.status === 'failed'
+                    ? detail.error || 'Run 执行失败'
+                    : 'Run 已结束',
+            connection: 'closed',
+            cancelError: undefined,
+          }))
+          releaseSubscription(id)
+          abortRunController(id)
+          invalidateGeneration(id)
+        } catch (error) {
+          if (!isCurrent(id, gen) || cancelController.signal.aborted) return
+          if (error instanceof ApiError && error.status === 409) {
+            // 409 后以 GET Detail 的权威状态协调，不凭错误文案猜测。
+            const detail = await syncRunDetail(id, runId, gen)
+            if (!detail || !isCurrent(id, gen)) return
+            if (TERMINAL_STATUSES.has(detail.status)) {
+              releaseSubscription(id)
+              abortRunController(id)
+              patchEntry(id, runId, (prev) => ({
+                ...prev,
+                connection: 'closed',
+                reply: terminalReplyFor(prev),
+              }))
+              invalidateGeneration(id)
+            }
+            return
+          }
+          patchEntry(id, runId, (prev) => ({
+            ...prev,
+            cancelError: errorMessage(error),
+            reply: `取消失败：${errorMessage(error)}`,
+          }))
+        } finally {
+          deleteIfCurrent(cancelControllers.current, id, cancelController)
+        }
+      } finally {
+        releaseOp(id, 'cancel')
+      }
+    })()
   }
 
   return (
-    <AgentChatContext.Provider value={{ entries, busy, draft, setDraft, send, retry, cancel }}>
+    <AgentChatContext.Provider
+      value={{ entries, busy, draft, setDraft, send, retry, resend, cancel }}
+    >
       {children}
     </AgentChatContext.Provider>
   )

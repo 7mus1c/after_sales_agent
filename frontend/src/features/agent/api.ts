@@ -49,3 +49,28 @@ export function getAgentRun(
     { signal },
   )
 }
+
+/** POST /agent/runs/{run_id}/retry，body 为后端 AgentRunRetryRequest。 */
+export function retryAgentRun(
+  api: AuthenticatedRequest,
+  runId: string,
+  attempt: number,
+  signal?: AbortSignal,
+) {
+  return api<AgentRunAccepted>(
+    `/agent/runs/${encodeURIComponent(runId)}/retry`,
+    { method: 'POST', body: { attempt }, signal },
+  )
+}
+
+/** POST /agent/runs/{run_id}/cancel，返回取消后的 Run 详情。 */
+export function cancelAgentRun(
+  api: AuthenticatedRequest,
+  runId: string,
+  signal?: AbortSignal,
+) {
+  return api<AgentRunDetail>(
+    `/agent/runs/${encodeURIComponent(runId)}/cancel`,
+    { method: 'POST', signal },
+  )
+}

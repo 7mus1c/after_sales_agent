@@ -26,6 +26,10 @@ export interface ChatEntry {
   error?: string
   /** completed 后详情读取失败的连接层错误，与业务 error 分开。 */
   detailError?: string
+  /** 后端 cancel 请求失败的业务冲突提示。 */
+  cancelError?: string
+  /** 409 后 GET Detail 同步权威状态失败，与 error/detailError/cancelError 分开。 */
+  syncError?: string
   connection: ChatConnectionStatus
   idempotencyKey: string
 }
@@ -37,6 +41,7 @@ export const AgentChatContext = createContext<{
   setDraft: (value: string) => void
   send: (message: string) => boolean
   retry: (id: number) => boolean
+  resend: (id: number) => boolean
   cancel: (id: number) => void
 } | null>(null)
 
