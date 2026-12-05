@@ -11,13 +11,16 @@ type RequestOptions = {
   token?: string
   method?: 'POST' | 'PATCH'
   body?: object
+  headers?: Record<string, string>
   signal?: AbortSignal
 }
 
 export type AuthenticatedRequest = <T>(path: string, options?: Omit<RequestOptions, 'token'>) => Promise<T>
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const headers = new Headers({ Accept: 'application/json' })
+  // 先放额外 headers，再用默认值覆盖，保证认证和内容类型不会被调用方改写。
+  const headers = new Headers(options.headers)
+  headers.set('Accept', 'application/json')
   if (options.token) headers.set('Authorization', `Bearer ${options.token}`)
   if (options.body) headers.set('Content-Type', 'application/json')
 
