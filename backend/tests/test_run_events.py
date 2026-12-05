@@ -603,6 +603,75 @@ async def test_step_event_database_constraints_reject_bad_structure(client, test
     ]
 
 
+async def test_step_event_rejected_when_session_has_stale_run_state(client, test_token):
+    """回归：Session 缓存的过期 Run 状态不得导致 Step 事件写入。
+
+    Session A 先加载 AgentRun（身份映射缓存 status=running）；
+    Session B 随后取消该 Run 并提交；Session A 再调用 record_step_event。
+    SELECT FOR UPDATE + populate_existing 必须刷新缓存对象，
+    看到真实的 CANCELLED 状态并拒绝写入。
+    """
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()  # running，attempt=1
+
+    session_a = TestSessionLocal()
+    try:
+        # Session A：在取消之前加载 AgentRun，身份映射中缓存 RUNNING 状态。
+        stale = await session_a.scalar(
+            select(AgentRun).where(AgentRun.id == UUID(run_id))
+        )
+        assert stale is not None
+        assert stale.status == AgentRunStatus.RUNNING
+
+        # Session B：取消该 Run 并提交。
+        async with TestSessionLocal.begin() as db_b:
+            cancelled = await db_b.get(AgentRun, UUID(run_id))
+            cancelled.status = AgentRunStatus.CANCELLED
+            await run_event_service.record_status_event(
+                db_b,
+                UUID(run_id),
+                status=AgentRunStatus.CANCELLED,
+                attempt=1,
+            )
+
+        # Session A：调用 record_step_event（不人为 expire/refresh Session A）。
+        # Session A 的事务由 autobegin 隐式开启，与首次加载处于同一事务上下文。
+        result = await run_event_service.record_step_event(
+            session_a,
+            UUID(run_id),
+            event_type=RunEventType.STEP_STARTED,
+            attempt=1,
+            step_id=uuid4(),
+            step_name="agent",
+        )
+        assert result is None
+
+        # populate_existing 已刷新 Session A 的缓存对象。
+        assert stale.status == AgentRunStatus.CANCELLED
+        await session_a.rollback()  # 释放 autobegin 事务，无写入需要提交
+    finally:
+        await session_a.close()
+
+    # 事件历史没有新增 Step 事件：queued / running / cancelled。
+    async with TestSessionLocal() as db:
+        events = await run_event_service.list_run_events(db, UUID(run_id))
+        assert [event.event_type for event in events] == [
+            RunEventType.STATUS_CHANGED,
+            RunEventType.STATUS_CHANGED,
+            RunEventType.STATUS_CHANGED,
+        ]
+        assert not any(
+            event.event_type in (RunEventType.STEP_STARTED, RunEventType.STEP_COMPLETED, RunEventType.STEP_FAILED)
+            for event in events
+        )
+
+    # 最终 Run 状态为 CANCELLED。
+    async with TestSessionLocal() as db:
+        final = await db.get(AgentRun, UUID(run_id))
+        assert final.status == AgentRunStatus.CANCELLED
+
+
 async def test_record_event_python_validation(client, test_token):
     """record_event 的 Python 层结构校验先于数据库约束。"""
 

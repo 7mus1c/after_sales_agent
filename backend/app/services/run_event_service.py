@@ -120,7 +120,13 @@ async def record_step_event(
     """写入一次节点执行的 Step 事件，事务由调用方控制，不 commit。
 
     锁顺序：先对 AgentRun 执行 SELECT FOR UPDATE（与取消、重试的写回
-    串行化），再校验 Run 状态与 attempt：
+    串行化），再校验 Run 状态与 attempt。
+
+    查询必须带 populate_existing=True：Session 身份映射里可能残留本事务
+    早先加载的旧 AgentRun 对象（例如 Run 随后被其他会话取消并提交），
+    普通查询不会刷新它，会读到过期的 RUNNING 状态导致过期写入。
+    一次 FOR UPDATE 查询同时完成加锁与强制刷新。
+
     - Run 不存在或不在 RUNNING 状态（已取消/已完成等）→ 不写入，返回 None；
     - attempt 与 Run 当前尝试不匹配（旧 Worker 的过期写入）→ 不写入，返回 None；
     - 匹配时调用 record_event() 并返回创建的事件。
@@ -132,14 +138,15 @@ async def record_step_event(
             f"收到：{event_type}"
         )
 
-    locked = await db.scalar(
-        select(AgentRun.id).where(AgentRun.id == run_id).with_for_update()
+    run = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
-    if locked is None:
+    if run is None:
         return None
-
-    run = await db.get(AgentRun, run_id)
-    if run is None or run.status != AgentRunStatus.RUNNING:
+    if run.status != AgentRunStatus.RUNNING:
         return None
     if run.attempt != attempt:
         return None
