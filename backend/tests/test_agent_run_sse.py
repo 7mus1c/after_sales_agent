@@ -2,17 +2,17 @@
 
 import asyncio
 import json
+from datetime import timedelta
 from uuid import UUID
 
 import pytest
-from app.api.v1 import agent as agent_api
 from app.core.security import create_access_token
 from app.models import Permission, Role, RolePermission, Tenant, User, UserRole
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.services import agent_run_service, run_event_service
 from app.services import run_event_stream_service as stream_service
 from app.workers import agent_runs
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from tests.fixtures.auth import create_test_user
 from tests.fixtures.database import TestSessionLocal
 
@@ -39,9 +39,31 @@ async def _submit(client, token, message="查询我的工单"):
     return response.json()["run_id"]
 
 
-async def _claim():
+async def _claim(run_id):
+    """只领取指定 Run，不碰全局 Worker 队列里的其他 queued Run。"""
+
+    target_id = UUID(run_id)
     async with TestSessionLocal.begin() as db:
-        return await agent_run_service.claim_next_run(db, 30)
+        run = await db.scalar(
+            update(AgentRun)
+            .where(
+                AgentRun.id == target_id,
+                AgentRun.status == AgentRunStatus.QUEUED,
+            )
+            .values(
+                status=AgentRunStatus.RUNNING,
+                attempt=AgentRun.attempt + 1,
+                started_at=func.clock_timestamp(),
+                deadline_at=func.clock_timestamp() + timedelta(seconds=30),
+            )
+            .returning(AgentRun)
+        )
+        assert run is not None, f"Run {run_id} 当前不在 queued 状态"
+        # 与 claim_next_run 一致：状态和 running 事件在同一事务提交。
+        await run_event_service.record_status_event(
+            db, run.id, status=AgentRunStatus.RUNNING, attempt=run.attempt
+        )
+        return run
 
 
 async def _fail(run, error="测试失败"):
@@ -134,7 +156,7 @@ async def test_sse_basic_event_push(client, test_token):
     """A：历史事件按 seq 升序推送，帧格式与响应头正确。"""
 
     run_id = await _submit(client, test_token)
-    run = await _claim()
+    run = await _claim(run_id)
     await _fail(run)
 
     response = await client.get(_stream_url(run_id), headers=_auth(test_token))
@@ -159,7 +181,7 @@ async def test_sse_after_seq_and_last_event_id(client, test_token):
     """B/C：after_seq 补齐；Last-Event-ID 优先且严格校验。"""
 
     run_id = await _submit(client, test_token)
-    run = await _claim()
+    run = await _claim(run_id)
     await _fail(run)
     url = _stream_url(run_id)
 
@@ -234,7 +256,8 @@ async def test_sse_permission_and_ownership(
         )
     ).status_code == 404
 
-    # 权限不足返回 403；放在归属校验之后，避免权限缺失掩盖 404 语义。
+    # 生产代码里权限校验先于 Run 查询；删掉 ticket:read 后所有请求都会先拿到
+    # 403，所以这一步必须放在上面的 404 场景之后执行。
     async with TestSessionLocal.begin() as db:
         permission_id = await db.scalar(
             select(Permission.id).where(Permission.code == "ticket:read")
@@ -314,7 +337,7 @@ async def test_sse_generator_receives_events_after_start(client, test_token, tes
     await asyncio.wait_for(polled.wait(), timeout=2)
     assert "seq\":1" in await asyncio.wait_for(first, timeout=2)
 
-    await _claim()
+    await _claim(run_id)
     second = await asyncio.wait_for(stream.__anext__(), timeout=2)
     assert second.startswith("id: 2\n")
     assert '"status":"running"' in second
@@ -340,7 +363,7 @@ async def test_sse_heartbeat_keeps_cursor(client, test_token, test_user):
     heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
     assert heartbeat == ": heartbeat\n\n"
 
-    await _claim()
+    await _claim(run_id)
     frame = await asyncio.wait_for(stream.__anext__(), timeout=2)
     assert frame.startswith("id: 2\n")
     await stream.aclose()
@@ -351,7 +374,7 @@ async def test_sse_closes_on_terminal(client, test_token, test_user, terminal):
     """G：三种终态事件发完后连接正常结束。"""
 
     run_id = await _submit(client, test_token)
-    run = await _claim()
+    run = await _claim(run_id)
     if terminal == "completed":
         await _complete(run)
     elif terminal == "failed":
@@ -385,7 +408,7 @@ async def test_sse_terminal_drains_history_in_batches(client, test_token, test_u
     """G：Run 已终态但事件分多批时先补齐再关闭，不因批次含终态就提前结束。"""
 
     run_id = await _submit(client, test_token)
-    await _claim()
+    await _claim(run_id)
     async with TestSessionLocal.begin() as db:
         await db.execute(
             update(AgentRun)
@@ -560,7 +583,7 @@ async def test_sse_auth_session_closed_before_stream(
     """D/I：认证阶段的 Session 在首条 SSE 帧格式化之前已关闭。"""
 
     run_id = await _submit(client, test_token)
-    await _fail(await _claim())
+    await _fail(await _claim(run_id))
     tracker = TrackingFactory(TestSessionLocal)
     monkeypatch.setattr(stream_service, "get_session_factory", lambda: tracker)
     original_format = stream_service.format_event
