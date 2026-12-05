@@ -10,6 +10,14 @@ export type ChatConnectionStatus =
   | 'error'
   | 'closed'
 
+/** 创建请求的阶段，与 Run 业务状态（runStatus）严格分离。 */
+export type CreationState =
+  | 'submitting'
+  | 'confirmed'
+  | 'failed'
+  | 'unknown'
+  | 'stopped'
+
 export interface ChatEntry {
   id: number
   message: string
@@ -32,7 +40,13 @@ export interface ChatEntry {
   syncError?: string
   connection: ChatConnectionStatus
   idempotencyKey: string
+  /** 创建请求阶段，与 runStatus 分离。 */
+  creationState: CreationState
+  /** 创建请求因幂等键冲突被拒；此时复用原键重发必然再次失败。 */
+  idempotencyConflict?: boolean
 }
+
+export type UiOperationKind = 'retry' | 'cancel' | 'resend'
 
 export const AgentChatContext = createContext<{
   entries: ChatEntry[]
@@ -43,6 +57,8 @@ export const AgentChatContext = createContext<{
   retry: (id: number) => boolean
   resend: (id: number) => boolean
   cancel: (id: number) => void
+  /** activeOps Map 的只读 UI 镜像；仅用于按钮展示，互斥权威仍是 Provider 内的 Map。 */
+  activeOps: Readonly<Record<number, UiOperationKind>>
 } | null>(null)
 
 export function useAgentChat() {

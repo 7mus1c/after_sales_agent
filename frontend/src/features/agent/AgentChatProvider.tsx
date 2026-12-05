@@ -5,7 +5,8 @@ import { useSession } from '../auth/session'
 import { cancelAgentRun, createAgentRun, getAgentRun, retryAgentRun } from './api'
 import type { AgentRunDetail } from './api'
 import { AgentChatContext } from './chat'
-import type { ChatEntry } from './chat'
+import type { ChatEntry, UiOperationKind } from './chat'
+import { classifyCreationFailure } from './RunStatusPanel'
 import { subscribeRunEvents } from './sse/runEventStream'
 import { TERMINAL_STATUSES } from './sse/types'
 import type { RunEventPayload, SseError, Subscription } from './sse/types'
@@ -17,6 +18,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
   const [entries, setEntries] = useState<ChatEntry[]>([])
   const [busy, setBusy] = useState(false)
   const [draft, setDraft] = useState('')
+  /** activeOps Map 的只读 UI 镜像，仅用于按钮展示；互斥权威仍是 activeOps Map。 */
+  const [uiActiveOps, setUiActiveOps] = useState<Record<number, UiOperationKind>>({})
 
   const nextId = useRef(0)
   const mountedRef = useRef(true)
@@ -124,11 +127,19 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
   function acquireOp(id: number, op: OperationKind) {
     if (activeOps.current.has(id)) return false
     activeOps.current.set(id, op)
+    setUiActiveOps((previous) => ({ ...previous, [id]: op }))
     return true
   }
 
   function releaseOp(id: number, op: OperationKind) {
-    deleteIfCurrent(activeOps.current, id, op)
+    if (activeOps.current.get(id) === op) {
+      activeOps.current.delete(id)
+      setUiActiveOps((previous) => {
+        if (previous[id] !== op) return previous
+        const { [id]: _removed, ...rest } = previous
+        return rest
+      })
+    }
   }
 
   function makeEventHandlers(
@@ -284,6 +295,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           ...entry,
           runId: accepted.run_id,
           runStatus: accepted.status,
+          creationState: 'confirmed',
+          idempotencyConflict: undefined,
           connection: 'connecting',
           reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
         }))
@@ -293,11 +306,15 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         subscribeToRun(id, accepted.run_id, controller)
       } catch (error) {
         if (!mountedRef.current || controller.signal.aborted) return
+        // 创建结果不确定（网络/5xx/408/429）归 unknown；明确被拒归 failed。
+        const kind = classifyCreationFailure(error)
         patchEntry(id, undefined, (entry) => ({
           ...entry,
-          failed: true,
+          failed: kind === 'failed',
           connection: 'error',
           reply: errorMessage(error),
+          creationState: kind,
+          idempotencyConflict: kind === 'failed' && error instanceof ApiError && error.status === 409,
         }))
         deleteIfCurrent(controllers.current, id, controller)
       } finally {
@@ -326,6 +343,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         lastSeq: 0,
         connection: 'idle',
         idempotencyKey: key,
+        creationState: 'submitting',
         reply: '正在提交…',
       },
     ])
@@ -339,32 +357,36 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     if (!acquireOp(id, 'resend')) return false
 
     void (async () => {
+      let controller: AbortController | null = null
       try {
         const entry = findEntry(id)
         const key = idempotencyKeys.current.get(id)
         const message = messages.current.get(id)
-        if (!key || !message || entry?.runId) return
+        if (!key || !message || entry?.runId || entry?.idempotencyConflict) return
 
         // 固定清理顺序：失效旧回调 → 关旧订阅 → abort 旧 Controller → 身份删除 → 新建。
         invalidateGeneration(id)
         releaseSubscription(id)
         abortRunController(id)
-        const controller = new AbortController()
+        controller = new AbortController()
         controllers.current.set(id, controller)
 
         patchEntry(id, undefined, (prev) => ({
           ...prev,
+          creationState: 'submitting',
           connection: 'connecting',
           reply: '正在确认创建结果…',
         }))
 
-        const accepted = await createAgentRun(api, message, key, controller.signal)
+        const accepted = await createAgentRun(api, message, key, controller?.signal)
         if (!mountedRef.current || controllers.current.get(id) !== controller) return
 
         patchEntry(id, undefined, (prev) => ({
           ...prev,
           runId: accepted.run_id,
           runStatus: accepted.status,
+          creationState: 'confirmed',
+          idempotencyConflict: undefined,
           connection: 'connecting',
           reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
           detailError: undefined,
@@ -376,11 +398,15 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         }
         subscribeToRun(id, accepted.run_id, controller)
       } catch (error) {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || controller?.signal.aborted) return
+        const kind = classifyCreationFailure(error)
         patchEntry(id, undefined, (entry) => ({
           ...entry,
+          failed: kind === 'failed',
           connection: 'error',
           reply: errorMessage(error),
+          creationState: kind,
+          idempotencyConflict: kind === 'failed' && error instanceof ApiError && error.status === 409,
         }))
       } finally {
         releaseOp(id, 'resend')
@@ -571,6 +597,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           abortRunController(id)
           patchEntry(id, undefined, (prev) => ({
             ...prev,
+            creationState: 'stopped',
             reply: '已停止等待创建结果',
             failed: false,
             connection: 'closed',
@@ -637,7 +664,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
 
   return (
     <AgentChatContext.Provider
-      value={{ entries, busy, draft, setDraft, send, retry, resend, cancel }}
+      value={{ entries, busy, draft, setDraft, send, retry, resend, cancel, activeOps: uiActiveOps }}
     >
       {children}
     </AgentChatContext.Provider>

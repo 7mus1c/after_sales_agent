@@ -7,3 +7,36 @@
 .message-label { display: block; color: var(--muted); font-size: .81rem; font-weight: 650; }
 .composer { display: grid; gap: 9px; padding: 16px; border-top: 1px solid var(--line); }
 .composer button { justify-self: end; min-width: 82px; }
+
+/* —— Run 状态与时间线展示（8.12.3） —— */
+.run-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .78rem; }
+.run-badge { padding: 2px 9px; border-radius: 999px; font-weight: 650; background: var(--pale); color: var(--green); }
+.run-badge.run-queued { background: var(--line); color: var(--ink); }
+.run-badge.run-running { background: var(--green); color: #fff; }
+.run-badge.run-completed { background: var(--pale); color: var(--green); }
+.run-badge.run-failed { background: #fdf0ef; color: #842424; }
+.run-badge.run-cancelled { background: var(--line); color: var(--muted); font-style: italic; }
+.run-badge.creation-submitting, .run-badge.creation-unknown { background: #fff7e6; color: #8a5b00; border: 1px solid #e6c98a; }
+.run-badge.creation-failed { background: #fdf0ef; color: #842424; }
+.run-badge.creation-stopped { background: var(--line); color: var(--muted); }
+.conn-chip { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); background: var(--paper); }
+.conn-chip.conn-live { color: var(--green); border-color: var(--green); }
+.conn-chip.conn-connecting, .conn-chip.conn-interrupted { color: #8a5b00; border-color: #e6c98a; }
+.conn-chip.conn-error { color: #842424; border-color: #842424; }
+.run-attempt { color: var(--muted); }
+.phase-indicator { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: .78rem; color: var(--muted); }
+.phase-node { padding: 1px 9px; border-radius: 999px; border: 1px dashed var(--line); background: var(--paper); }
+.phase-node.phase-current { background: var(--green); color: #fff; border-style: solid; border-color: var(--green); font-weight: 650; }
+.phase-node.phase-reached { background: var(--pale); color: var(--green); border-style: solid; border-color: var(--pale); }
+.phase-node.phase-unconfirmed { color: var(--muted); }
+.phase-caption { font-size: .72rem; }
+.entry-actions { display: flex; gap: 8px; }
+.entry-actions button { min-width: 76px; }
+.entry-notices { display: grid; gap: 6px; max-width: 90%; }
+.notice { padding: 7px 11px; border-radius: 8px; font-size: .85rem; display: grid; gap: 2px; }
+.notice-label { font-size: .74rem; font-weight: 650; color: var(--muted); }
+.notice-error { background: #fdf0ef; color: #842424; }
+.notice-warn { background: #fff7e6; color: #8a5b00; }
+.notice-muted { background: var(--paper); border: 1px solid var(--line); color: var(--muted); }
+.entry-warn { color: #8a5b00; }
+.entry-error { color: #842424; }

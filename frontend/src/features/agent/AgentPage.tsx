@@ -1,10 +1,22 @@
 import type { FormEvent } from 'react'
 import { Link } from 'react-router'
 import { useAgentChat } from './chat'
+import {
+  CONNECTION_HINT,
+  CONNECTION_LABEL,
+  PHASE_CAPTION,
+  canCancel,
+  canResend,
+  canRetry,
+  collectNotices,
+  entryBody,
+  phaseIndicator,
+  runBadge,
+} from './RunStatusPanel'
 import './agent.css'
 
 export function AgentPage() {
-  const { entries, busy, draft, setDraft, send } = useAgentChat()
+  const { entries, busy, draft, setDraft, send, retry, resend, cancel, activeOps } = useAgentChat()
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -23,13 +35,82 @@ export function AgentPage() {
           <h2>你想处理什么工单？</h2>
           <button onClick={() => setDraft('查询我的工单')}>查询我的工单</button>
         </div>}
-        {entries.map((entry) => <div key={entry.id} className="chat-turn">
-          <div className="bubble user-bubble prewrap">{entry.message}</div>
-          <div className={`bubble prewrap${entry.failed ? ' failed' : ''}`}>
-            <span className="message-label">{entry.failed ? '请求未完成' : 'Agent'}</span>
-            {entry.reply ?? '正在处理…'}
+        {entries.map((entry) => {
+          const badge = runBadge(entry)
+          const nodes = phaseIndicator(entry.runStatus)
+          const body = entryBody(entry)
+          const notices = collectNotices(entry)
+          const op = activeOps[entry.id]
+          return <div key={entry.id} className="chat-turn" data-entry-id={entry.id}>
+            <div className="run-meta">
+              <span className={`run-badge ${badge.kind}`} data-testid={`run-badge-${entry.id}`}>{badge.text}</span>
+              <span
+                className={`conn-chip conn-${entry.connection}`}
+                data-testid={`conn-chip-${entry.id}`}
+                title={CONNECTION_HINT[entry.connection]}
+              >
+                {CONNECTION_LABEL[entry.connection]}
+              </span>
+              {entry.attempt !== undefined && (
+                <span className="run-attempt" data-testid={`attempt-${entry.id}`}>第 {entry.attempt} 次尝试</span>
+              )}
+            </div>
+            {nodes && <div className="phase-indicator" aria-label="运行阶段指示">
+              {nodes.map((node, index) => (
+                <span key={node.label + index} className="phase-wrap">
+                  {index > 0 && <span className="phase-arrow" aria-hidden="true">→</span>}
+                  <span className={`phase-node phase-${node.state}`}>{node.label}</span>
+                </span>
+              ))}
+              <span className="phase-caption">{PHASE_CAPTION}</span>
+            </div>}
+            <div className="bubble user-bubble prewrap">{entry.message}</div>
+            <div className={`bubble prewrap${entry.failed ? ' failed' : ''}`}>
+              <span className="message-label">{entry.failed ? '请求未完成' : 'Agent'}</span>
+              {body && (
+                <span
+                  className={body.kind === 'body' ? 'prewrap' : `entry-${body.kind}`}
+                  data-testid={`body-${entry.id}`}
+                >
+                  {body.text}
+                </span>
+              )}
+            </div>
+            {notices.length > 0 && <div className="entry-notices" data-testid={`notices-${entry.id}`}>
+              {notices.map((notice) => (
+                <div key={notice.label} className={`notice notice-${notice.kind}`}>
+                  <span className="notice-label">{notice.label}</span>
+                  <span className="prewrap">{notice.text}</span>
+                </div>
+              ))}
+            </div>}
+            {(canRetry(entry) || canCancel(entry) || canResend(entry)) && (
+              <div className="entry-actions" data-testid={`actions-${entry.id}`}>
+                {canRetry(entry) && <button
+                  data-testid={`retry-${entry.id}`}
+                  disabled={op !== undefined}
+                  onClick={() => retry(entry.id)}
+                >
+                  {op === 'retry' ? '重试中…' : '重试'}
+                </button>}
+                {canCancel(entry) && <button
+                  data-testid={`cancel-${entry.id}`}
+                  disabled={op !== undefined}
+                  onClick={() => cancel(entry.id)}
+                >
+                  {op === 'cancel' ? '取消中…' : '取消'}
+                </button>}
+                {canResend(entry) && <button
+                  data-testid={`resend-${entry.id}`}
+                  disabled={op !== undefined}
+                  onClick={() => resend(entry.id)}
+                >
+                  {op === 'resend' ? '确认中…' : '确认创建结果'}
+                </button>}
+              </div>
+            )}
           </div>
-        </div>)}
+        })}
       </div>
       <form className="composer" onSubmit={submit}>
         <label htmlFor="agent-message">发送消息</label>

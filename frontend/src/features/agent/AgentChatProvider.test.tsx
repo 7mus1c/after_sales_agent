@@ -80,7 +80,7 @@ function detailOf(status: RunEventPayload['status'], overrides: Partial<Record<s
 }
 
 function Harness() {
-  const { entries, busy, send, retry, resend, cancel } = useAgentChat()
+  const { entries, busy, send, retry, resend, cancel, activeOps } = useAgentChat()
   renderLog.push(entries.map((entry) => entry.reply ?? '').join('|'))
   return (
     <div>
@@ -90,6 +90,7 @@ function Harness() {
       <button onClick={() => cancel(0)}>cancel</button>
       <span data-testid="busy">{String(busy)}</span>
       <span data-testid="count">{entries.length}</span>
+      <span data-testid="active-ops">{JSON.stringify(activeOps)}</span>
       {entries.map((entry) => (
         <div key={entry.id} data-testid={`entry-${entry.id}`}>
           <span data-testid={`reply-${entry.id}`}>{entry.reply}</span>
@@ -172,7 +173,7 @@ describe('AgentChatProvider 后台 Run 模式：基础流程', () => {
   })
 
   it('创建失败时标记 failed，不建立订阅', async () => {
-    mocks.createAgentRun.mockRejectedValue(new Error('创建失败'))
+    mocks.createAgentRun.mockRejectedValue(new ApiError('创建失败', 422))
     renderProvider()
     await clickSend()
 
@@ -426,7 +427,7 @@ describe('AgentChatProvider 后台 Run 模式：基础流程', () => {
   })
 
   it('创建请求失败不影响其他正在运行的 Run', async () => {
-    mocks.createAgentRun.mockRejectedValueOnce(new Error('创建失败'))
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('创建失败', 422))
     renderProvider()
     await clickSend()
     await waitFor(() => expect(screen.getByTestId('failed-0').textContent).toBe('true'))
@@ -778,6 +779,51 @@ describe('AgentChatProvider 业务重试与取消', () => {
     const logAtUnmount = renderLog.length
     await act(async () => { await Promise.resolve() })
     expect(renderLog.length).toBe(logAtUnmount)
+  })
+
+  it('创建 409 幂等冲突标记冲突且禁止原键重发', async () => {
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('该幂等键已用于另一条消息。', 409))
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(screen.getByTestId('failed-0').textContent).toBe('true'))
+
+    await clickButton('resend')
+
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(1)
+    expect(subscribeCalls.length).toBe(0)
+    await waitFor(() => expect(screen.getByTestId('active-ops').textContent).toBe('{}'))
+  })
+
+  it('429 归为 unknown 且重发复用原 Idempotency-Key', async () => {
+    mocks.createAgentRun.mockRejectedValueOnce(new ApiError('限流', 429))
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(screen.getByTestId('failed-0').textContent).toBe('false'))
+
+    await clickButton('resend')
+    await waitFor(() => expect(mocks.createAgentRun).toHaveBeenCalledTimes(2))
+
+    expect(mocks.createAgentRun.mock.calls[0][2]).toBe('key-1')
+    expect(mocks.createAgentRun.mock.calls[1][2]).toBe('key-1')
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('failed-0').textContent).toBe('false')
+  })
+
+  it('activeOps 镜像在操作期间出现、结束后释放', async () => {
+    let resolveRetry: ((value: { run_id: string; status: 'queued' }) => void) | undefined
+    mocks.retryAgentRun.mockImplementation(
+      () => new Promise((resolve) => { resolveRetry = resolve }),
+    )
+    await setupFailedRun()
+
+    await clickButton('retry')
+    await waitFor(() => expect(mocks.retryAgentRun).toHaveBeenCalledTimes(1))
+    expect(screen.getByTestId('active-ops').textContent).toBe('{"0":"retry"}')
+
+    await act(async () => { resolveRetry?.({ run_id: RUN_ID, status: 'queued' }) })
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+    expect(screen.getByTestId('active-ops').textContent).toBe('{}')
   })
 
   it('seenSeq 跨 retry 保留：重试后旧 seq 不重放处理', async () => {
