@@ -144,3 +144,69 @@ describe('SseParser', () => {
     expect(decode).toHaveBeenCalledWith()
   })
 })
+
+describe('SseParser CRLF 跨 chunk 边界', () => {
+  it('字段行的 CRLF 被切在两个 chunk 时只产生一个事件', () => {
+    const parser = new SseParser()
+
+    expect(pushText(parser, 'event: status_changed\r')).toEqual([])
+    const frames = pushText(parser, '\ndata: {"status":"running"}\r\n\r\n')
+
+    expect(frames).toHaveLength(1)
+    expect(frames[0].event).toBe('status_changed')
+    expect(frames[0].data).toEqual(['{"status":"running"}'])
+    expect(frames[0].hasDataField).toBe(true)
+    expect(pushText(parser, '')).toEqual([])
+  })
+
+  it('空行分隔符的 CRLF 跨 chunk 时不提前 dispatch', () => {
+    const parser = new SseParser()
+
+    expect(pushText(parser, 'data: {"value":1}\r')).toEqual([])
+    const frames = pushText(parser, '\n\r')
+    expect(frames).toHaveLength(1)
+    expect(frames[0].data).toEqual(['{"value":1}'])
+    // 最后一个 chunk 的 LF 属于上一个 CRLF，不得再产生空行/事件
+    expect(pushText(parser, '\n')).toEqual([])
+  })
+
+  it('连续两个事件的 CRLF 跨 chunk 时顺序正确且不重复', () => {
+    const parser = new SseParser()
+
+    expect(pushText(parser, 'id: 1\r\ndata: a\r')).toEqual([])
+    const frames = pushText(parser, '\n\r\nid: 2\r')
+    expect(frames).toHaveLength(1)
+    expect(frames[0].id).toBe('1')
+    expect(frames[0].data).toEqual(['a'])
+
+    const rest = pushText(parser, '\ndata: b\r\n\r\n')
+    expect(rest).toHaveLength(1)
+    expect(rest[0].id).toBe('2')
+    expect(rest[0].data).toEqual(['b'])
+  })
+
+  it('跨 chunk 的孤立 CR 按行结束符处理且不丢失后续字段', () => {
+    const parser = new SseParser()
+
+    expect(pushText(parser, 'data: first\r')).toEqual([])
+    const frames = pushText(parser, 'data: second\n\n')
+
+    expect(frames).toHaveLength(1)
+    expect(frames[0].data).toEqual(['first', 'second'])
+  })
+
+  it('finish() 处理尾部尚未确认的 CR 且不重复 dispatch', () => {
+    const parser = new SseParser()
+
+    // 尾部的 CR 已按孤立 CR 结束 data 行，但没有空行，帧不应交付
+    expect(pushText(parser, 'id: 1\ndata: a\r')).toEqual([])
+    parser.finish()
+    expect(parser.lastEventId).toBeNull()
+
+    // 空行由孤立 CR 结束时，帧照常交付一次；finish 不得再交付一次
+    const delivered = new SseParser()
+    expect(pushText(delivered, 'data: b\r\r')).toHaveLength(1)
+    delivered.finish()
+    expect(delivered.lastEventId).toBeNull()
+  })
+})

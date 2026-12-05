@@ -15,6 +15,13 @@ export class SseParser {
   private retryValue: number | null = null
   private frameTouched = false
 
+  /**
+   * 上一个 chunk 以 CR 结尾：这个 CR 可能只是 CRLF 的前半段。
+   * 若下一个 chunk 以 LF 开头，必须把它当作同一个换行符吞掉，
+   * 否则会被误判成空行，导致提前 dispatch 尚未完整的事件。
+   */
+  private pendingCr = false
+
   /** SSE 协议维护的 last event ID，与客户端恢复游标是两个不同的东西。 */
   private protocolLastEventId: string | null = null
 
@@ -30,6 +37,16 @@ export class SseParser {
     this.buffer += this.decoder.decode(chunk, { stream: true })
     const frames: SseFrame[] = []
 
+    // 上一个 chunk 末尾的 CR 只有在下一个字符是 LF 时才构成 CRLF：
+    // 吞掉这个 LF，避免它被当成空行结束当前帧。若 buffer 仍为空
+    // （例如刚好切在多字节字符中间），保留标记等下一个 chunk 再判断。
+    if (this.pendingCr && this.buffer.length > 0) {
+      this.pendingCr = false
+      if (this.buffer.startsWith('\n')) {
+        this.buffer = this.buffer.slice(1)
+      }
+    }
+
     while (this.buffer.length > 0) {
       let index = -1
       let separatorLength = 0
@@ -42,7 +59,12 @@ export class SseParser {
         }
         if (character === '\r') {
           index = position
-          separatorLength = this.buffer[position + 1] === '\n' ? 2 : 1
+          const next = this.buffer[position + 1]
+          separatorLength = next === '\n' ? 2 : 1
+          // CR 处于缓冲区末尾：LF 可能还在下一个 chunk 里，先记下待确认状态。
+          if (next === undefined) {
+            this.pendingCr = true
+          }
           break
         }
       }
@@ -61,6 +83,9 @@ export class SseParser {
   finish(): void {
     this.buffer += this.decoder.decode()
     this.buffer = ''
+    // 尾部残留的 CR 已在 push 中按孤立 CR 处理完毕，这里只需清理待确认标记，
+    // 不会再次 dispatch，也不改变「未闭合帧直接丢弃」的既有规则。
+    this.pendingCr = false
     this.resetFrame()
   }
 
