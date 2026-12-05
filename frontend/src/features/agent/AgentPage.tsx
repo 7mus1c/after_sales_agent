@@ -1,6 +1,7 @@
 import type { FormEvent } from 'react'
 import { Link } from 'react-router'
 import { useAgentChat } from './chat'
+import { RunEventTimeline } from './RunEventTimeline'
 import {
   PHASE_CAPTION,
   connectionChip,
@@ -16,7 +17,7 @@ import {
 import './agent.css'
 
 export function AgentPage() {
-  const { entries, busy, draft, setDraft, send, retry, resend, cancel, activeOps } = useAgentChat()
+  const { entries, busy, draft, setDraft, send, retry, resend, cancel, activeOps, reloadTimeline } = useAgentChat()
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -80,6 +81,15 @@ export function AgentPage() {
                 </span>
               )}
             </div>
+            <RunEventTimeline
+              timeline={entry.timeline}
+              state={entry.timelineState}
+              conflicts={entry.timelineConflicts}
+              rejectedRunIds={entry.timelineRejectedRunIds}
+              hasRunId={Boolean(entry.runId)}
+              onReload={() => reloadTimeline(entry.id)}
+              testId={`timeline-${entry.id}`}
+            />
             {notices.length > 0 && <div className="entry-notices" data-testid={`notices-${entry.id}`}>
               {notices.map((notice) => (
                 <div key={notice.label} className={`notice notice-${notice.kind}`}>

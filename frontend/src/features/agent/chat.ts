@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react'
+import type { TimelineState, RunTimelineEvent } from './runTimeline'
 import type { RunEventStatus } from './sse/types'
 
 /** SSE 连接层状态，与 Run 业务状态严格分离。 */
@@ -44,6 +45,15 @@ export interface ChatEntry {
   creationState: CreationState
   /** 创建请求因幂等键冲突被拒；此时复用原键重发必然再次失败。 */
   idempotencyConflict?: boolean
+
+  /** Run 历史事件时间线（history + SSE 合并，按 seq 升序）。 */
+  timeline: RunTimelineEvent[]
+  /** 历史事件加载状态，与 Run 业务状态、SSE 连接状态分离。 */
+  timelineState: TimelineState
+  /** 当前 Run 内内容冲突的事件 seq（去重升序）。 */
+  timelineConflicts: number[]
+  /** 收到过但被拒绝的其他 Run 事件来源（去重）。 */
+  timelineRejectedRunIds: string[]
 }
 
 export type UiOperationKind = 'retry' | 'cancel' | 'resend'
@@ -59,6 +69,8 @@ export const AgentChatContext = createContext<{
   cancel: (id: number) => void
   /** activeOps Map 的只读 UI 镜像；仅用于按钮展示，互斥权威仍是 Provider 内的 Map。 */
   activeOps: Readonly<Record<number, UiOperationKind>>
+  /** 手动重新加载指定消息的 Run 历史事件时间线。 */
+  reloadTimeline: (id: number) => void
 } | null>(null)
 
 export function useAgentChat() {

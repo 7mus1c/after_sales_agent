@@ -24,6 +24,10 @@ function entryOf(overrides: Partial<ChatEntry> = {}): ChatEntry {
     connection: 'idle',
     idempotencyKey: 'key-1',
     creationState: 'confirmed',
+    timeline: [],
+    timelineState: 'idle',
+    timelineConflicts: [],
+    timelineRejectedRunIds: [],
     ...overrides,
   }
 }

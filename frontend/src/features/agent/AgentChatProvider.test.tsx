@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   getAgentRun: vi.fn(),
   retryAgentRun: vi.fn(),
   cancelAgentRun: vi.fn(),
+  listRunEvents: vi.fn(),
   subscribeRunEvents: vi.fn(),
   onUnauthorized: vi.fn(),
 }))
@@ -20,6 +21,7 @@ vi.mock('./api', () => ({
   getAgentRun: mocks.getAgentRun,
   retryAgentRun: mocks.retryAgentRun,
   cancelAgentRun: mocks.cancelAgentRun,
+  listRunEvents: mocks.listRunEvents,
   sendAgentMessage: vi.fn(),
 }))
 
@@ -80,7 +82,7 @@ function detailOf(status: RunEventPayload['status'], overrides: Partial<Record<s
 }
 
 function Harness() {
-  const { entries, busy, send, retry, resend, cancel, activeOps } = useAgentChat()
+  const { entries, busy, send, retry, resend, cancel, activeOps, reloadTimeline } = useAgentChat()
   renderLog.push(entries.map((entry) => entry.reply ?? '').join('|'))
   return (
     <div>
@@ -88,9 +90,23 @@ function Harness() {
       <button onClick={() => retry(0)}>retry</button>
       <button onClick={() => resend(0)}>resend</button>
       <button onClick={() => cancel(0)}>cancel</button>
+      <button onClick={() => reloadTimeline(0)}>reload-timeline</button>
       <span data-testid="busy">{String(busy)}</span>
       <span data-testid="count">{entries.length}</span>
       <span data-testid="active-ops">{JSON.stringify(activeOps)}</span>
+      {entries.map((entry) => (
+        <span key={`tl-${entry.id}`} data-testid={`tl-${entry.id}`}>
+          {JSON.stringify(entry.timeline.map((event) => [event.seq, event.status]))}
+        </span>
+      ))}
+      {entries.map((entry) => (
+        <span key={`tls-${entry.id}`} data-testid={`tls-${entry.id}`}>{entry.timelineState}</span>
+      ))}
+      {entries.map((entry) => (
+        <span key={`tlc-${entry.id}`} data-testid={`tlc-${entry.id}`}>
+          {JSON.stringify(entry.timelineConflicts)}
+        </span>
+      ))}
       {entries.map((entry) => (
         <div key={entry.id} data-testid={`entry-${entry.id}`}>
           <span data-testid={`reply-${entry.id}`}>{entry.reply}</span>
@@ -138,6 +154,9 @@ beforeEach(() => {
   mocks.getAgentRun.mockReset().mockResolvedValue(detailOf('completed', { result: '最终回答' }))
   mocks.retryAgentRun.mockReset().mockResolvedValue({ run_id: RUN_ID, status: 'queued' })
   mocks.cancelAgentRun.mockReset().mockResolvedValue(detailOf('cancelled'))
+  mocks.listRunEvents.mockReset().mockResolvedValue([
+    { seq: 1, event_type: 'status_changed', status: 'queued', attempt: 1, error: null, created_at: '2026-12-05T00:00:00.000Z' },
+  ])
   mocks.subscribeRunEvents.mockReset().mockImplementation((options: SubscribeOptions) => {
     subscribeCalls.push({ options, close: vi.fn() })
     return { close: subscribeCalls[subscribeCalls.length - 1].close } as Subscription
@@ -950,5 +969,261 @@ describe('AgentChatProvider 业务重试与取消', () => {
     await act(async () => { await Promise.resolve() })
 
     expect(renderLog.length).toBe(logAtUnmount)
+  })
+})
+
+function historyItem(seq: number, status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled', overrides: Partial<{ attempt: number; error: string | null; created_at: string; event_type: 'status_changed' }> = {}) {
+  return {
+    seq,
+    event_type: 'status_changed' as const,
+    status,
+    attempt: 1,
+    error: null,
+    created_at: '2026-12-05T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+describe('AgentChatProvider Run 历史事件时间线', () => {
+  it('H-A History pending 期间 SSE 先追加，晚返回合并且无丢失', async () => {
+    let resolveHistory: ((value: ReturnType<typeof historyItem>[]) => void) | undefined
+    mocks.listRunEvents.mockImplementation(
+      () => new Promise((resolve) => { resolveHistory = resolve }),
+    )
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loading'))
+
+    await emit(eventFrame(1, 'running'))
+    await emit(eventFrame(2, 'running', { attempt: 1 }))
+    await waitFor(() => expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"running"],[2,"running"]]'))
+
+    await act(async () => {
+      resolveHistory?.([
+        historyItem(1, 'running'),
+        historyItem(2, 'running', { attempt: 1 }),
+      ])
+    })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"running"],[2,"running"]]')
+    expect(screen.getByTestId('tlc-0').textContent).toBe('[]')
+  })
+
+  it('H-B History 只返回部分事件时不覆盖 SSE 已追加事件', async () => {
+    mocks.listRunEvents.mockResolvedValue([historyItem(1, 'running')])
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+
+    await emit(eventFrame(1, 'running'))
+    await emit(eventFrame(2, 'running'))
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"running"],[2,"running"]]')
+  })
+
+  it('H-D 重复 SSE seq 不重复展示（历史先到保留先到者）', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+
+    await emit(eventFrame(1, 'running'))
+    await emit(eventFrame(1, 'running'))
+
+    // History 已先到（queued），同内容 SSE 去重；timeline 不重复展示。
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"]]')
+  })
+
+  it('H-E 旧 generation 回调不污染时间线', async () => {
+    await setupFailedRun()
+    await clickButton('retry')
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+    const before = screen.getByTestId('tl-0').textContent
+
+    await act(async () => {
+      await subscribeCalls[0].options.onEvent(eventFrame(2, 'queued'))
+    })
+
+    expect(screen.getByTestId('tl-0').textContent).toBe(before)
+    expect(screen.getByTestId('seq-0').textContent).toBe('1')
+  })
+
+  it('H-F H1 被 H2 接管后不得影响 H2', async () => {
+    const signals: AbortSignal[] = []
+    const resolvers: Array<(value: ReturnType<typeof historyItem>[]) => void> = []
+    mocks.listRunEvents.mockImplementation((_api, _runId, signal) => {
+      signals.push(signal)
+      return new Promise((resolve) => { resolvers.push(resolve) })
+    })
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+    expect(screen.getByTestId('tls-0').textContent).toBe('loading')
+
+    await clickButton('reload-timeline')
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(2))
+    expect(signals[0].aborted).toBe(true)
+
+    // H1 晚返回（忽略 abort）不得写入时间线或状态
+    await act(async () => { resolvers[0]([historyItem(1, 'cancelled')]) })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loading'))
+    expect(screen.getByTestId('tl-0').textContent).toBe('[]')
+
+    await act(async () => { resolvers[1]([historyItem(1, 'queued'), historyItem(2, 'running')]) })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(JSON.parse(screen.getByTestId('tl-0').textContent).map((x: number[]) => x[0])).toEqual([1, 2])
+  })
+
+  it('H-H History 失败置 error 且不影响 Run 状态，reload 可恢复', async () => {
+    mocks.listRunEvents.mockRejectedValueOnce(new Error('历史服务不可用'))
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('error'))
+    expect(screen.getByTestId('status-0').textContent).toBe('queued')
+    expect(screen.getByTestId('connection-0').textContent).toBe('connecting')
+
+    await clickButton('reload-timeline')
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"]]')
+  })
+
+  it('H-K Provider 卸载时中止全部 History 请求', async () => {
+    const signals: AbortSignal[] = []
+    mocks.listRunEvents.mockImplementation((_api, _runId, signal) => {
+      signals.push(signal)
+      return new Promise(() => undefined)
+    })
+    const view = renderProvider()
+    await clickSend()
+    await waitFor(() => expect(signals.length).toBe(1))
+
+    view.unmount()
+    expect(signals[0].aborted).toBe(true)
+  })
+
+  it('H-L 多 entry 的时间线相互隔离', async () => {
+    mocks.listRunEvents.mockImplementation(() => Promise.resolve([]))
+    renderProvider()
+    await clickSend()
+    mocks.createAgentRun.mockResolvedValueOnce({ run_id: 'run-2', status: 'queued' })
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByTestId('tls-1').textContent).toBe('loaded'))
+
+    await act(async () => {
+      await subscribeCalls[0].options.onEvent(eventFrame(1, 'running', { run_id: 'run-1' }))
+    })
+    await act(async () => {
+      await subscribeCalls[1].options.onEvent(eventFrame(1, 'failed', { run_id: 'run-2', error: '第二条失败' }))
+    })
+
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"running"]]')
+    expect(screen.getByTestId('tl-1').textContent).toBe('[[1,"failed"]]')
+    expect(screen.getByTestId('error-0').textContent).toBe('')
+    expect(screen.getByTestId('error-1').textContent).toContain('第二条失败')
+  })
+
+  it('H-M SSE 终态不使 History 失效', async () => {
+    let resolveHistory: ((value: ReturnType<typeof historyItem>[]) => void) | undefined
+    mocks.listRunEvents.mockImplementation(
+      () => new Promise((resolve) => { resolveHistory = resolve }),
+    )
+    mocks.getAgentRun.mockResolvedValue({
+      run_id: RUN_ID, status: 'completed', result: '最终回答', message: '', attempt: 1,
+      created_at: '', started_at: null, finished_at: null, ticket_id: null, error: null,
+    })
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+
+    await emit(eventFrame(1, 'completed'))
+    await waitFor(() => expect(screen.getByTestId('status-0').textContent).toBe('completed'))
+
+    await act(async () => { resolveHistory?.([historyItem(1, 'completed')]) })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(JSON.parse(screen.getByTestId('tl-0').textContent).map((x: number[]) => x[0])).toEqual([1])
+  })
+
+  it('H-N 同 Run retry 期间复用 pending History，不产生重复请求', async () => {
+    let resolveHistory: ((value: ReturnType<typeof historyItem>[]) => void) | undefined
+    const signals: AbortSignal[] = []
+    mocks.listRunEvents.mockImplementation((_api, _runId, signal) => {
+      signals.push(signal)
+      return new Promise((resolve) => { resolveHistory = resolve })
+    })
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+    await emit(eventFrame(1, 'failed', { error: '模型不可用', attempt: 1 }))
+
+    await clickButton('retry')
+    await waitFor(() => expect(mocks.retryAgentRun).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(subscribeCalls.length).toBe(2))
+
+    // H1 仍有效：未 abort、未重复请求
+    expect(signals[0].aborted).toBe(false)
+    expect(mocks.listRunEvents).toHaveBeenCalledTimes(1)
+    expect(signals.length).toBe(1)
+
+    // SSE 追加新 attempt 的 queued 事件
+    await act(async () => {
+      await subscribeCalls[1].options.onEvent(eventFrame(2, 'queued', { attempt: 2 }))
+    })
+    await waitFor(() => expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"failed"],[2,"queued"]]'))
+
+    // H1 返回：从最新 timeline 合并（同内容去重）
+    await act(async () => {
+      resolveHistory?.([
+        historyItem(1, 'failed', { error: '模型不可用', attempt: 1 }),
+        historyItem(2, 'queued', { attempt: 2 }),
+      ])
+    })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(JSON.parse(screen.getByTestId('tl-0').textContent).map((x: number[]) => x[0])).toEqual([1, 2])
+    expect(screen.getByTestId('tlc-0').textContent).toBe('[]')
+  })
+
+  it('H-O runId 存在时 resend 被拒绝，History 不被打断', async () => {
+    let resolveHistory: ((value: ReturnType<typeof historyItem>[]) => void) | undefined
+    mocks.listRunEvents.mockImplementation(
+      () => new Promise((resolve) => { resolveHistory = resolve }),
+    )
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+
+    await clickButton('resend')
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(1)
+
+    await act(async () => { resolveHistory?.([historyItem(1, 'queued')]) })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"]]')
+  })
+
+  it('H-P 主动 reload 替换 pending 请求', async () => {
+    const signals: AbortSignal[] = []
+    const resolvers: Array<(value: ReturnType<typeof historyItem>[]) => void> = []
+    mocks.listRunEvents.mockImplementation((_api, _runId, signal) => {
+      signals.push(signal)
+      return new Promise((resolve) => { resolvers.push(resolve) })
+    })
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(1))
+
+    await clickButton('reload-timeline')
+    await waitFor(() => expect(mocks.listRunEvents).toHaveBeenCalledTimes(2))
+    expect(signals[0].aborted).toBe(true)
+    expect(signals.length).toBe(2)
+
+    await act(async () => { resolvers[0]([historyItem(1, 'cancelled')]) })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loading'))
+
+    await act(async () => { resolvers[1]([historyItem(1, 'queued')]) })
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"]]')
   })
 })

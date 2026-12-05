@@ -50,6 +50,28 @@ export function getAgentRun(
   )
 }
 
+/** GET /api/v1/agent/runs/{run_id}/events 的条目结构，对应后端 RunEventResponse（无 run_id 字段）。 */
+export interface RunEventHistoryItem {
+  seq: number
+  event_type: 'status_changed'
+  status: RunEventStatus
+  attempt: number
+  error: string | null
+  created_at: string
+}
+
+/** 加载 Run 的全部历史事件（after_seq=0，后端按 seq 升序返回）。 */
+export function listRunEvents(
+  api: AuthenticatedRequest,
+  runId: string,
+  signal?: AbortSignal,
+) {
+  return api<RunEventHistoryItem[]>(
+    `/agent/runs/${encodeURIComponent(runId)}/events?after_seq=0`,
+    { signal },
+  )
+}
+
 /** POST /agent/runs/{run_id}/retry，body 为后端 AgentRunRetryRequest。 */
 export function retryAgentRun(
   api: AuthenticatedRequest,

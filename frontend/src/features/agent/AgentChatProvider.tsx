@@ -2,16 +2,24 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ApiError, errorMessage } from '../../shared/http'
 import { useSession } from '../auth/session'
-import { cancelAgentRun, createAgentRun, getAgentRun, retryAgentRun } from './api'
+import { cancelAgentRun, createAgentRun, getAgentRun, listRunEvents, retryAgentRun } from './api'
 import type { AgentRunDetail } from './api'
 import { AgentChatContext } from './chat'
 import type { ChatEntry, UiOperationKind } from './chat'
 import { classifyCreationFailure } from './RunStatusPanel'
+import { mergeTimelineEvents, toTimelineEventFromHistory, toTimelineEventFromSse, unionConflictSeqs, unionRejectedRunIds } from './runTimeline'
 import { subscribeRunEvents } from './sse/runEventStream'
 import { TERMINAL_STATUSES } from './sse/types'
 import type { RunEventPayload, SseError, Subscription } from './sse/types'
 
 type OperationKind = 'retry' | 'cancel' | 'resend'
+
+/** History 请求元数据：runId + controller + promise，用于身份判定与 single-flight 复用。 */
+interface HistoryRequest {
+  runId: string
+  controller: AbortController
+  promise: Promise<boolean>
+}
 
 export function AgentChatProvider({ children }: { children: ReactNode }) {
   const { api, token, onUnauthorized } = useSession()
@@ -35,6 +43,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
   const cancelControllers = useRef(new Map<number, AbortController>())
   const syncControllers = useRef(new Map<number, AbortController>())
   const activeOps = useRef(new Map<number, OperationKind>())
+  const historyRequests = useRef(new Map<number, HistoryRequest>())
   const idempotencyKeys = useRef(new Map<number, string>())
   const messages = useRef(new Map<number, string>())
 
@@ -49,6 +58,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     const opMap = activeOps.current
     const keyMap = idempotencyKeys.current
     const messageMap = messages.current
+    const historyMap = historyRequests.current
     mountedRef.current = true
     return () => {
       mountedRef.current = false
@@ -60,6 +70,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
       for (const controller of controllerMap.values()) controller.abort()
       for (const controller of cancelMap.values()) controller.abort()
       for (const controller of syncMap.values()) controller.abort()
+      for (const request of historyMap.values()) request.controller.abort()
       // 3. 关闭全部订阅。
       for (const subscription of subscriptionMap.values()) subscription.close()
       // 4. 清空全部 Map。
@@ -72,6 +83,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
       opMap.clear()
       keyMap.clear()
       messageMap.clear()
+      historyMap.clear()
     }
   }, [])
 
@@ -230,12 +242,23 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         }
 
         if (!isCurrent(id, gen) || !succeeded) return
+        // 时间线合并：先读最新 entriesRef 状态纯计算，generation 复查通过后单次同步提交。
+        const latest = findEntry(id)
+        if (!latest || latest.runId !== runId) return
+        const merged = mergeTimelineEvents(runId, latest.timeline, [toTimelineEventFromSse(event)])
+        if (!isCurrent(id, gen)) return
+        updateEntries((previous) => previous.map((entry) => {
+          if (entry.id !== id || entry.runId !== runId) return entry
+          return {
+            ...entry,
+            timeline: merged.events,
+            timelineConflicts: unionConflicts(entry.timelineConflicts, merged.conflictSeqs),
+            timelineRejectedRunIds: unionRejected(entry.timelineRejectedRunIds, merged.rejectedRunIds),
+            lastSeq: Math.max(entry.lastSeq, event.seq),
+          }
+        }))
         eventRevisions.current.set(id, (eventRevisions.current.get(id) ?? 0) + 1)
         seenSeq.current.set(runId, event.seq)
-        patchEntry(id, runId, (entry) => ({
-          ...entry,
-          lastSeq: Math.max(entry.lastSeq, event.seq),
-        }))
         // 终态后订阅已永久关闭，旧回调不得再处理迟到的重放事件。
         if (TERMINAL_STATUSES.has(event.status)) invalidateGeneration(id)
       },
@@ -268,6 +291,106 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  function isHistoryRequestValid(id: number, runId: string, request: HistoryRequest): boolean {
+    return (
+      mountedRef.current &&
+      historyRequests.current.get(id) === request &&
+      !request.controller.signal.aborted &&
+      findEntry(id)?.runId === runId
+    )
+  }
+
+  function unionConflicts(current: number[] | undefined, added: number[]) {
+    return unionConflictSeqs(current, added)
+  }
+
+  function unionRejected(current: string[] | undefined, added: string[]) {
+    return unionRejectedRunIds(current, added)
+  }
+
+  /**
+   * 加载 Run 历史事件时间线。
+   * normal：复用同 runId 的有效 pending 请求；跳过已 loaded；替换不同 runId 的旧请求。
+   * reload：用户主动触发，明确 abort 旧请求并创建新请求（即使 loading 中）。
+   * 不读写 seenSeq/eventRevisions，不修改 runStatus/connection。
+   */
+  function loadTimeline(id: number, runId: string, mode: 'normal' | 'reload'): Promise<boolean> {
+    const entry = findEntry(id)
+    if (!entry || entry.runId !== runId) return Promise.resolve(false)
+
+    if (mode === 'normal') {
+      if (entry.timelineState === 'loaded') return Promise.resolve(false)
+      const existing = historyRequests.current.get(id)
+      if (existing && existing.runId === runId && !existing.controller.signal.aborted) {
+        return existing.promise
+      }
+    }
+
+    const previous = historyRequests.current.get(id)
+    if (previous) {
+      previous.controller.abort()
+      deleteIfCurrent(historyRequests.current, id, previous)
+    }
+
+    const controller = new AbortController()
+    patchEntry(id, runId, (prev) => ({ ...prev, timelineState: 'loading' }))
+    let resolveRequest!: (loaded: boolean) => void
+    const promise = new Promise<boolean>((resolve) => { resolveRequest = resolve })
+    const request: HistoryRequest = { runId, controller, promise }
+    // 先注册到 Map，其他调用才能复用该 pending 请求（避免 single-flight 初始化竞态）。
+    historyRequests.current.set(id, request)
+
+    void (async () => {
+      try {
+        const items = await listRunEvents(api, runId, controller.signal)
+        if (!isHistoryRequestValid(id, runId, request)) {
+          resolveRequest(false)
+          return
+        }
+        const latest = findEntry(id)
+        if (!latest || latest.runId !== runId) {
+          resolveRequest(false)
+          return
+        }
+        const mapped = items.map((item) => toTimelineEventFromHistory(item, runId))
+        const merged = mergeTimelineEvents(runId, latest.timeline, mapped)
+        if (!isHistoryRequestValid(id, runId, request)) {
+          resolveRequest(false)
+          return
+        }
+        updateEntries((previous) => previous.map((current) => {
+          if (current.id !== id || current.runId !== runId) return current
+          return {
+            ...current,
+            timeline: merged.events,
+            timelineConflicts: unionConflicts(current.timelineConflicts, merged.conflictSeqs),
+            timelineRejectedRunIds: unionRejected(current.timelineRejectedRunIds, merged.rejectedRunIds),
+            timelineState: 'loaded',
+          }
+        }))
+        resolveRequest(true)
+      } catch {
+        if (!isHistoryRequestValid(id, runId, request)) {
+          resolveRequest(false)
+          return
+        }
+        patchEntry(id, runId, (prev) => ({ ...prev, timelineState: 'error' }))
+        resolveRequest(false)
+      } finally {
+        // 身份检查删除：被替换的旧请求不会删除新请求的记录。
+        deleteIfCurrent(historyRequests.current, id, request)
+      }
+    })()
+    return promise
+  }
+
+  /** 手动重新加载历史事件时间线（允许替换 loading 中的请求）。 */
+  function reloadTimeline(id: number) {
+    const entry = findEntry(id)
+    if (!entry?.runId) return
+    void loadTimeline(id, entry.runId, 'reload')
+  }
+
   /** 建立订阅：generation 递增，并以 seenSeq 高水位作为恢复起点。 */
   function subscribeToRun(id: number, runId: string, controller: AbortController) {
     const gen = (generations.current.get(id) ?? 0) + 1
@@ -280,6 +403,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
       ...makeEventHandlers(id, runId, controller, gen),
     })
     subscriptions.current.set(id, subscription)
+    // History 与 SSE 并行：不等待历史完成，失败也不影响订阅。
+    void loadTimeline(id, runId, 'normal')
   }
 
   function startRun(id: number, message: string, key: string, controller: AbortController) {
@@ -345,6 +470,10 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         idempotencyKey: key,
         creationState: 'submitting',
         reply: '正在提交…',
+        timeline: [],
+        timelineState: 'idle',
+        timelineConflicts: [],
+        timelineRejectedRunIds: [],
       },
     ])
     startRun(id, message, key, controller)
@@ -667,7 +796,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
 
   return (
     <AgentChatContext.Provider
-      value={{ entries, busy, draft, setDraft, send, retry, resend, cancel, activeOps: uiActiveOps }}
+      value={{ entries, busy, draft, setDraft, send, retry, resend, cancel, activeOps: uiActiveOps, reloadTimeline }}
     >
       {children}
     </AgentChatContext.Provider>

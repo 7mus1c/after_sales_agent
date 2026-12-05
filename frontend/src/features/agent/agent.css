@@ -40,3 +40,20 @@
 .notice-muted { background: var(--paper); border: 1px solid var(--line); color: var(--muted); }
 .entry-warn { color: #8a5b00; }
 .entry-error { color: #842424; }
+
+/* —— Run 历史事件时间线（8.12.4） —— */
+.run-timeline { display: grid; gap: 6px; max-width: 90%; }
+.timeline-toggle { min-width: 0; justify-self: start; font-size: .8rem; color: var(--muted); }
+.timeline-body { display: grid; gap: 6px; }
+.timeline-status { display: flex; align-items: center; gap: 8px; font-size: .8rem; color: var(--muted); }
+.timeline-status button { min-width: 0; padding: 2px 10px; font-size: .78rem; }
+.timeline-error { color: #842424; }
+.timeline-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.timeline-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .8rem; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+.timeline-status-badge { padding: 1px 8px; border-radius: 999px; font-weight: 650; background: var(--pale); color: var(--green); }
+.timeline-status-badge.status-running { background: var(--green); color: #fff; }
+.timeline-status-badge.status-failed { background: #fdf0ef; color: #842424; }
+.timeline-status-badge.status-cancelled { background: var(--line); color: var(--muted); }
+.timeline-seq, .timeline-attempt { color: var(--muted); }
+.timeline-time { color: var(--muted); font-size: .76rem; }
+.timeline-error-text { color: #842424; }
