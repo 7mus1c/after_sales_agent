@@ -50,6 +50,7 @@ async def _execute_attempt(graph, run: AgentRun) -> str | None:
             run.message,
             context,
             run_id=run.id,
+            attempt=run.attempt,
             event_session_factory=AsyncSessionLocal,
         )
         if state["task_status"] != "completed":

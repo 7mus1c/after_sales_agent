@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.state import TicketAgentState
-from app.models.agent_run import AgentRun
 from app.models.run_event import RunEvent, RunEventType
 from app.services import run_event_service
 
@@ -72,6 +71,7 @@ def _terminal_step_event(step_name: str, output) -> tuple[RunEventType, str | No
 async def _persist_step_event(
     event_session_factory: EventSessionFactory,
     run_id: UUID,
+    attempt: int,
     step_id: UUID,
     step_name: str,
     event_type: RunEventType,
@@ -79,15 +79,13 @@ async def _persist_step_event(
 ) -> RunEvent | None:
     """用独立短事务写入一条 Step 事件，离开事务上下文时自动 commit。
 
-    attempt 从本次事务内读取的 AgentRun 取得（Run 处于 RUNNING 期间
-    attempt 不会变化）；record_step_event 内部的行锁与状态/attempt 守卫
-    仍然生效。Service 返回 None 表示 Run 状态或 attempt 守卫不允许写入，
+    attempt 使用执行开始时的快照，不动态读取当前值：Run 若在执行期间
+    被取消或重试，record_step_event 的 FOR UPDATE + populate_existing
+    守卫会按最新状态拒绝本次写入。Service 返回 None 表示守卫不允许写入，
     不视为数据库故障；数据库异常向上传播。
     """
 
     async with event_session_factory.begin() as event_db:
-        run_row = await event_db.get(AgentRun, run_id)
-        attempt = run_row.attempt if run_row is not None else None
         return await run_event_service.record_step_event(
             event_db,
             run_id,
@@ -132,6 +130,7 @@ async def run_ticket_agent(
     context: TicketAgentContext,
     *,
     run_id: UUID | None = None,
+    attempt: int | None = None,
     event_session_factory: EventSessionFactory | None = None,
 ) -> TicketAgentState:
     """用调用方提供的数据库会话和用户身份执行一次工单 Agent 图。
@@ -157,8 +156,10 @@ async def run_ticket_agent(
 
     config: RunnableConfig = {"recursion_limit": 20}
     if run_id is not None:
-        if event_session_factory is None:
-            raise ValueError("后台 Run 执行必须提供 event_session_factory。")
+        if event_session_factory is None or attempt is None:
+            raise ValueError(
+                "后台 Run 执行必须提供 attempt 和 event_session_factory。"
+            )
         # 给 LangSmith Trace 附上业务 Run ID，方便从任务记录找到模型和工具调用。
         config["metadata"] = {"agent_run_id": str(run_id)}
 
@@ -182,9 +183,11 @@ async def run_ticket_agent(
         event_type: RunEventType,
         error: str | None = None,
     ) -> RunEvent | None:
+        # attempt 是执行开始时的快照，不会随 Run 状态变化而改变。
         return await _persist_step_event(
             event_session_factory,
             run_id,
+            attempt,
             step_id,
             step_name,
             event_type,
@@ -198,10 +201,12 @@ async def run_ticket_agent(
             context=context,
             config=config,
         ):
-            # 根 Graph 结束事件：data.output 是完整的 TicketAgentState。
+            # 根 Graph 结束事件：name="LangGraph" 且不属于任何业务节点。
+            metadata = event.get("metadata") or {}
             if (
                 event.get("event") == "on_chain_end"
                 and event.get("name") == "LangGraph"
+                and metadata.get("langgraph_node") is None
             ):
                 root_end_count += 1
                 root_output = (event.get("data") or {}).get("output")

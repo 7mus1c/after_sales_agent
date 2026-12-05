@@ -38,6 +38,7 @@ async def ticket_agent_context(test_user):
         )
 
 
+
 def _create_ticket_call():
     """构造模型请求调用创建工单工具的消息。"""
 
@@ -124,6 +125,7 @@ async def test_a_normal_execution_records_step_lifecycle(
         "你好",
         ticket_agent_context,
         run_id=run_id,
+        attempt=1,
         event_session_factory=TestSessionLocal,
     )
 
@@ -175,6 +177,7 @@ async def test_b_agent_caught_exception_records_step_failed(
         "查询工单",
         ticket_agent_context,
         run_id=run_id,
+        attempt=1,
         event_session_factory=TestSessionLocal,
     )
     assert state["task_status"] == "failed"
@@ -213,6 +216,7 @@ async def test_c_tools_node_captured_without_internal_events(
         "帮我创建一个售后工单",
         ticket_agent_context,
         run_id=run_id,
+        attempt=1,
         event_session_factory=TestSessionLocal,
     )
     assert state["task_status"] == "completed"
@@ -280,6 +284,7 @@ async def test_e_real_node_exception_writes_step_failed(
             "你好",
             ticket_agent_context,
             run_id=run_id,
+            attempt=1,
             event_session_factory=TestSessionLocal,
         )
 
@@ -317,10 +322,11 @@ async def test_f_and_g_cancel_keeps_started_step_and_events_visible(
         )
         task = asyncio.create_task(
             run_ticket_agent(
-                build_ticket_agent_graph(BlockingAfterTicketWrite(reached)),
+                graph,
                 "创建工单",
                 context,
                 run_id=run_id,
+                attempt=1,
                 event_session_factory=TestSessionLocal,
             )
         )
@@ -430,6 +436,7 @@ async def test_k_persistence_failure_propagates(
             "你好",
             ticket_agent_context,
             run_id=run_id,
+            attempt=1,
             event_session_factory=TestSessionLocal,
         )
 
@@ -468,10 +475,108 @@ async def test_missing_event_session_factory_raises(test_user, ticket_agent_cont
 
     run_id = await _create_run(test_user)
     graph = build_ticket_agent_graph(FakeChatModel([AIMessage(content="回答")]))
-    with pytest.raises(ValueError, match="event_session_factory"):
+    with pytest.raises(ValueError, match="attempt 和 event_session_factory"):
         await run_ticket_agent(
             graph,
             "你好",
             ticket_agent_context,
             run_id=run_id,
         )
+
+async def test_stale_attempt_step_event_rejected_after_retry(
+    client, test_user, ticket_agent_context
+):
+    """审查修复回归：迟到 Step 事件必须使用执行开始时的 attempt 快照。
+
+    第一次执行持有 attempt=1 并失败；重试后 attempt=2。
+    用 attempt=1 模拟迟到 Step 事件：Service 必须拒绝，
+    不得把旧事件写成 attempt=2；attempt=2 的正常事件仍可写入。
+    """
+
+    from app.models.run_event import RunEventType as RET
+
+    run_id = await _create_run(test_user)
+    first_claim = await _claim_run()
+    first_attempt = first_claim.attempt
+    assert first_attempt == 1
+
+    # 第一次执行：模型异常，agent 记 STEP_FAILED，error 节点正常结束。
+    failing = build_ticket_agent_graph(FakeChatModel([RuntimeError("模型挂了")]))
+    state = await run_ticket_agent(
+        failing,
+        "查询工单",
+        ticket_agent_context,
+        run_id=run_id,
+        attempt=first_attempt,
+        event_session_factory=TestSessionLocal,
+    )
+    assert state["task_status"] == "failed"
+
+    # 模拟 Worker 的失败写回：Run 标记 FAILED 并记录状态事件。
+    async with TestSessionLocal.begin() as db:
+        row = await db.get(AgentRun, run_id)
+        row.status = AgentRunStatus.FAILED
+        await run_event_service.record_status_event(
+            db,
+            run_id,
+            status=AgentRunStatus.FAILED,
+            attempt=first_attempt,
+            error="模型挂了",
+        )
+
+    # 重试并重新领取：attempt=2。
+    retry = await client.post(
+        f"/api/v1/agent/runs/{run_id}/retry",
+        headers={"Authorization": _auth_header(test_user)},
+        json={"attempt": 1},
+    )
+    assert retry.status_code == 202
+    second_claim = await _claim_run()
+    assert second_claim.attempt == 2
+
+    # 迟到 Step 事件（attempt=1）：Service 拒绝，不写入。
+    async with TestSessionLocal.begin() as db:
+        rejected = await run_event_service.record_step_event(
+            db,
+            run_id,
+            event_type=RET.STEP_STARTED,
+            attempt=first_attempt,
+            step_id=uuid4(),
+            step_name="agent",
+        )
+    assert rejected is None
+
+    # attempt=2 的正常事件仍可写入。
+    step_id = uuid4()
+    async with TestSessionLocal.begin() as db:
+        accepted = await run_event_service.record_step_event(
+            db,
+            run_id,
+            event_type=RET.STEP_STARTED,
+            attempt=second_claim.attempt,
+            step_id=step_id,
+            step_name="agent",
+        )
+    assert accepted is not None
+    assert accepted.attempt == 2
+    assert accepted.step_id == step_id
+
+    # 第一次执行的 Step 事件仍是 attempt=1，没有被改写成 attempt=2。
+    async with TestSessionLocal() as db:
+        events = await run_event_service.list_run_events(db, run_id)
+    first_round_steps = [
+        event
+        for event in events
+        if event.event_type != RET.STATUS_CHANGED
+        and event.seq < accepted.seq
+    ]
+    assert first_round_steps
+    assert all(event.attempt == 1 for event in first_round_steps)
+    assert all(event.attempt == 2 for event in events if event.seq >= accepted.seq)
+
+
+def _auth_header(test_user):
+    from app.core.security import create_access_token
+
+    token = create_access_token(str(test_user["id"]), str(test_user["tenant_id"]))
+    return f"Bearer {token}"
