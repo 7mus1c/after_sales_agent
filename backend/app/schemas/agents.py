@@ -62,7 +62,9 @@ class RunEventResponse(BaseModel):
 
     seq: int = Field(description="Run 内的序号，从 1 开始递增")
     event_type: RunEventType
-    status: AgentRunStatus
+    status: AgentRunStatus | None = Field(
+        description="变更后的 Run 状态；仅 status_changed 事件有值，Step 事件为 null"
+    )
     attempt: int = Field(description="事件所属的执行尝试编号")
     error: str | None = Field(description="失败原因，只有 failed 事件有值")
     created_at: datetime

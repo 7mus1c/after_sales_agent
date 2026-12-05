@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     String,
     Text,
+    Uuid,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -17,9 +18,16 @@ from app.models.agent_run import AgentRunStatus
 
 
 class RunEventType(StrEnum):
-    """事件的种类。当前只有状态变更，之后随功能上线逐步加入步骤、工具和审批事件。"""
+    """事件的种类。
+
+    status_changed：Run 生命周期状态变更；
+    step_*：一次节点执行（LangGraph 节点 run）的生命周期事件。
+    """
 
     STATUS_CHANGED = "status_changed"
+    STEP_STARTED = "step_started"
+    STEP_COMPLETED = "step_completed"
+    STEP_FAILED = "step_failed"
 
 
 def _sql_in(enum: type[StrEnum]) -> str:
@@ -38,12 +46,26 @@ class RunEvent(Base):
         primary_key=True, comment="Run 内的序号，从 1 开始递增"
     )
     event_type: Mapped[str] = mapped_column(
-        String(40), comment="事件类型，当前只有 status_changed"
+        String(40), comment="事件类型：status_changed 或 step_started/step_completed/step_failed"
     )
-    status: Mapped[str] = mapped_column(String(20), comment="变更后的 Run 状态")
+    status: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="变更后的 Run 状态；仅 status_changed 事件有值",
+    )
     attempt: Mapped[int] = mapped_column(comment="事件所属的执行尝试编号")
     error: Mapped[str | None] = mapped_column(
         Text, comment="失败原因，只有 failed 事件有值"
+    )
+    step_id: Mapped[UUID | None] = mapped_column(
+        Uuid(),
+        nullable=True,
+        comment="LangGraph 节点执行事件的 run_id；仅 Step 事件有值",
+    )
+    step_name: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="节点名称；仅 Step 事件有值",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -66,6 +88,15 @@ class RunEvent(Base):
         # 状态必须在 AgentRunStatus 枚举里。
         CheckConstraint(
             f"status IN ({_sql_in(AgentRunStatus)})", name="ck_run_events_status"
+        ),
+        # 事件结构：status_changed 必带 status 且无 step 字段；
+        # step_* 必带 step_id/step_name 且 status 为 NULL。
+        CheckConstraint(
+            "(event_type = 'status_changed' AND status IS NOT NULL "
+            "AND step_id IS NULL AND step_name IS NULL) "
+            "OR (event_type IN ('step_started', 'step_completed', 'step_failed') "
+            "AND status IS NULL AND step_id IS NOT NULL AND step_name IS NOT NULL)",
+            name="ck_run_events_event_structure",
         ),
         {"comment": "Run 事件表，按序号保存状态变更历史"},
     )

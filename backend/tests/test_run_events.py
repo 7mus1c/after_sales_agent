@@ -3,14 +3,18 @@
 import asyncio
 from uuid import UUID
 
+from uuid import uuid4
+
 import pytest
 from langchain_core.messages import AIMessage
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.core.security import create_access_token
 from app.models.agent_run import AgentRun, AgentRunStatus
+from app.models.run_event import RunEvent, RunEventType
 from app.services import agent_run_service, run_event_service
 from app.workers import agent_runs
 from tests.agents.ticket_agent.conftest import FakeChatModel
@@ -410,3 +414,236 @@ async def test_concurrent_expire_scans_do_not_duplicate_events(client, test_toke
             (2, "running", 1, None),
             (3, "failed", 1, agent_run_service.TIMEOUT_ERROR),
         ]
+
+# ---------------------------------------------------------------------------
+# 10.3 Step 事件：模型扩展与 record_step_event 守卫
+# ---------------------------------------------------------------------------
+
+
+async def test_step_events_record_lifecycle_and_share_seq(client, test_token):
+    """B/C/D/E：Step 事件与状态事件共享同一 seq 序列，字段与守卫正确。
+
+    B. step_started：status 为 NULL，step_id/step_name/attempt 正确。
+    C. step_completed：与 started 使用相同 step_id，seq 全局递增。
+    D. step_failed：error 正确保存，status 仍为 NULL。
+    E. status_changed 与 Step 事件混合排序，seq 连续且不重复。
+    """
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()  # queued(1) + running(2)，attempt=1
+    step_id = uuid4()
+
+    async with TestSessionLocal.begin() as db:
+        started = await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_STARTED,
+            attempt=1,
+            step_id=step_id,
+            step_name="agent",
+        )
+        completed = await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_COMPLETED,
+            attempt=1,
+            step_id=step_id,
+            step_name="agent",
+        )
+
+    # B. started 字段
+    assert started is not None
+    assert started.status is None
+    assert started.step_id == step_id
+    assert started.step_name == "agent"
+    assert started.attempt == 1
+
+    # C. completed 与 started 使用相同 step_id，seq 全局递增
+    assert completed is not None
+    assert completed.step_id == started.step_id
+    assert completed.seq == started.seq + 1
+    assert completed.status is None
+
+    # D. step_failed：error 保存，status 为 NULL
+    async with TestSessionLocal.begin() as db:
+        failed = await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_FAILED,
+            attempt=1,
+            step_id=step_id,
+            step_name="agent",
+            error="节点执行失败",
+        )
+    assert failed is not None
+    assert failed.error == "节点执行失败"
+    assert failed.status is None
+
+    # E. status_changed 与 Step 事件共享 seq：连续、不重复
+    events = await _events(client, test_token, run_id)
+    assert [event["seq"] for event in events] == [1, 2, 3, 4, 5]
+    assert [(event["seq"], event["event_type"]) for event in events] == [
+        (1, "status_changed"),
+        (2, "status_changed"),
+        (3, "step_started"),
+        (4, "step_completed"),
+        (5, "step_failed"),
+    ]
+    assert [event["status"] for event in events][:2] == ["queued", "running"]
+    assert all(event["status"] is None for event in events[2:])
+
+
+async def test_step_event_rejected_for_cancelled_run(client, test_token):
+    """F：Run 已取消时不写入 Step 事件，返回 None。"""
+
+    run_id = await _submit(client, test_token)
+    cancelled = await client.post(
+        f"{RUNS_URL}/{run_id}/cancel", headers=_auth(test_token)
+    )
+    assert cancelled.status_code == 200
+
+    async with TestSessionLocal.begin() as db:
+        result = await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_STARTED,
+            attempt=0,
+            step_id=uuid4(),
+            step_name="agent",
+        )
+    assert result is None
+
+    # 取消本身的事件保留，没有多余的 Step 事件。
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None),
+        (2, "cancelled", 0, None),
+    ]
+
+
+async def test_step_event_rejected_for_attempt_mismatch(client, test_token):
+    """G：attempt 与 Run 当前尝试不匹配时不写入，返回 None。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()  # attempt=1
+
+    async with TestSessionLocal.begin() as db:
+        result = await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_STARTED,
+            attempt=2,  # 过期 Worker 的写入
+            step_id=uuid4(),
+            step_name="agent",
+        )
+    assert result is None
+
+    # running 事件仍在，没有多余的 Step 事件。
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+    ]
+
+
+async def test_step_event_database_constraints_reject_bad_structure(client, test_token):
+    """H：数据库事件结构 CHECK 是第二层保护。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()  # seq 已用到 2
+    run_uuid = UUID(run_id)
+
+    # status_changed 缺少 status → 结构 CHECK 拒绝
+    with pytest.raises(IntegrityError):
+        async with TestSessionLocal.begin() as db:
+            db.add(
+                RunEvent(
+                    run_id=run_uuid,
+                    seq=10,
+                    event_type=RunEventType.STATUS_CHANGED,
+                    status=None,
+                    attempt=1,
+                )
+            )
+            await db.flush()
+
+    # Step 事件缺少 step_id → 结构 CHECK 拒绝
+    with pytest.raises(IntegrityError):
+        async with TestSessionLocal.begin() as db:
+            db.add(
+                RunEvent(
+                    run_id=run_uuid,
+                    seq=11,
+                    event_type=RunEventType.STEP_STARTED,
+                    status=None,
+                    attempt=1,
+                    step_name="agent",
+                )
+            )
+            await db.flush()
+
+    # Step 事件错误填写 status → 结构 CHECK 拒绝
+    with pytest.raises(IntegrityError):
+        async with TestSessionLocal.begin() as db:
+            db.add(
+                RunEvent(
+                    run_id=run_uuid,
+                    seq=12,
+                    event_type=RunEventType.STEP_STARTED,
+                    status=AgentRunStatus.RUNNING,
+                    attempt=1,
+                    step_id=uuid4(),
+                    step_name="agent",
+                )
+            )
+            await db.flush()
+
+    # 以上非法写入全部被拒，合法事件不受影响。
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+    ]
+
+
+async def test_record_event_python_validation(client, test_token):
+    """record_event 的 Python 层结构校验先于数据库约束。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    run_uuid = UUID(run_id)
+
+    async with TestSessionLocal.begin() as db:
+        # status_changed 缺少 status
+        with pytest.raises(ValueError, match="必须携带 status"):
+            await run_event_service.record_event(
+                db, run_uuid, event_type=RunEventType.STATUS_CHANGED, attempt=1
+            )
+        # Step 事件携带 status
+        with pytest.raises(ValueError, match="Step 事件不能携带 status"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.STEP_STARTED,
+                attempt=1,
+                status=AgentRunStatus.RUNNING,
+                step_id=uuid4(),
+                step_name="agent",
+            )
+        # Step 事件缺少 step_id
+        with pytest.raises(ValueError, match="必须携带 step_id"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.STEP_STARTED,
+                attempt=1,
+                step_name="agent",
+            )
+        # 未知事件类型
+        with pytest.raises(ValueError, match="未知的事件类型"):
+            await run_event_service.record_event(
+                db, run_uuid, event_type="tool_started", attempt=1
+            )
+
+    # 校验失败不会留下任何事件。
+    assert _timeline(await _events(client, test_token, run_id)) == [
+        (1, "queued", 0, None),
+        (2, "running", 1, None),
+    ]
