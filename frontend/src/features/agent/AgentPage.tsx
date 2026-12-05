@@ -2,9 +2,9 @@ import type { FormEvent } from 'react'
 import { Link } from 'react-router'
 import { useAgentChat } from './chat'
 import {
-  CONNECTION_HINT,
-  CONNECTION_LABEL,
   PHASE_CAPTION,
+  connectionChip,
+  showConnectionChip,
   canCancel,
   canResend,
   canRetry,
@@ -46,13 +46,13 @@ export function AgentPage() {
               <span className={`run-badge ${badge.kind}`} data-testid={`run-badge-${entry.id}`}>{badge.text}</span>
               {/* SSE 连接状态仅在 Run 已创建（或仍处于提交在途）时展示；
                   创建失败/结果未知/本地停止的条目不渲染，避免误导为订阅异常。 */}
-              {(entry.runId || entry.creationState === 'submitting') && (
+              {showConnectionChip(entry) && (
                 <span
                   className={`conn-chip conn-${entry.connection}`}
                   data-testid={`conn-chip-${entry.id}`}
-                  title={CONNECTION_HINT[entry.connection]}
+                  title={connectionChip(entry).hint}
                 >
-                  {CONNECTION_LABEL[entry.connection]}
+                  {connectionChip(entry).text}
                 </span>
               )}
               {entry.attempt !== undefined && (

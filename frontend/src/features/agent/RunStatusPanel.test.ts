@@ -5,9 +5,11 @@ import {
   canResend,
   canRetry,
   classifyCreationFailure,
+  connectionChip,
   entryBody,
   phaseIndicator,
   runBadge,
+  showConnectionChip,
 } from './RunStatusPanel'
 import type { ChatEntry } from './chat'
 import type { RunEventStatus } from './sse/types'
@@ -102,6 +104,34 @@ describe('按钮条件', () => {
     expect(canResend(entryOf({ creationState: 'submitting' }))).toBe(false)
     expect(canResend(entryOf({ creationState: 'failed' }))).toBe(true)
     expect(canResend(entryOf({ creationState: 'failed', idempotencyConflict: true }))).toBe(false)
+  })
+})
+
+describe('connectionChip', () => {
+  it('submitting 且 connection 为 connecting 时仍显示「等待创建」', () => {
+    const entry = entryOf({
+      runId: undefined,
+      creationState: 'submitting',
+      connection: 'connecting',
+    })
+    expect(showConnectionChip(entry)).toBe(true)
+    expect(connectionChip(entry)).toEqual({
+      text: '等待创建',
+      hint: '创建请求尚未返回',
+    })
+  })
+
+  it('有 runId 时按真实连接状态展示', () => {
+    const entry = entryOf({ runId: RUN, connection: 'connecting' })
+    expect(showConnectionChip(entry)).toBe(true)
+    expect(connectionChip(entry).text).toBe('连接恢复中')
+    expect(connectionChip(entryOf({ runId: RUN, connection: 'error' })).text).toBe('连接异常')
+  })
+
+  it('无 runId 的 failed/unknown/stopped 不展示连接芯片', () => {
+    for (const state of ['failed', 'unknown', 'stopped'] as const) {
+      expect(showConnectionChip(entryOf({ creationState: state, connection: 'error' }))).toBe(false)
+    }
   })
 })
 

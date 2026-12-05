@@ -87,6 +87,21 @@ export function phaseIndicator(runStatus?: RunEventStatus): PhaseNode[] | null {
   return [reachedQueued, runningNode, terminal]
 }
 
+/** 连接芯片：仅 Run 已创建（或提交在途）时展示；无 runId 一律显示「等待创建」。 */
+export function showConnectionChip(entry: ChatEntry): boolean {
+  return Boolean(entry.runId) || entry.creationState === 'submitting'
+}
+
+export function connectionChip(entry: ChatEntry): { text: string; hint: string } {
+  if (!entry.runId) {
+    return { text: '等待创建', hint: '创建请求尚未返回' }
+  }
+  return {
+    text: CONNECTION_LABEL[entry.connection],
+    hint: CONNECTION_HINT[entry.connection],
+  }
+}
+
 function isTerminal(runStatus?: RunEventStatus) {
   return runStatus === 'completed' || runStatus === 'failed' || runStatus === 'cancelled'
 }
