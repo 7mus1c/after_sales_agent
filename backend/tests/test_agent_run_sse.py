@@ -1,0 +1,576 @@
+"""验证 Run 事件的 SSE 订阅、恢复、认证和 Session 生命周期。"""
+
+import asyncio
+import json
+from uuid import UUID
+
+import pytest
+from app.api.v1 import agent as agent_api
+from app.core.security import create_access_token
+from app.models import Permission, Role, RolePermission, Tenant, User, UserRole
+from app.models.agent_run import AgentRun, AgentRunStatus
+from app.services import agent_run_service, run_event_service
+from app.services import run_event_stream_service as stream_service
+from app.workers import agent_runs
+from sqlalchemy import delete, select, update
+from tests.fixtures.auth import create_test_user
+from tests.fixtures.database import TestSessionLocal
+
+RUNS_URL = "/api/v1/agent/runs"
+
+
+def _auth(token, **extra):
+    return {"Authorization": f"Bearer {token}", **extra}
+
+
+def _token_for(user):
+    return create_access_token(str(user["id"]), str(user["tenant_id"]))
+
+
+def _stream_url(run_id):
+    return f"{RUNS_URL}/{run_id}/events/stream"
+
+
+async def _submit(client, token, message="查询我的工单"):
+    response = await client.post(
+        RUNS_URL, json={"message": message}, headers=_auth(token)
+    )
+    assert response.status_code == 202, response.text
+    return response.json()["run_id"]
+
+
+async def _claim():
+    async with TestSessionLocal.begin() as db:
+        return await agent_run_service.claim_next_run(db, 30)
+
+
+async def _fail(run, error="测试失败"):
+    async with TestSessionLocal.begin() as db:
+        assert await agent_run_service.fail_run(db, run, error)
+
+
+async def _complete(run):
+    async with TestSessionLocal.begin() as db:
+        assert await agent_run_service.complete_run(
+            db, run, result="已完成", ticket_id=None
+        )
+
+
+async def _set_status(run_id, status):
+    async with TestSessionLocal.begin() as db:
+        await db.execute(
+            update(AgentRun).where(AgentRun.id == UUID(run_id)).values(status=status)
+        )
+
+
+async def _write_event(run_id, status, attempt=1, error=None):
+    async with TestSessionLocal.begin() as db:
+        return await run_event_service.record_status_event(
+            db, UUID(run_id), status=status, attempt=attempt, error=error
+        )
+
+
+def _blocks(text):
+    return [block for block in text.split("\n\n") if block.strip()]
+
+
+def _parse(block):
+    parsed = {}
+    for line in block.split("\n"):
+        if line.startswith("id: "):
+            parsed["id"] = int(line[4:])
+        elif line.startswith("event: "):
+            parsed["event"] = line[7:]
+        elif line.startswith("data: "):
+            parsed["data"] = json.loads(line[6:])
+        elif line.startswith(":"):
+            parsed["comment"] = line
+    return parsed
+
+
+def _context(user, run_id):
+    return stream_service.StreamContext(
+        tenant_id=user["tenant_id"], user_id=user["id"], run_id=UUID(run_id)
+    )
+
+
+class TrackingFactory:
+    """记录 Session 创建/关闭的工厂，用于验证每轮释放。"""
+
+    def __init__(self, base):
+        self.base = base
+        self.opened = []
+        self.closed = []
+        self.active = 0
+        self.on_open = None
+
+    def __call__(self):
+        session = self.base()
+        token = object()
+        self.opened.append(token)
+        self.active += 1
+        original_close = session.close
+
+        async def tracked_close():
+            self.closed.append(token)
+            self.active -= 1
+            await original_close()
+
+        session.close = tracked_close
+        if self.on_open is not None:
+            self.on_open()
+        return session
+
+
+@pytest.fixture(autouse=True)
+def use_test_database(monkeypatch):
+    """把 SSE Service 和 Worker 都指向 PostgreSQL 测试库。"""
+
+    monkeypatch.setattr(stream_service, "AsyncSessionLocal", TestSessionLocal)
+    monkeypatch.setattr(agent_runs, "AsyncSessionLocal", TestSessionLocal)
+
+
+async def test_sse_basic_event_push(client, test_token):
+    """A：历史事件按 seq 升序推送，帧格式与响应头正确。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    await _fail(run)
+
+    response = await client.get(_stream_url(run_id), headers=_auth(test_token))
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.headers["connection"] == "keep-alive"
+
+    frames = [_parse(block) for block in _blocks(response.text)]
+    assert [frame["id"] for frame in frames] == [1, 2, 3]
+    assert all(frame["event"] == "run_event" for frame in frames)
+    assert frames[0]["data"]["run_id"] == run_id
+    assert frames[0]["data"]["event_type"] == "status_changed"
+    assert frames[0]["data"]["seq"] == 1
+    assert frames[2]["data"]["status"] == "failed"
+    assert frames[2]["data"]["error"] == "测试失败"
+    assert frames[2]["data"]["created_at"]
+
+
+async def test_sse_after_seq_and_last_event_id(client, test_token):
+    """B/C：after_seq 补齐；Last-Event-ID 优先且严格校验。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    await _fail(run)
+    url = _stream_url(run_id)
+
+    response = await client.get(f"{url}?after_seq=1", headers=_auth(test_token))
+    assert [f["id"] for f in map(_parse, _blocks(response.text))] == [2, 3]
+
+    headers = _auth(test_token, **{"Last-Event-ID": "2"})
+    response = await client.get(f"{url}?after_seq=1", headers=headers)
+    assert [f["id"] for f in map(_parse, _blocks(response.text))] == [3]
+
+    for invalid in ("-1", "abc", " ", "1.5", ""):
+        response = await client.get(
+            url, headers=_auth(test_token, **{"Last-Event-ID": invalid})
+        )
+        assert response.status_code == 400, invalid
+
+
+@pytest.mark.parametrize(
+    "headers_factory,expected",
+    [
+        (lambda token, run_id, test_agent: {}, 401),
+        (lambda token, run_id, test_agent: {"Authorization": "Bearer invalid"}, 401),
+    ],
+    ids=["missing-token", "invalid-token"],
+)
+async def test_sse_authentication(
+    client, test_token, test_agent, headers_factory, expected
+):
+    """D：缺失和无效 Token 都被拒绝。"""
+
+    run_id = await _submit(client, test_token)
+    response = await client.get(
+        _stream_url(run_id), headers=headers_factory(test_token, run_id, test_agent)
+    )
+    assert response.status_code == expected
+
+
+async def test_sse_disabled_user(client, test_token, test_user):
+    """D：已停用用户返回 401。"""
+
+    run_id = await _submit(client, test_token)
+    async with TestSessionLocal.begin() as db:
+        await db.execute(
+            update(User).where(User.id == test_user["id"]).values(is_active=False)
+        )
+    response = await client.get(_stream_url(run_id), headers=_auth(test_token))
+    assert response.status_code == 401
+
+
+async def test_sse_permission_and_ownership(
+    client, test_token, test_agent, test_tenant
+):
+    """D：无权限 403，其他用户和其他租户的 Run 都是 404，Last-Event-ID 不能越权。"""
+
+    run_id = await _submit(client, test_token)
+
+    async with TestSessionLocal.begin() as db:
+        await db.execute(
+            delete(AgentRun).where(AgentRun.id == UUID(run_id))
+        )
+    missing = await client.get(
+        _stream_url(run_id),
+        headers=_auth(test_token, **{"Last-Event-ID": "0"}),
+    )
+    assert missing.status_code == 404
+
+    other_id = await _submit(client, _token_for(test_agent))
+    assert (
+        await client.get(
+            _stream_url(other_id),
+            headers=_auth(test_token, **{"Last-Event-ID": "0"}),
+        )
+    ).status_code == 404
+
+    # 权限不足返回 403；放在归属校验之后，避免权限缺失掩盖 404 语义。
+    async with TestSessionLocal.begin() as db:
+        permission_id = await db.scalar(
+            select(Permission.id).where(Permission.code == "ticket:read")
+        )
+        await db.execute(
+            delete(RolePermission).where(
+                RolePermission.role_id == test_tenant["customer_role_id"],
+                RolePermission.permission_id == permission_id,
+            )
+        )
+    forbidden = await client.get(_stream_url(run_id), headers=_auth(test_token))
+    assert forbidden.status_code == 403
+
+    async with TestSessionLocal.begin() as db:
+        outsider_tenant = Tenant(
+            code=f"other-{test_tenant['code']}", name="Other test tenant"
+        )
+        db.add(outsider_tenant)
+        await db.flush()
+        role = Role(
+            tenant_id=outsider_tenant.id, name="Customer", code="customer"
+        )
+        db.add(role)
+        await db.flush()
+        permission_id = await db.scalar(
+            select(Permission.id).where(Permission.code == "ticket:read")
+        )
+        db.add(RolePermission(role_id=role.id, permission_id=permission_id))
+        await db.flush()
+        outsider_id, outsider_code, role_id = (
+            outsider_tenant.id,
+            outsider_tenant.code,
+            role.id,
+        )
+    try:
+        outsider = await create_test_user(
+            outsider_id, outsider_code, role_id, "outsider", "outsider@example.com"
+        )
+        assert (
+            await client.get(
+                _stream_url(other_id), headers=_auth(_token_for(outsider))
+            )
+        ).status_code == 404
+    finally:
+        async with TestSessionLocal.begin() as db:
+            await db.execute(
+                delete(UserRole).where(UserRole.tenant_id == outsider_id)
+            )
+            await db.execute(delete(User).where(User.tenant_id == outsider_id))
+            await db.execute(
+                delete(RolePermission).where(RolePermission.role_id == role_id)
+            )
+            await db.execute(delete(Role).where(Role.id == role_id))
+            await db.execute(delete(Tenant).where(Tenant.id == outsider_id))
+
+
+async def test_sse_generator_receives_events_after_start(client, test_token, test_user):
+    """E：连接建立后写入的新事件能被收到，序号继续递增。"""
+
+    run_id = await _submit(client, test_token)
+    tracker = TrackingFactory(TestSessionLocal)
+    polled = asyncio.Event()
+    tracker.on_open = polled.set
+
+    async def disconnected():
+        return False
+
+    stream = stream_service.stream_run_events(
+        _context(test_user, run_id),
+        after_seq=0,
+        is_disconnected=disconnected,
+        session_factory=tracker,
+        poll_interval=0.01,
+        heartbeat_interval=999,
+    )
+    first = asyncio.create_task(stream.__anext__())
+    await asyncio.wait_for(polled.wait(), timeout=2)
+    assert "seq\":1" in await asyncio.wait_for(first, timeout=2)
+
+    await _claim()
+    second = await asyncio.wait_for(stream.__anext__(), timeout=2)
+    assert second.startswith("id: 2\n")
+    assert '"status":"running"' in second
+    await stream.aclose()
+
+
+async def test_sse_heartbeat_keeps_cursor(client, test_token, test_user):
+    """F：无事件时收到心跳，心跳不带 id，也不推进 last_seq。"""
+
+    run_id = await _submit(client, test_token)
+
+    async def disconnected():
+        return False
+
+    stream = stream_service.stream_run_events(
+        _context(test_user, run_id),
+        after_seq=1,
+        is_disconnected=disconnected,
+        session_factory=TrackingFactory(TestSessionLocal),
+        poll_interval=0.01,
+        heartbeat_interval=0.05,
+    )
+    heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
+    assert heartbeat == ": heartbeat\n\n"
+
+    await _claim()
+    frame = await asyncio.wait_for(stream.__anext__(), timeout=2)
+    assert frame.startswith("id: 2\n")
+    await stream.aclose()
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+async def test_sse_closes_on_terminal(client, test_token, test_user, terminal):
+    """G：三种终态事件发完后连接正常结束。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    if terminal == "completed":
+        await _complete(run)
+    elif terminal == "failed":
+        await _fail(run)
+    else:
+        response = await client.post(
+            f"{RUNS_URL}/{run_id}/cancel", headers=_auth(test_token)
+        )
+        assert response.status_code == 200
+
+    async def disconnected():
+        return False
+
+    frames = [
+        text
+        async for text in stream_service.stream_run_events(
+            _context(test_user, run_id),
+            after_seq=0,
+            is_disconnected=disconnected,
+            session_factory=TrackingFactory(TestSessionLocal),
+            poll_interval=0.01,
+            heartbeat_interval=999,
+        )
+    ]
+    parsed = [_parse(frame) for frame in frames]
+    assert [frame["id"] for frame in parsed] == [1, 2, 3]
+    assert parsed[-1]["data"]["status"] == terminal
+
+
+async def test_sse_terminal_drains_history_in_batches(client, test_token, test_user):
+    """G：Run 已终态但事件分多批时先补齐再关闭，不因批次含终态就提前结束。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()
+    async with TestSessionLocal.begin() as db:
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == UUID(run_id))
+            .values(status="completed")
+        )
+        for _ in range(5):
+            await run_event_service.record_status_event(
+                db, UUID(run_id), status=AgentRunStatus.RUNNING, attempt=1
+            )
+
+    async def disconnected():
+        return False
+
+    frames = [
+        _parse(text)
+        async for text in stream_service.stream_run_events(
+            _context(test_user, run_id),
+            after_seq=0,
+            is_disconnected=disconnected,
+            session_factory=TrackingFactory(TestSessionLocal),
+            batch_size=2,
+            poll_interval=0.01,
+            heartbeat_interval=999,
+        )
+    ]
+    assert [frame["id"] for frame in frames] == [1, 2, 3, 4, 5, 6, 7]
+
+
+async def test_sse_terminal_with_no_pending_events_closes(
+    client, test_token, test_user
+):
+    """G：Run 已终态且无剩余事件时立即关闭。"""
+
+    run_id = await _submit(client, test_token)
+    await _set_status(run_id, AgentRunStatus.COMPLETED)
+
+    async def disconnected():
+        return False
+
+    frames = [
+        text
+        async for text in stream_service.stream_run_events(
+            _context(test_user, run_id),
+            after_seq=1,
+            is_disconnected=disconnected,
+            session_factory=TrackingFactory(TestSessionLocal),
+        )
+    ]
+    assert frames == []
+
+
+async def test_sse_run_deleted_stops_polling(client, test_token, test_user):
+    """G：Run 被删除后结束流，不无限轮询。"""
+
+    run_id = await _submit(client, test_token)
+    async with TestSessionLocal.begin() as db:
+        await db.execute(delete(AgentRun).where(AgentRun.id == UUID(run_id)))
+    tracker = TrackingFactory(TestSessionLocal)
+
+    async def disconnected():
+        return False
+
+    frames = [
+        text
+        async for text in stream_service.stream_run_events(
+            _context(test_user, run_id),
+            after_seq=0,
+            is_disconnected=disconnected,
+            session_factory=tracker,
+            poll_interval=0.01,
+        )
+    ]
+    assert frames == []
+    assert tracker.opened
+    assert len(tracker.opened) == len(tracker.closed)
+
+
+async def test_sse_client_disconnect_stops_generator(client, test_token, test_user):
+    """H/J：断开后停止轮询，Session 全部释放，Run 和事件不变。"""
+
+    run_id = await _submit(client, test_token)
+    tracker = TrackingFactory(TestSessionLocal)
+    checks = 0
+
+    async def disconnected():
+        nonlocal checks
+        checks += 1
+        return checks >= 2
+
+    frames = [
+        text
+        async for text in stream_service.stream_run_events(
+            _context(test_user, run_id),
+            after_seq=0,
+            is_disconnected=disconnected,
+            session_factory=tracker,
+            poll_interval=0,
+        )
+    ]
+    assert len(frames) == 1
+    assert checks >= 2
+    assert tracker.opened and len(tracker.opened) == len(tracker.closed)
+
+    detail = await client.get(f"{RUNS_URL}/{run_id}", headers=_auth(test_token))
+    assert detail.json()["status"] == "queued"
+    events = await client.get(
+        f"{RUNS_URL}/{run_id}/events", headers=_auth(test_token)
+    )
+    assert len(events.json()) == 1
+
+
+async def test_sse_cancelled_error_propagates_and_releases_sessions(
+    client, test_token, test_user
+):
+    """H/J：取消生成器时 CancelledError 向外传播，Session 已释放。"""
+
+    run_id = await _submit(client, test_token)
+    tracker = TrackingFactory(TestSessionLocal)
+    polled = asyncio.Event()
+    tracker.on_open = polled.set
+
+    async def disconnected():
+        return False
+
+    stream = stream_service.stream_run_events(
+        _context(test_user, run_id),
+        after_seq=0,
+        is_disconnected=disconnected,
+        session_factory=tracker,
+        poll_interval=0.01,
+    )
+    task = asyncio.create_task(stream.__anext__())
+    await asyncio.wait_for(polled.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(tracker.opened) == len(tracker.closed)
+
+
+async def test_sse_session_released_before_yield(client, test_token, test_user):
+    """I：每轮 Session 在发送帧之前已关闭，多轮轮询不持有连接。"""
+
+    run_id = await _submit(client, test_token)
+    tracker = TrackingFactory(TestSessionLocal)
+
+    async def disconnected():
+        return False
+
+    stream = stream_service.stream_run_events(
+        _context(test_user, run_id),
+        after_seq=0,
+        is_disconnected=disconnected,
+        session_factory=tracker,
+        poll_interval=0.01,
+        heartbeat_interval=0.05,
+    )
+    yielded = 0
+    async for _ in stream:
+        assert tracker.active == 0
+        yielded += 1
+        if yielded >= 3:
+            break
+    await stream.aclose()
+    assert len(tracker.opened) >= 2
+    assert len(tracker.opened) == len(tracker.closed)
+
+
+async def test_sse_auth_session_closed_before_stream(
+    client, test_token, monkeypatch, test_user
+):
+    """D/I：认证阶段的 Session 在首条 SSE 帧格式化之前已关闭。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim())
+    tracker = TrackingFactory(TestSessionLocal)
+    monkeypatch.setattr(stream_service, "get_session_factory", lambda: tracker)
+    original_format = stream_service.format_event
+
+    def tracked_format(event):
+        assert len(tracker.closed) >= 1
+        return original_format(event)
+
+    monkeypatch.setattr(stream_service, "format_event", tracked_format)
+    response = await client.get(_stream_url(run_id), headers=_auth(test_token))
+    assert response.status_code == 200
+    assert tracker.closed
+    assert len(tracker.opened) == len(tracker.closed)

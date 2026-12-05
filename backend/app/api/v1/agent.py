@@ -1,9 +1,10 @@
+import re
 from typing import Annotated
 from uuid import UUID
 
 from app.agents.ticket_agent.application import extract_agent_response, run_ticket_agent
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
-from app.api.dependencies.auth import CurrentUser
+from app.api.dependencies.auth import CurrentUser, bearer_scheme, get_current_user
 from app.api.dependencies.permission import require_permission
 from app.api.deps import DBSession
 from app.models.agent_run import AgentRun
@@ -16,8 +17,11 @@ from app.schemas.agents import (
     AgentRunSummary,
     RunEventResponse,
 )
-from app.services import agent_run_service, run_event_service
+from app.services import agent_run_service, run_event_service, run_event_stream_service
+from app.services.run_event_stream_service import StreamContext
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 
 router = APIRouter(
     prefix="/agent",
@@ -183,4 +187,75 @@ async def retry_agent_run(
     return AgentRunAccepted(run_id=run.id, status=run.status)
 
 
+# SSE 单独建 router：runs_router 的 router 级权限依赖持有 yield Session，
+# 若挂在那里，Session 会一直活到流式响应结束。
+sse_router = APIRouter(prefix="/runs")
+
+
+async def authorize_run_stream(
+    run_id: UUID,
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer_scheme)],
+) -> StreamContext:
+    """在响应开始前完成认证、权限和 Run 归属校验，返回前关闭 Session。"""
+
+    factory = run_event_stream_service.get_session_factory()
+    async with factory() as db:
+        user = await get_current_user(db=db, credentials=credentials)
+        check_permission = require_permission(agent_run_service.RUN_PERMISSION)
+        await check_permission(db=db, current_user=user)
+        run = await agent_run_service.get_run(
+            db, user.tenant_id, user.id, run_id
+        )
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Run 不存在"
+            )
+        context = StreamContext(
+            tenant_id=user.tenant_id, user_id=user.id, run_id=run.id
+        )
+    return context
+
+
+def _resolve_start_seq(last_event_id: str | None, after_seq: int) -> int:
+    """Last-Event-ID 优先；存在但非法时返回 400，不静默回退。"""
+
+    if last_event_id is None:
+        return after_seq
+    if re.fullmatch(r"[0-9]+", last_event_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Last-Event-ID 必须为非负整数",
+        )
+    return int(last_event_id)
+
+
+@sse_router.get("/{run_id}/events/stream")
+async def stream_agent_run_events(
+    run_id: UUID,
+    request: Request,
+    context: Annotated[StreamContext, Depends(authorize_run_stream)],
+    after_seq: Annotated[int, Query(ge=0)] = 0,
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+):
+    """按序号实时推送 Run 事件，支持 after_seq 与 Last-Event-ID 恢复。"""
+
+    start_seq = _resolve_start_seq(last_event_id, after_seq)
+    stream = run_event_stream_service.stream_run_events(
+        context,
+        after_seq=start_seq,
+        is_disconnected=request.is_disconnected,
+        session_factory=run_event_stream_service.get_session_factory(),
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
 router.include_router(runs_router)
+router.include_router(sse_router)

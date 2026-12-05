@@ -41,13 +41,19 @@ async def record_status_event(
 
 
 async def list_run_events(
-    db: AsyncSession, run_id: UUID, after_seq: int = 0
+    db: AsyncSession, run_id: UUID, after_seq: int = 0, limit: int | None = None
 ) -> list[RunEvent]:
-    """按序号升序返回一条 Run 的事件，after_seq 指定从第几条之后开始取。"""
+    """按序号升序返回一条 Run 的事件，after_seq 指定从第几条之后开始取。
 
-    events = await db.scalars(
+    limit 可选，供 SSE 逐批补齐历史事件时限制单批大小；不传时行为不变。
+    """
+
+    statement = (
         select(RunEvent)
         .where(RunEvent.run_id == run_id, RunEvent.seq > after_seq)
         .order_by(RunEvent.seq)
     )
+    if limit is not None:
+        statement = statement.limit(limit)
+    events = await db.scalars(statement)
     return list(events)
