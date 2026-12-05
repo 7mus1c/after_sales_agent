@@ -1,5 +1,7 @@
 import asyncio
+import json
 import logging
+import re
 from collections.abc import Callable
 from uuid import UUID
 
@@ -9,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.state import TicketAgentState
+from app.agents.ticket_agent.tools.ticket_tools import TICKET_TOOLS
 from app.models.run_event import RunEvent, RunEventType
 from app.services import run_event_service
 
@@ -19,9 +22,18 @@ logger = logging.getLogger(__name__)
 BUSINESS_NODE_NAMES = frozenset({"agent", "tools", "complete", "error"})
 NODE_LIFECYCLE_EVENTS = frozenset({"on_chain_start", "on_chain_end"})
 
+# 业务工具白名单直接由真实工具列表生成，避免与 TICKET_TOOLS 失去同步。
+BUSINESS_TOOL_NAMES = frozenset(tool.name for tool in TICKET_TOOLS)
+TOOL_LIFECYCLE_EVENTS = frozenset({"on_tool_start", "on_tool_end", "on_tool_error"})
+
 # 真正的节点异常（未被节点内部捕获）向外传播时使用的安全错误信息，
 # 不暴露原始异常堆栈、密钥或内部细节。
 SAFE_NODE_ERROR = "节点执行异常，Agent 本次执行已中止。"
+
+# 工具异常的安全错误文案与长度上限：不保存异常原文，避免泄漏敏感数据。
+SAFE_TOOL_ERROR = "工具执行异常，本次工具调用已中止。"
+TOOL_ERROR_MAX_LENGTH = 200
+_TOOL_ERROR_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,99}$")
 
 # Step 事件独立短事务的 Session 工厂类型。
 EventSessionFactory = Callable[[], AsyncSession]
@@ -29,6 +41,10 @@ EventSessionFactory = Callable[[], AsyncSession]
 
 class StepLifecycleError(RuntimeError):
     """Step 事件生命周期协议错误：事件流不符合 start → end 的预期。"""
+
+
+class ToolLifecycleError(RuntimeError):
+    """Tool 事件生命周期协议错误：事件流不符合 start → end/error 的预期。"""
 
 
 def _parse_step_id(event: dict) -> UUID:
@@ -42,6 +58,17 @@ def _parse_step_id(event: dict) -> UUID:
         ) from exc
 
 
+def _parse_tool_id(event: dict) -> UUID:
+    """从工具 Runnable 事件的 run_id 生成 tool_id；协议错误不做随机替代。"""
+
+    try:
+        return UUID(str(event.get("run_id")))
+    except (TypeError, ValueError) as exc:
+        raise ToolLifecycleError(
+            "LangGraph 工具事件缺少合法的 run_id，无法生成 tool_id。"
+        ) from exc
+
+
 def _is_business_node_event(event: dict) -> bool:
     """业务节点事件判定：event、metadata.langgraph_node、name 三者缺一不可。"""
 
@@ -50,6 +77,88 @@ def _is_business_node_event(event: dict) -> bool:
     metadata = event.get("metadata") or {}
     node_name = metadata.get("langgraph_node")
     return node_name in BUSINESS_NODE_NAMES and event.get("name") == node_name
+
+
+def _is_business_tool_event(event: dict) -> bool:
+    """业务工具事件判定：工具名必须在白名单内，且确实由 tools 节点执行。
+
+    不能只看 metadata：同名 Runnable 也可能在别的节点被调用。
+    """
+
+    if event.get("event") not in TOOL_LIFECYCLE_EVENTS:
+        return False
+    if event.get("name") not in BUSINESS_TOOL_NAMES:
+        return False
+    metadata = event.get("metadata") or {}
+    return metadata.get("langgraph_node") == "tools"
+
+
+def _parse_tool_success(output, tool_name: str) -> bool | None:
+    """从 ToolMessage.content 的 JSON 解析业务 success。
+
+    探针确认：on_tool_end 的 data.output 是 ToolMessage，content 为 JSON 字符串。
+    - 合法且 success 是 bool → 保存 True/False；
+    - 结构不符合预期 → 返回 None 并记录可诊断日志（不保存、不打印内容）；
+    - 解析失败不得把正常结束改判为 TOOL_FAILED。
+    """
+
+    content = getattr(output, "content", None)
+    if isinstance(content, list):
+        # 内容块形式：只拼接文本块，忽略其他块类型。
+        content = "".join(
+            item["text"]
+            for item in content
+            if isinstance(item, dict)
+            and item.get("type") == "text"
+            and isinstance(item.get("text"), str)
+        )
+
+    if not isinstance(content, str):
+        logger.warning(
+            "工具 %s 的结束事件没有可解析的文本输出，success 记为未知。", tool_name
+        )
+        return None
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        logger.warning(
+            "工具 %s 的输出不是合法 JSON，success 记为未知。", tool_name
+        )
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("success"), bool):
+        logger.warning(
+            "工具 %s 的输出缺少布尔 success 字段，success 记为未知。", tool_name
+        )
+        return None
+    return payload["success"]
+
+
+def _safe_tool_error_type(raw_error) -> str:
+    """把工具异常折算为安全的错误类型名，不保留可能含敏感内容的异常文本。"""
+
+    candidate = type(raw_error).__name__ if isinstance(raw_error, BaseException) else raw_error
+    if isinstance(candidate, str) and _TOOL_ERROR_TYPE_RE.match(candidate):
+        return candidate[:100]
+    return "ToolExecutionError"
+
+
+def _safe_tool_error_message(error_type: str) -> str:
+    """工具异常的 error 文案：固定安全前缀 + 已校验的错误类型，长度受限。"""
+
+    return f"{SAFE_TOOL_ERROR}（{error_type}）"[:TOOL_ERROR_MAX_LENGTH]
+
+
+def _log_incomplete_tools(run_id: UUID | None, active_tools: dict[UUID, str]) -> None:
+    """事件流结束/异常/取消时仍有未终结 Tool：只记录诊断信息并清理，不伪造事件。"""
+
+    if not active_tools:
+        return
+    logger.warning(
+        "Tool 生命周期不完整（缺少 on_tool_end/on_tool_error）：run_id=%s tools=%s",
+        run_id,
+        ", ".join(f"{name}({tool_id})" for tool_id, name in active_tools.items()),
+    )
+    active_tools.clear()
 
 
 def _terminal_step_event(step_name: str, output) -> tuple[RunEventType, str | None]:
@@ -93,6 +202,39 @@ async def _persist_step_event(
             attempt=attempt,
             step_id=step_id,
             step_name=step_name,
+            error=error,
+        )
+
+
+async def _persist_tool_event(
+    event_session_factory: EventSessionFactory,
+    run_id: UUID,
+    attempt: int,
+    tool_id: UUID,
+    tool_name: str,
+    event_type: RunEventType,
+    *,
+    success: bool | None = None,
+    error_type: str | None = None,
+    error: str | None = None,
+) -> RunEvent | None:
+    """用独立短事务写入一条 Tool 事件，离开事务上下文时自动 commit。
+
+    与 Step 事件使用同一套守卫：attempt 取执行开始时的快照，
+    行锁 + populate_existing 保证 Run 取消/重试后不会再写入过期事件。
+    Service 返回 None 表示守卫不允许写入，不视为数据库故障。
+    """
+
+    async with event_session_factory.begin() as event_db:
+        return await run_event_service.record_tool_event(
+            event_db,
+            run_id,
+            event_type=event_type,
+            attempt=attempt,
+            tool_id=tool_id,
+            tool_name=tool_name,
+            success=success,
+            error_type=error_type,
             error=error,
         )
 
@@ -174,6 +316,9 @@ async def run_ticket_agent(
     # 一次节点执行的生命周期：step_id（LangGraph run_id）→ 节点名。
     # 同一个节点重复执行时每次 run_id 独立，不得用节点名称作为唯一标识。
     active_steps: dict[UUID, str] = {}
+    # 一次工具调用的生命周期：tool_id（Tool Runnable run_id）→ 工具名。
+    # 同名工具可以并发执行，因此必须按 tool_id 配对，不能用单一 current_tool。
+    active_tools: dict[UUID, str] = {}
     root_output = None
     root_end_count = 0
 
@@ -194,6 +339,27 @@ async def run_ticket_agent(
             error,
         )
 
+    async def persist_tool(
+        tool_id: UUID,
+        tool_name: str,
+        event_type: RunEventType,
+        *,
+        success: bool | None = None,
+        error_type: str | None = None,
+        error: str | None = None,
+    ) -> RunEvent | None:
+        return await _persist_tool_event(
+            event_session_factory,
+            run_id,
+            attempt,
+            tool_id,
+            tool_name,
+            event_type,
+            success=success,
+            error_type=error_type,
+            error=error,
+        )
+
     try:
         async for event in graph.astream_events(
             initial_state,
@@ -210,6 +376,59 @@ async def run_ticket_agent(
             ):
                 root_end_count += 1
                 root_output = (event.get("data") or {}).get("output")
+                continue
+
+            if _is_business_tool_event(event):
+                tool_id = _parse_tool_id(event)
+                tool_name = event["name"]
+                kind = event["event"]
+
+                if kind == "on_tool_start":
+                    if tool_id in active_tools:
+                        raise ToolLifecycleError(f"Tool {tool_id} 重复开始。")
+                    await persist_tool(tool_id, tool_name, RunEventType.TOOL_STARTED)
+                    # 开始事件持久化成功后才登记为活动 Tool。
+                    active_tools[tool_id] = tool_name
+                    continue
+
+                # 终结事件必须匹配已有活动 Tool，且名称一致；多 Tool 事件顺序
+                # 不保证，只能靠 tool_id 配对，不允许终结另一个 Tool 的生命周期。
+                if tool_id not in active_tools:
+                    raise ToolLifecycleError(
+                        f"Tool {tool_id}({tool_name}) 没有对应的开始事件，"
+                        "事件流不符合预期。"
+                    )
+                started_name = active_tools[tool_id]
+                if started_name != tool_name:
+                    raise ToolLifecycleError(
+                        f"Tool {tool_id} 的结束事件名称 {tool_name} "
+                        f"与开始事件 {started_name} 不一致。"
+                    )
+
+                if kind == "on_tool_end":
+                    success = _parse_tool_success(
+                        (event.get("data") or {}).get("output"), tool_name
+                    )
+                    await persist_tool(
+                        tool_id,
+                        tool_name,
+                        RunEventType.TOOL_COMPLETED,
+                        success=success,
+                    )
+                else:
+                    # on_tool_error：必须立即记录，随后 astream_events 迭代会
+                    # 直接抛出原始异常；错误内容只保留安全的类型名。
+                    error_type = _safe_tool_error_type(
+                        (event.get("data") or {}).get("error")
+                    )
+                    await persist_tool(
+                        tool_id,
+                        tool_name,
+                        RunEventType.TOOL_FAILED,
+                        error_type=error_type,
+                        error=_safe_tool_error_message(error_type),
+                    )
+                active_tools.pop(tool_id)
                 continue
 
             if not _is_business_node_event(event):
@@ -238,11 +457,15 @@ async def run_ticket_agent(
         # 取消/超时导致的协程取消：没有实际观察到节点失败，
         # 不伪造 STEP_FAILED/STEP_COMPLETED，允许 Step 只有 started；
         # Run 本身的超时与取消状态由 Worker 原有逻辑记录。继续向上传播。
+        # Tool 同理：不伪造终结事件，只清理活动记录并留下诊断日志。
+        _log_incomplete_tools(run_id, active_tools)
         raise
     except Exception:
         # 真正的节点异常：langgraph 1.2.24 不会发出 on_chain_error，
         # 在这里为所有未终结 Step 补写 STEP_FAILED（安全错误信息），
         # 然后保留并重新抛出原始异常，由 Worker 原有流程记录 Run 失败。
+        # Tool 不做伪造终结事件。
+        _log_incomplete_tools(run_id, active_tools)
         for step_id, step_name in list(active_steps.items()):
             try:
                 await persist_step(
@@ -256,6 +479,9 @@ async def run_ticket_agent(
                     step_id,
                 )
         raise
+
+    # 事件流正常结束但仍有活动 Tool：只记录诊断信息，不伪造 TOOL_FAILED。
+    _log_incomplete_tools(run_id, active_tools)
 
     if active_steps:
         remaining = ", ".join(

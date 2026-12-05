@@ -63,12 +63,20 @@ class RunEventResponse(BaseModel):
     seq: int = Field(description="Run 内的序号，从 1 开始递增")
     event_type: RunEventType
     status: AgentRunStatus | None = Field(
-        description="变更后的 Run 状态；仅 status_changed 事件有值，Step 事件为 null"
+        description="变更后的 Run 状态；仅 status_changed 事件有值，Step/Tool 事件为 null"
     )
     attempt: int = Field(description="事件所属的执行尝试编号")
-    error: str | None = Field(description="失败原因，只有 failed 事件有值")
+    error: str | None = Field(description="失败原因，只有失败类事件有值")
     step_id: UUID | None = Field(
         description="LangGraph 节点执行事件 run_id；仅 Step 事件有值"
     )
     step_name: str | None = Field(description="节点名称；仅 Step 事件有值")
+    tool_id: UUID | None = Field(
+        description="LangChain Tool Runnable 的 run_id；仅 Tool 事件有值"
+    )
+    tool_name: str | None = Field(description="工具名称；仅 Tool 事件有值")
+    success: bool | None = Field(
+        description="工具的业务执行结果；仅 tool_completed 事件可能为 true/false"
+    )
+    error_type: str | None = Field(description="工具异常类型；仅 tool_failed 事件有值")
     created_at: datetime

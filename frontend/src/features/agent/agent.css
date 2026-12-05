@@ -57,3 +57,12 @@
 .timeline-seq, .timeline-attempt { color: var(--muted); }
 .timeline-time { color: var(--muted); font-size: .76rem; }
 .timeline-error-text { color: #842424; }
+.timeline-step, .timeline-tool { border-style: dashed; }
+.timeline-step-badge { padding: 1px 8px; border-radius: 999px; font-weight: 650; background: var(--line); color: var(--muted); }
+.timeline-step-name, .timeline-tool-name { font-weight: 650; color: var(--ink); }
+.timeline-tool-badge { padding: 1px 8px; border-radius: 999px; background: var(--pale); color: var(--green); }
+.timeline-tool-state { padding: 1px 8px; border-radius: 999px; background: var(--line); color: var(--muted); }
+.timeline-tool-state.tool-success { background: var(--pale); color: var(--green); }
+.timeline-tool-state.tool-business-failed, .timeline-tool-state.tool-failed { background: #fdf0ef; color: #842424; }
+.timeline-tool-state.tool-unknown { background: #fdf6e3; color: #7a5b00; }
+.timeline-tool-error-type { color: #842424; font-size: .76rem; }

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../shared/http'
 import { historyResponseCommittable } from './runTimeline'
 import type { HistoryRequest } from './runTimeline'
+import type { RunEventHistoryItem } from './api'
 import { useAgentChat } from './chat'
 import { AgentChatProvider } from './AgentChatProvider'
 import type { RunEventPayload, SseError, SubscribeOptions, Subscription } from './sse/types'
@@ -55,16 +56,22 @@ function eventFrame(
   status: RunEventPayload['status'],
   overrides: Partial<RunEventPayload> = {},
 ): RunEventPayload {
-  return {
+  const base: RunEventPayload = {
     run_id: RUN_ID,
     seq,
     event_type: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    step_id: null,
+    step_name: null,
+    tool_id: null,
+    tool_name: null,
+    success: null,
+    error_type: null,
     created_at: '2026-12-05T00:00:00Z',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 function detailOf(status: RunEventPayload['status'], overrides: Partial<Record<string, unknown>> = {}) {
@@ -977,16 +984,22 @@ describe('AgentChatProvider 业务重试与取消', () => {
   })
 })
 
-function historyItem(seq: number, status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled', overrides: Partial<{ attempt: number; error: string | null; created_at: string; event_type: 'status_changed' }> = {}) {
-  return {
+function historyItem(seq: number, status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled', overrides: Partial<RunEventHistoryItem> = {}) {
+  const base: RunEventHistoryItem = {
     seq,
-    event_type: 'status_changed' as const,
+    event_type: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    step_id: null,
+    step_name: null,
+    tool_id: null,
+    tool_name: null,
+    success: null,
+    error_type: null,
     created_at: '2026-12-05T00:00:00.000Z',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 describe('AgentChatProvider Run 历史事件时间线', () => {
@@ -1284,5 +1297,95 @@ describe('AgentChatProvider 8.12.4 审查修复', () => {
     expect(map.get(0)).toBe(requestNew)
     if (map.get(0) === requestOld) map.delete(0)
     expect(map.get(0)).toBe(requestNew)
+  })
+})
+
+describe('AgentChatProvider Tool/Step 事件', () => {
+  it('Tool 事件只进入时间线，不改变 runStatus，也不关闭订阅', async () => {
+    mocks.listRunEvents.mockResolvedValue([])
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    const subscription = subscribeCalls[0]
+
+    await emit(eventFrame(1, 'running'))
+    await emit(
+      eventFrame(2, null, {
+        event_type: 'tool_started',
+        tool_id: 'tool-1',
+        tool_name: 'get_ticket_tool',
+      }),
+    )
+    await emit(
+      eventFrame(3, null, {
+        event_type: 'tool_completed',
+        tool_id: 'tool-1',
+        tool_name: 'get_ticket_tool',
+        success: false,
+      }),
+    )
+
+    expect(screen.getByTestId('status-0').textContent).toBe('running')
+    expect(screen.getByTestId('connection-0').textContent).toBe('live')
+    expect(screen.getByTestId('tl-0').textContent).toBe(
+      '[[1,"running"],[2,null],[3,null]]',
+    )
+    expect(screen.getByTestId('seq-0').textContent).toBe('3')
+    expect(subscription.close).not.toHaveBeenCalled()
+
+    // Tool 事件没有让 generation 失效：后续状态事件仍然生效
+    await emit(eventFrame(4, 'completed'))
+    expect(screen.getByTestId('status-0').textContent).toBe('completed')
+  })
+
+  it('历史 API 的 Tool 事件与 SSE 事件按 seq 去重后合并', async () => {
+    mocks.listRunEvents.mockResolvedValue([
+      {
+        seq: 1,
+        event_type: 'status_changed',
+        status: 'queued',
+        attempt: 1,
+        error: null,
+        step_id: null,
+        step_name: null,
+        tool_id: null,
+        tool_name: null,
+        success: null,
+        error_type: null,
+        created_at: '2026-12-05T00:00:00.000Z',
+      },
+      {
+        seq: 2,
+        event_type: 'tool_started',
+        status: null,
+        attempt: 1,
+        error: null,
+        step_id: null,
+        step_name: null,
+        tool_id: 'tool-1',
+        tool_name: 'get_ticket_tool',
+        success: null,
+        error_type: null,
+        created_at: '2026-12-05T00:00:00.000Z',
+      },
+    ])
+
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+
+    // SSE 重放同一条 Tool 事件：同 seq 同内容去重，不产生冲突
+    await emit(
+      eventFrame(2, null, {
+        event_type: 'tool_started',
+        tool_id: 'tool-1',
+        tool_name: 'get_ticket_tool',
+      }),
+    )
+
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"],[2,null]]')
+    expect(screen.getByTestId('tlc-0').textContent).toBe('[]')
+    expect(screen.getByTestId('seq-0').textContent).toBe('2')
   })
 })

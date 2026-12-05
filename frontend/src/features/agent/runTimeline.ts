@@ -1,14 +1,20 @@
 import type { RunEventHistoryItem } from './api'
-import type { RunEventPayload, RunEventStatus } from './sse/types'
+import type { RunEventPayload, RunEventStatus, RunEventType } from './sse/types'
 
 /** 统一事件模型：历史 API 与 SSE 都映射为该结构，唯一身份是 (runId, seq)。 */
 export interface RunTimelineEvent {
   runId: string
   seq: number
-  eventType: 'status_changed'
-  status: RunEventStatus
+  eventType: RunEventType
+  status: RunEventStatus | null
   attempt: number
   error: string | null
+  stepId: string | null
+  stepName: string | null
+  toolId: string | null
+  toolName: string | null
+  success: boolean | null
+  errorType: string | null
   createdAt: string
   source: 'history' | 'sse'
 }
@@ -58,6 +64,12 @@ export function toTimelineEventFromHistory(item: RunEventHistoryItem, runId: str
     status: item.status,
     attempt: item.attempt,
     error: item.error,
+    stepId: item.step_id,
+    stepName: item.step_name,
+    toolId: item.tool_id,
+    toolName: item.tool_name,
+    success: item.success,
+    errorType: item.error_type,
     createdAt: item.created_at,
     source: 'history',
   }
@@ -72,6 +84,12 @@ export function toTimelineEventFromSse(event: RunEventPayload): RunTimelineEvent
     status: event.status,
     attempt: event.attempt,
     error: event.error,
+    stepId: event.step_id,
+    stepName: event.step_name,
+    toolId: event.tool_id,
+    toolName: event.tool_name,
+    success: event.success,
+    errorType: event.error_type,
     createdAt: event.created_at,
     source: 'sse',
   }
@@ -149,6 +167,12 @@ function sameContent(a: RunTimelineEvent, b: RunTimelineEvent): boolean {
     a.status === b.status &&
     a.attempt === b.attempt &&
     a.error === b.error &&
+    a.stepId === b.stepId &&
+    a.stepName === b.stepName &&
+    a.toolId === b.toolId &&
+    a.toolName === b.toolName &&
+    a.success === b.success &&
+    a.errorType === b.errorType &&
     sameCreatedAt(a.createdAt, b.createdAt)
   )
 }

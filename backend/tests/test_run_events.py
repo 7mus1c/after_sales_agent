@@ -740,7 +740,7 @@ async def test_record_event_python_validation(client, test_token):
         # 未知事件类型
         with pytest.raises(ValueError, match="未知的事件类型"):
             await run_event_service.record_event(
-                db, run_uuid, event_type="tool_started", attempt=1
+                db, run_uuid, event_type="unknown_event", attempt=1
             )
 
     # 校验失败不会留下任何事件。
@@ -780,3 +780,373 @@ async def test_events_api_returns_step_fields(client, test_token):
     assert all(
         e["step_id"] is None and e["step_name"] is None for e in status_events
     )
+
+
+# ---------------------------------------------------------------------------
+# 10.4 Tool 事件：record_tool_event 与事件结构约束
+# ---------------------------------------------------------------------------
+
+
+async def test_tool_events_record_lifecycle_and_share_seq(client, test_token):
+    """三种 Tool 事件可写入，success 三态正确，seq 与状态事件共享同一序列。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()  # queued(1) + running(2)，attempt=1
+    run_uuid = UUID(run_id)
+    first, second, third, fourth = uuid4(), uuid4(), uuid4(), uuid4()
+
+    async with TestSessionLocal.begin() as db:
+        started = await run_event_service.record_tool_event(
+            db,
+            run_uuid,
+            event_type=RunEventType.TOOL_STARTED,
+            attempt=1,
+            tool_id=first,
+            tool_name="get_ticket_tool",
+        )
+        completed_true = await run_event_service.record_tool_event(
+            db,
+            run_uuid,
+            event_type=RunEventType.TOOL_COMPLETED,
+            attempt=1,
+            tool_id=first,
+            tool_name="get_ticket_tool",
+            success=True,
+        )
+        completed_false = await run_event_service.record_tool_event(
+            db,
+            run_uuid,
+            event_type=RunEventType.TOOL_COMPLETED,
+            attempt=1,
+            tool_id=second,
+            tool_name="get_ticket_tool",
+            success=False,
+        )
+        completed_unknown = await run_event_service.record_tool_event(
+            db,
+            run_uuid,
+            event_type=RunEventType.TOOL_COMPLETED,
+            attempt=1,
+            tool_id=third,
+            tool_name="list_tickets_tool",
+            success=None,
+        )
+        failed = await run_event_service.record_tool_event(
+            db,
+            run_uuid,
+            event_type=RunEventType.TOOL_FAILED,
+            attempt=1,
+            tool_id=fourth,
+            tool_name="create_ticket_tool",
+            error_type="TimeoutError",
+            error="工具执行异常，本次工具调用已中止。",
+        )
+
+    # 每条事件都成功写入，成功事件返回 ORM 对象
+    events = [started, completed_true, completed_false, completed_unknown, failed]
+    assert all(event is not None for event in events)
+
+    # 统一 seq：从 3 开始连续递增，不重复
+    assert [event.seq for event in events] == [3, 4, 5, 6, 7]
+
+    # 字段：status 为 NULL，tool_id/tool_name 正确
+    assert all(event.status is None for event in events)
+    assert started.tool_id == completed_true.tool_id == first
+    assert started.tool_name == "get_ticket_tool"
+    assert started.success is None  # TOOL_STARTED 没有 success
+    assert completed_true.success is True
+    assert completed_false.success is False
+    assert completed_unknown.success is None  # 业务结果未知
+    assert failed.success is None
+    assert failed.error_type == "TimeoutError"
+    assert failed.error == "工具执行异常，本次工具调用已中止。"
+    assert all(event.attempt == 1 for event in events)
+
+    # 历史 API 按 seq 升序返回，Tool 字段可序列化
+    payload = await _events(client, test_token, run_id)
+    assert [event["seq"] for event in payload] == list(range(1, 8))
+    assert [event["event_type"] for event in payload] == [
+        "status_changed",
+        "status_changed",
+        "tool_started",
+        "tool_completed",
+        "tool_completed",
+        "tool_completed",
+        "tool_failed",
+    ]
+    assert payload[2]["tool_id"] == str(first)
+    assert payload[2]["tool_name"] == "get_ticket_tool"
+    assert payload[2]["success"] is None
+    assert payload[3]["success"] is True
+    assert payload[4]["success"] is False
+    assert payload[5]["success"] is None
+    assert payload[6]["error_type"] == "TimeoutError"
+    # 状态事件不携带 Tool 字段
+    assert payload[0]["tool_id"] is None and payload[0]["tool_name"] is None
+    assert payload[0]["success"] is None and payload[0]["error_type"] is None
+
+
+async def test_tool_event_rejected_when_run_missing(client, test_token):
+    """Run 不存在时不写入 Tool 事件，返回 None。"""
+
+    async with TestSessionLocal.begin() as db:
+        result = await run_event_service.record_tool_event(
+            db,
+            uuid4(),
+            event_type=RunEventType.TOOL_STARTED,
+            attempt=1,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+        )
+    assert result is None
+
+
+async def test_tool_event_rejected_for_non_running_run(client, test_token):
+    """Run 已终态时不写入 Tool 事件（状态守卫与 Step 事件一致）。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    async with TestSessionLocal.begin() as db:
+        assert await agent_run_service.complete_run(
+            db, run, result="完成", ticket_id=None
+        )
+
+    async with TestSessionLocal.begin() as db:
+        result = await run_event_service.record_tool_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.TOOL_STARTED,
+            attempt=1,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+        )
+    assert result is None
+
+    # 该 Run 只有 queued/running/completed 三条状态事件
+    assert [
+        event["event_type"] for event in await _events(client, test_token, run_id)
+    ] == ["status_changed", "status_changed", "status_changed"]
+
+
+async def test_tool_event_rejected_for_attempt_mismatch(client, test_token):
+    """attempt 与 Run 当前尝试不一致时拒绝写入（旧执行不得污染新尝试）。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()  # attempt=1
+
+    async with TestSessionLocal.begin() as db:
+        result = await run_event_service.record_tool_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.TOOL_STARTED,
+            attempt=2,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+        )
+    assert result is None
+    assert len(await _events(client, test_token, run_id)) == 2
+
+
+async def test_tool_event_database_constraints_reject_bad_structure(
+    client, test_token
+):
+    """数据库 CHECK 是第二层保护：Tool 专属字段不得错配。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()  # seq 已用到 2
+    run_uuid = UUID(run_id)
+
+    bad_events = [
+        # tool_started 缺少 tool_id
+        dict(
+            event_type=RunEventType.TOOL_STARTED,
+            status=None,
+            tool_name="get_ticket_tool",
+        ),
+        # tool_started 缺少 tool_name
+        dict(
+            event_type=RunEventType.TOOL_STARTED,
+            status=None,
+            tool_id=uuid4(),
+        ),
+        # tool_started 携带 success
+        dict(
+            event_type=RunEventType.TOOL_STARTED,
+            status=None,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+            success=True,
+        ),
+        # tool_completed 携带 error_type
+        dict(
+            event_type=RunEventType.TOOL_COMPLETED,
+            status=None,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+            error_type="ValueError",
+        ),
+        # tool_failed 携带 success
+        dict(
+            event_type=RunEventType.TOOL_FAILED,
+            status=None,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+            success=True,
+        ),
+        # Step 事件携带 Tool 字段
+        dict(
+            event_type=RunEventType.STEP_STARTED,
+            status=None,
+            step_id=uuid4(),
+            step_name="agent",
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+        ),
+        # 状态事件携带 Tool 字段
+        dict(
+            event_type=RunEventType.STATUS_CHANGED,
+            status=AgentRunStatus.RUNNING,
+            tool_id=uuid4(),
+            tool_name="get_ticket_tool",
+        ),
+    ]
+
+    for index, payload in enumerate(bad_events):
+        with pytest.raises(IntegrityError):
+            async with TestSessionLocal.begin() as db:
+                db.add(RunEvent(run_id=run_uuid, seq=20 + index, attempt=1, **payload))
+                await db.flush()
+
+    # 非法写入全部被拒，合法历史不受影响
+    assert [event["event_type"] for event in await _events(client, test_token, run_id)] == [
+        "status_changed",
+        "status_changed",
+    ]
+
+
+async def test_record_event_python_validation_for_tool_events(client, test_token):
+    """record_event 的 Python 层校验先于数据库约束。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()
+    run_uuid = UUID(run_id)
+
+    async with TestSessionLocal.begin() as db:
+        # Tool 事件缺少 tool_id/tool_name
+        with pytest.raises(ValueError, match="必须携带 tool_id 和 tool_name"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_STARTED,
+                attempt=1,
+            )
+        # Tool 事件携带 status
+        with pytest.raises(ValueError, match="Tool 事件不能携带 status"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_STARTED,
+                attempt=1,
+                status=AgentRunStatus.RUNNING,
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+            )
+        # Tool 事件携带 step 字段
+        with pytest.raises(ValueError, match="Tool 事件不能携带 step_id/step_name"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_STARTED,
+                attempt=1,
+                step_id=uuid4(),
+                step_name="tools",
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+            )
+        # tool_started 携带 success
+        with pytest.raises(ValueError, match="tool_started 事件不能携带"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_STARTED,
+                attempt=1,
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+                success=True,
+            )
+        # tool_completed 携带 error_type/error
+        with pytest.raises(ValueError, match="tool_completed 事件不能携带"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_COMPLETED,
+                attempt=1,
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+                error_type="ValueError",
+            )
+        # tool_failed 携带 success
+        with pytest.raises(ValueError, match="tool_failed 事件不能携带 success"):
+            await run_event_service.record_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.TOOL_FAILED,
+                attempt=1,
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+                success=False,
+            )
+        # record_tool_event 不接受 Step 事件类型
+        with pytest.raises(ValueError, match="record_tool_event 只允许"):
+            await run_event_service.record_tool_event(
+                db,
+                run_uuid,
+                event_type=RunEventType.STEP_STARTED,
+                attempt=1,
+                tool_id=uuid4(),
+                tool_name="get_ticket_tool",
+            )
+
+    assert len(await _events(client, test_token, run_id)) == 2
+
+
+async def test_history_api_serializes_legacy_events_without_tool_fields(
+    client, test_token
+):
+    """历史旧记录（Tool 字段为 NULL）仍可正确序列化，不报错。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()
+    step_id = uuid4()
+    async with TestSessionLocal.begin() as db:
+        await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_COMPLETED,
+            attempt=1,
+            step_id=step_id,
+            step_name="agent",
+        )
+
+    payload = await _events(client, test_token, run_id)
+    assert len(payload) == 3
+    for event in payload[2:]:
+        assert set(event) == {
+            "seq",
+            "event_type",
+            "status",
+            "attempt",
+            "error",
+            "step_id",
+            "step_name",
+            "tool_id",
+            "tool_name",
+            "success",
+            "error_type",
+            "created_at",
+        }
+    assert payload[2]["tool_id"] is None
+    assert payload[2]["tool_name"] is None
+    assert payload[2]["success"] is None
+    assert payload[2]["error_type"] is None
+    assert payload[2]["step_id"] == str(step_id)

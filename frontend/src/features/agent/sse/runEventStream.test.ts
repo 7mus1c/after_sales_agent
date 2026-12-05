@@ -400,3 +400,181 @@ describe('subscribeRunEvents', () => {
     expect(errors[0]?.code).toBe('limit')
   })
 })
+
+const TOOL_ID = '22222222-2222-2222-2222-222222222222'
+
+/** 构造任意事件类型的事件帧，公共字段带默认值。 */
+function rawFrame(seq: number, payload: Record<string, unknown>) {
+  return `id: ${seq}\nevent: run_event\ndata: ${JSON.stringify({
+    run_id: RUN_ID,
+    seq,
+    attempt: 1,
+    error: null,
+    step_id: null,
+    step_name: null,
+    tool_id: null,
+    tool_name: null,
+    success: null,
+    error_type: null,
+    created_at: '2026-12-05T00:00:00Z',
+    ...payload,
+  })}\n\n`
+}
+
+describe('RunEvent 事件类型与专属字段', () => {
+  it('解析三种 Tool 事件并保留 success 三态', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'tool_started',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+        }),
+        rawFrame(2, {
+          event_type: 'tool_completed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          success: true,
+        }),
+        rawFrame(3, {
+          event_type: 'tool_completed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          success: false,
+        }),
+        rawFrame(4, {
+          event_type: 'tool_completed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          success: null,
+        }),
+        rawFrame(5, {
+          event_type: 'tool_failed',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+          error_type: 'RuntimeError',
+          error: '工具执行异常，本次工具调用已中止。',
+        }),
+        eventFrame(6, 'completed'),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    subscribe({ fetchImpl: impl, onEvent: (event) => { events.push(event) } })
+
+    await waitFor(() => events.length === 6)
+    expect(events.map((event) => event.event_type)).toEqual([
+      'tool_started',
+      'tool_completed',
+      'tool_completed',
+      'tool_completed',
+      'tool_failed',
+      'status_changed',
+    ])
+    expect(events.slice(0, 5).map((event) => event.tool_id)).toEqual(
+      Array(5).fill(TOOL_ID),
+    )
+    expect(events.slice(0, 4).map((event) => event.success)).toEqual([
+      null,
+      true,
+      false,
+      null,
+    ])
+    expect(events[4].error_type).toBe('RuntimeError')
+    expect(events[4].success).toBeNull()
+    expect(events[0].status).toBeNull()
+    expect(events[5].status).toBe('completed')
+  })
+
+  it('解析 Step 事件（原有 Step 事件不再断流）', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'step_started',
+          status: null,
+          step_id: '33333333-3333-3333-3333-333333333333',
+          step_name: 'agent',
+        }),
+        rawFrame(2, {
+          event_type: 'step_failed',
+          status: null,
+          step_id: '33333333-3333-3333-3333-333333333333',
+          step_name: 'agent',
+          error: '节点执行异常，Agent 本次执行已中止。',
+        }),
+        eventFrame(3, 'failed', { error: '失败' }),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    subscribe({ fetchImpl: impl, onEvent: (event) => { events.push(event) } })
+
+    await waitFor(() => events.length === 3)
+    expect(events[0].step_name).toBe('agent')
+    expect(events[1].event_type).toBe('step_failed')
+    expect(events[1].error).toContain('节点执行异常')
+  })
+
+  it('Tool 事件缺少 tool_id 时按协议错误拒绝且不重试', async () => {
+    const { impl, calls } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'tool_started',
+          status: null,
+          tool_name: 'get_ticket_tool',
+        }),
+      ]),
+      sseResponse([eventFrame(2, 'completed')]),
+    ])
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: () => undefined,
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => errors.length === 1)
+    expect(errors[0]).toBe('parse')
+    expect(calls).toHaveLength(1)
+  })
+
+  it('Tool 事件携带 status 时拒绝', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'tool_started',
+          status: 'running',
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+        }),
+      ]),
+    ])
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: () => undefined,
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => errors.length === 1)
+    expect(errors[0]).toBe('parse')
+  })
+
+  it('status_changed 缺少 status 时拒绝', async () => {
+    const { impl } = fetchStub([
+      sseResponse([rawFrame(1, { event_type: 'status_changed', status: null })]),
+    ])
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: () => undefined,
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => errors.length === 1)
+    expect(errors[0]).toBe('parse')
+  })
+})

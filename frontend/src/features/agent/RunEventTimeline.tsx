@@ -12,6 +12,37 @@ interface RunEventTimelineProps {
   testId?: string
 }
 
+const STEP_LABEL: Record<string, string> = {
+  step_started: '节点开始',
+  step_completed: '节点完成',
+  step_failed: '节点失败',
+}
+
+/**
+ * Tool 事件的状态文案：明确区分「执行异常」与「执行完成但业务结果」三种情况。
+ * TOOL_COMPLETED + success=null 表示业务结果未知，不等同于失败。
+ */
+function toolStateLabel(event: RunTimelineEvent): string {
+  if (event.eventType === 'tool_started') return '执行中'
+  if (event.eventType === 'tool_failed') return '执行异常'
+  if (event.success === true) return '业务成功'
+  if (event.success === false) return '业务失败'
+  return '业务结果未知'
+}
+
+function toolStateClass(event: RunTimelineEvent): string {
+  if (event.eventType === 'tool_failed') return 'tool-failed'
+  if (event.eventType === 'tool_started') return 'tool-started'
+  if (event.success === true) return 'tool-success'
+  if (event.success === false) return 'tool-business-failed'
+  return 'tool-unknown'
+}
+
+function itemClass(event: RunTimelineEvent): string {
+  if (event.eventType === 'status_changed') return `timeline-item timeline-${event.status ?? 'unknown'}`
+  return `timeline-item timeline-${event.eventType.replace(/_/g, '-')}`
+}
+
 /** Run 历史事件时间线：展示真实数据库事件（history + SSE 合并），默认折叠。 */
 export function RunEventTimeline({
   timeline,
@@ -64,10 +95,38 @@ export function RunEventTimeline({
         )}
         <ol className="timeline-list">
           {timeline.map((event) => (
-            <li key={event.seq} className={`timeline-item timeline-${event.status}`}>
-              <span className={`timeline-status-badge status-${event.status}`}>
-                {RUN_STATUS_LABEL[event.status]}
-              </span>
+            <li
+              key={event.seq}
+              className={itemClass(event)}
+              data-event-type={event.eventType}
+              data-tool-id={event.toolId ?? undefined}
+              data-step-id={event.stepId ?? undefined}
+            >
+              {event.eventType === 'status_changed' && (
+                <span className={`timeline-status-badge status-${event.status}`}>
+                  {event.status ? RUN_STATUS_LABEL[event.status] : '状态未知'}
+                </span>
+              )}
+              {event.eventType.startsWith('step_') && (
+                <>
+                  <span className="timeline-step-badge">
+                    {STEP_LABEL[event.eventType]}
+                  </span>
+                  <span className="timeline-step-name">{event.stepName}</span>
+                </>
+              )}
+              {event.eventType.startsWith('tool_') && (
+                <>
+                  <span className="timeline-tool-badge">工具</span>
+                  <span className="timeline-tool-name">{event.toolName}</span>
+                  <span className={`timeline-tool-state ${toolStateClass(event)}`}>
+                    {toolStateLabel(event)}
+                  </span>
+                  {event.errorType && (
+                    <span className="timeline-tool-error-type">{event.errorType}</span>
+                  )}
+                </>
+              )}
               <span className="timeline-seq">#{event.seq}</span>
               <span className="timeline-attempt">尝试 {event.attempt}</span>
               <span className="timeline-time">

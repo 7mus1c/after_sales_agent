@@ -57,16 +57,22 @@ function eventFrame(
   status: RunEventPayload['status'],
   overrides: Partial<RunEventPayload> = {},
 ): RunEventPayload {
-  return {
+  const base: RunEventPayload = {
     run_id: RUN_ID,
     seq,
     event_type: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    step_id: null,
+    step_name: null,
+    tool_id: null,
+    tool_name: null,
+    success: null,
+    error_type: null,
     created_at: '2026-12-05T00:00:00Z',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 beforeEach(() => {

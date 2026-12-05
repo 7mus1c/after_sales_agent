@@ -1,12 +1,33 @@
 export type RunEventStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 
+/** RunEvent 的事件类型：状态变更、节点生命周期、工具调用生命周期。 */
+export type RunEventType =
+  | 'status_changed'
+  | 'step_started'
+  | 'step_completed'
+  | 'step_failed'
+  | 'tool_started'
+  | 'tool_completed'
+  | 'tool_failed'
+
+/**
+ * 一条 Run 事件（历史 API 与 SSE payload 的公共字段）。
+ * status 只有 status_changed 事件有值，其余事件为 null；
+ * step_id/step_name 仅 Step 事件有值，tool 字段仅 Tool 事件有值。
+ */
 export interface RunEventPayload {
   run_id: string
   seq: number
-  event_type: 'status_changed'
-  status: RunEventStatus
+  event_type: RunEventType
+  status: RunEventStatus | null
   attempt: number
   error: string | null
+  step_id: string | null
+  step_name: string | null
+  tool_id: string | null
+  tool_name: string | null
+  success: boolean | null
+  error_type: string | null
   created_at: string
 }
 
@@ -86,4 +107,14 @@ export const RUN_EVENT_STATUSES: ReadonlySet<string> = new Set([
   'completed',
   'failed',
   'cancelled',
+])
+
+export const RUN_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'status_changed',
+  'step_started',
+  'step_completed',
+  'step_failed',
+  'tool_started',
+  'tool_completed',
+  'tool_failed',
 ])

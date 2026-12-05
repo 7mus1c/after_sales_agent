@@ -3,6 +3,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
@@ -21,13 +22,17 @@ class RunEventType(StrEnum):
     """事件的种类。
 
     status_changed：Run 生命周期状态变更；
-    step_*：一次节点执行（LangGraph 节点 run）的生命周期事件。
+    step_*：一次节点执行（LangGraph 节点 run）的生命周期事件；
+    tool_*：一次业务工具调用（LangChain Tool Runnable run）的生命周期事件。
     """
 
     STATUS_CHANGED = "status_changed"
     STEP_STARTED = "step_started"
     STEP_COMPLETED = "step_completed"
     STEP_FAILED = "step_failed"
+    TOOL_STARTED = "tool_started"
+    TOOL_COMPLETED = "tool_completed"
+    TOOL_FAILED = "tool_failed"
 
 
 def _sql_in(enum: type[StrEnum]) -> str:
@@ -46,7 +51,8 @@ class RunEvent(Base):
         primary_key=True, comment="Run 内的序号，从 1 开始递增"
     )
     event_type: Mapped[str] = mapped_column(
-        String(40), comment="事件类型：status_changed 或 step_started/step_completed/step_failed"
+        String(40),
+        comment="事件类型：status_changed、step_* 或 tool_*",
     )
     status: Mapped[str | None] = mapped_column(
         String(20),
@@ -55,7 +61,7 @@ class RunEvent(Base):
     )
     attempt: Mapped[int] = mapped_column(comment="事件所属的执行尝试编号")
     error: Mapped[str | None] = mapped_column(
-        Text, comment="失败原因，只有 failed 事件有值"
+        Text, comment="失败原因；只有 step_failed / tool_failed / failed 状态事件有值"
     )
     step_id: Mapped[UUID | None] = mapped_column(
         Uuid(),
@@ -66,6 +72,26 @@ class RunEvent(Base):
         String(100),
         nullable=True,
         comment="节点名称；仅 Step 事件有值",
+    )
+    tool_id: Mapped[UUID | None] = mapped_column(
+        Uuid(),
+        nullable=True,
+        comment="LangChain Tool Runnable 的 run_id；仅 Tool 事件有值",
+    )
+    tool_name: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="工具名称；仅 Tool 事件有值",
+    )
+    success: Mapped[bool | None] = mapped_column(
+        Boolean,
+        nullable=True,
+        comment="工具的业务执行结果；仅 tool_completed 事件可能为 true/false，其余为 NULL",
+    )
+    error_type: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="工具异常类型；仅 tool_failed 事件有值",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -89,13 +115,33 @@ class RunEvent(Base):
         CheckConstraint(
             f"status IN ({_sql_in(AgentRunStatus)})", name="ck_run_events_status"
         ),
-        # 事件结构：status_changed 必带 status 且无 step 字段；
-        # step_* 必带 step_id/step_name 且 status 为 NULL。
+        # 事件结构：每类事件只允许携带自己专属的字段，其余必须为 NULL。
+        # - status_changed：必带 status，不得携带 step/tool 字段；
+        # - step_*：必带 step_id/step_name，status 与 tool 字段必须为 NULL；
+        # - tool_started：必带 tool_id/tool_name，无 success/error/error_type；
+        # - tool_completed：必带 tool_id/tool_name，success 可为 true/false/NULL；
+        # - tool_failed：必带 tool_id/tool_name，可带 error_type 与 error。
         CheckConstraint(
             "(event_type = 'status_changed' AND status IS NOT NULL "
-            "AND step_id IS NULL AND step_name IS NULL) "
+            "AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NULL AND tool_name IS NULL "
+            "AND success IS NULL AND error_type IS NULL) "
             "OR (event_type IN ('step_started', 'step_completed', 'step_failed') "
-            "AND status IS NULL AND step_id IS NOT NULL AND step_name IS NOT NULL)",
+            "AND status IS NULL AND step_id IS NOT NULL AND step_name IS NOT NULL "
+            "AND tool_id IS NULL AND tool_name IS NULL "
+            "AND success IS NULL AND error_type IS NULL) "
+            "OR (event_type = 'tool_started' "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
+            "AND success IS NULL AND error_type IS NULL AND error IS NULL) "
+            "OR (event_type = 'tool_completed' "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
+            "AND error_type IS NULL AND error IS NULL) "
+            "OR (event_type = 'tool_failed' "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
+            "AND success IS NULL)",
             name="ck_run_events_event_structure",
         ),
         {"comment": "Run 事件表，按序号保存状态变更历史"},

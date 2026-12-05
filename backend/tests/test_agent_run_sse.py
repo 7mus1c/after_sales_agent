@@ -3,7 +3,7 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from app.core.security import create_access_token
@@ -650,3 +650,204 @@ def test_format_event_status_event_has_null_step_fields():
     assert data["step_name"] is None
     assert data["status"] == "queued"
     assert data["event_type"] == "status_changed"
+    # 旧字段之外新增的 Tool 字段保持 null，结构稳定
+    assert data["tool_id"] is None
+    assert data["tool_name"] is None
+    assert data["success"] is None
+    assert data["error_type"] is None
+
+
+# ---------------------------------------------------------------------------
+# 10.4 Tool 事件的 SSE payload
+# ---------------------------------------------------------------------------
+
+
+def test_format_event_includes_tool_fields():
+    """K：三种 Tool 事件的 SSE payload 均携带 tool 字段。"""
+
+    run_id = UUID("00000000-0000-0000-0000-000000000001")
+    tool_id = UUID("00000000-0000-0000-0000-00000000000a")
+
+    def _payload(event_type, seq, **extra):
+        event = RunEvent(
+            run_id=run_id,
+            seq=seq,
+            event_type=event_type,
+            status=None,
+            attempt=1,
+            created_at=datetime(2026, 12, 6, 0, 0, 0),
+            **extra,
+        )
+        frame = stream_service.format_event(event)
+        assert frame.startswith(f"id: {seq}\nevent: run_event\ndata: ")
+        return json.loads(frame.split("data: ", 1)[1].strip())
+
+    started = _payload(
+        RunEventType.TOOL_STARTED, 3, tool_id=tool_id, tool_name="get_ticket_tool"
+    )
+    assert started["event_type"] == "tool_started"
+    assert started["tool_id"] == str(tool_id)
+    assert started["tool_name"] == "get_ticket_tool"
+    assert started["success"] is None
+    assert started["error_type"] is None
+    assert started["status"] is None
+
+    completed = _payload(
+        RunEventType.TOOL_COMPLETED,
+        4,
+        tool_id=tool_id,
+        tool_name="get_ticket_tool",
+        success=False,
+    )
+    assert completed["event_type"] == "tool_completed"
+    assert completed["success"] is False
+
+    failed = _payload(
+        RunEventType.TOOL_FAILED,
+        5,
+        tool_id=tool_id,
+        tool_name="get_ticket_tool",
+        error_type="ValueError",
+        error="工具执行异常，本次工具调用已中止。（ValueError）",
+    )
+    assert failed["event_type"] == "tool_failed"
+    assert failed["error_type"] == "ValueError"
+    assert failed["success"] is None
+    assert failed["error"]
+
+
+async def _record_tool_events(run_id, attempt=1):
+    """写入一组 Tool 事件：started / completed / failed，使用不同 tool_id。"""
+
+    first, second = uuid4(), uuid4()
+    async with TestSessionLocal.begin() as db:
+        await run_event_service.record_tool_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.TOOL_STARTED,
+            attempt=attempt,
+            tool_id=first,
+            tool_name="get_ticket_tool",
+        )
+        await run_event_service.record_tool_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.TOOL_COMPLETED,
+            attempt=attempt,
+            tool_id=first,
+            tool_name="get_ticket_tool",
+            success=True,
+        )
+        await run_event_service.record_tool_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.TOOL_STARTED,
+            attempt=attempt,
+            tool_id=second,
+            tool_name="create_ticket_tool",
+        )
+        await run_event_service.record_tool_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.TOOL_FAILED,
+            attempt=attempt,
+            tool_id=second,
+            tool_name="create_ticket_tool",
+            error_type="RuntimeError",
+            error="工具执行异常，本次工具调用已中止。（RuntimeError）",
+        )
+    return first, second
+
+
+async def test_sse_pushes_tool_events_in_seq_order(client, test_token):
+    """L：Tool 事件与状态事件混合推送，seq 全局递增且字段完整。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim(run_id)  # seq 1,2
+    first, second = await _record_tool_events(run_id)
+    await _complete(run)  # seq 7
+
+    response = await client.get(_stream_url(run_id), headers=_auth(test_token))
+    assert response.status_code == 200, response.text
+    frames = [_parse(block) for block in _blocks(response.text)]
+
+    assert [frame["id"] for frame in frames] == [1, 2, 3, 4, 5, 6, 7]
+    assert [frame["data"]["event_type"] for frame in frames] == [
+        "status_changed",
+        "status_changed",
+        "tool_started",
+        "tool_completed",
+        "tool_started",
+        "tool_failed",
+        "status_changed",
+    ]
+    assert frames[2]["data"]["tool_id"] == str(first)
+    assert frames[3]["data"]["success"] is True
+    assert frames[4]["data"]["tool_id"] == str(second)
+    assert frames[5]["data"]["error_type"] == "RuntimeError"
+    assert frames[5]["data"]["success"] is None
+    # 历史 API 与 SSE 字段结构一致
+    history = await client.get(
+        f"{RUNS_URL}/{run_id}/events", headers=_auth(test_token)
+    )
+    assert [
+        (event["seq"], event["event_type"], event["tool_id"], event["success"])
+        for event in history.json()
+    ] == [
+        (frame["data"]["seq"], frame["data"]["event_type"], frame["data"]["tool_id"], frame["data"]["success"])
+        for frame in frames
+    ]
+
+
+async def test_sse_last_event_id_resumes_after_tool_events(client, test_token):
+    """L：断点续传跳过已消费的 Tool 事件，不重复推送。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim(run_id)
+    await _record_tool_events(run_id)
+    await _complete(run)
+
+    url = _stream_url(run_id)
+    headers = _auth(test_token, **{"Last-Event-ID": "4"})
+    frames = [_parse(block) for block in _blocks(
+        (await client.get(f"{url}?after_seq=1", headers=headers)).text
+    )]
+    assert [frame["id"] for frame in frames] == [5, 6, 7]
+    assert [frame["data"]["event_type"] for frame in frames] == [
+        "tool_started",
+        "tool_failed",
+        "status_changed",
+    ]
+
+
+async def test_sse_terminal_drain_includes_tool_events(
+    client, test_token, test_user
+):
+    """L：终态 drain 分多批补齐 Tool 事件，不跳过、不重复。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim(run_id)
+    await _record_tool_events(run_id)
+    await _complete(run)
+
+    async def disconnected():
+        return False
+
+    frames = [
+        _parse(text)
+        async for text in stream_service.stream_run_events(
+            _context(test_user, run_id),
+            after_seq=0,
+            is_disconnected=disconnected,
+            session_factory=TrackingFactory(TestSessionLocal),
+            batch_size=2,
+            poll_interval=0.01,
+            heartbeat_interval=999,
+        )
+    ]
+    assert [frame["id"] for frame in frames] == [1, 2, 3, 4, 5, 6, 7]
+    tool_frames = [
+        frame for frame in frames if frame["data"]["event_type"].startswith("tool_")
+    ]
+    assert len(tool_frames) == 4
+    assert all(frame["data"]["tool_id"] for frame in tool_frames)

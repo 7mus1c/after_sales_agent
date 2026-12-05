@@ -101,9 +101,18 @@ async def _step_events(run_id: UUID):
 
 
 def _step_only(events):
-    """过滤掉 status_changed，只保留 Step 事件。"""
+    """过滤掉 status_changed 与 Tool 事件，只保留 Step 事件。"""
 
-    return [event for event in events if event[1] != RunEventType.STATUS_CHANGED]
+    return [
+        event
+        for event in events
+        if event[1]
+        in (
+            RunEventType.STEP_STARTED,
+            RunEventType.STEP_COMPLETED,
+            RunEventType.STEP_FAILED,
+        )
+    ]
 
 
 def _types(events):

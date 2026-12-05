@@ -7,17 +7,23 @@ import { RunEventTimeline } from './RunEventTimeline'
 import type { RunTimelineEvent } from './runTimeline'
 
 function timelineEvent(seq: number, status: RunTimelineEvent['status'], overrides: Partial<RunTimelineEvent> = {}): RunTimelineEvent {
-  return {
+  const base: RunTimelineEvent = {
     runId: 'run-1',
     seq,
     eventType: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    stepId: null,
+    stepName: null,
+    toolId: null,
+    toolName: null,
+    success: null,
+    errorType: null,
     createdAt: '2026-12-05T10:00:00.123456Z',
     source: 'sse',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 function renderTimeline(overrides: Partial<Parameters<typeof RunEventTimeline>[0]> = {}) {
@@ -127,5 +133,130 @@ describe('RunEventTimeline', () => {
     renderTimeline({ state: 'loaded', rejectedRunIds: ['run-x'] })
     expand()
     expect(screen.getByTestId('timeline-rejected').textContent).toBe('收到其他 Run 的事件，已拒绝：run-x')
+  })
+})
+
+function toolEvent(
+  seq: number,
+  eventType: 'tool_started' | 'tool_completed' | 'tool_failed',
+  overrides: Partial<RunTimelineEvent> = {},
+): RunTimelineEvent {
+  const base: RunTimelineEvent = {
+    runId: 'run-1',
+    seq,
+    eventType,
+    status: null,
+    attempt: 1,
+    error: null,
+    stepId: null,
+    stepName: null,
+    toolId: 'tool-1',
+    toolName: 'get_ticket_tool',
+    success: null,
+    errorType: null,
+    createdAt: '2026-12-05T10:00:00.123456Z',
+    source: 'sse',
+  }
+  return Object.assign(base, overrides)
+}
+
+describe('RunEventTimeline Tool 事件', () => {
+  it('展示工具名称与开始状态', () => {
+    renderTimeline({ timeline: [toolEvent(1, 'tool_started')], state: 'loaded' })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('工具')
+    expect(item.textContent).toContain('get_ticket_tool')
+    expect(item.textContent).toContain('执行中')
+  })
+
+  it('TOOL_COMPLETED + success=true 显示业务成功', () => {
+    renderTimeline({
+      timeline: [toolEvent(1, 'tool_completed', { success: true })],
+      state: 'loaded',
+    })
+    expand()
+    expect(screen.getAllByRole('listitem')[0].textContent).toContain('业务成功')
+  })
+
+  it('TOOL_COMPLETED + success=false 显示业务失败', () => {
+    renderTimeline({
+      timeline: [toolEvent(1, 'tool_completed', { success: false })],
+      state: 'loaded',
+    })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('业务失败')
+    expect(item.textContent).not.toContain('执行异常')
+  })
+
+  it('TOOL_COMPLETED + success=null 显示业务结果未知', () => {
+    renderTimeline({
+      timeline: [toolEvent(1, 'tool_completed', { success: null })],
+      state: 'loaded',
+    })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('业务结果未知')
+    expect(item.textContent).not.toContain('业务失败')
+  })
+
+  it('TOOL_FAILED 显示执行异常与错误类型', () => {
+    renderTimeline({
+      timeline: [
+        toolEvent(1, 'tool_failed', {
+          errorType: 'RuntimeError',
+          error: '工具执行异常，本次工具调用已中止。（RuntimeError）',
+        }),
+      ],
+      state: 'loaded',
+    })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('执行异常')
+    expect(item.textContent).toContain('RuntimeError')
+    expect(item.textContent).toContain('工具执行异常')
+  })
+
+  it('同名 Tool 的不同 tool_id 不被合并', () => {
+    renderTimeline({
+      timeline: [
+        toolEvent(1, 'tool_started', { toolId: 'tool-a' }),
+        toolEvent(2, 'tool_started', { toolId: 'tool-b' }),
+        toolEvent(3, 'tool_completed', { toolId: 'tool-a', success: true }),
+        toolEvent(4, 'tool_completed', { toolId: 'tool-b', success: false }),
+      ],
+      state: 'loaded',
+    })
+    expand()
+    const items = screen.getAllByRole('listitem')
+    expect(items).toHaveLength(4)
+    expect(items.map((item) => item.getAttribute('data-tool-id'))).toEqual([
+      'tool-a',
+      'tool-b',
+      'tool-a',
+      'tool-b',
+    ])
+    expect(items[2].textContent).toContain('业务成功')
+    expect(items[3].textContent).toContain('业务失败')
+  })
+
+  it('Step 事件展示节点名称与终态', () => {
+    renderTimeline({
+      timeline: [
+        Object.assign(toolEvent(1, 'tool_started'), {
+          eventType: 'step_started' as const,
+          toolId: null,
+          toolName: null,
+          stepId: 'step-1',
+          stepName: 'agent',
+        }),
+      ],
+      state: 'loaded',
+    })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('节点开始')
+    expect(item.textContent).toContain('agent')
   })
 })

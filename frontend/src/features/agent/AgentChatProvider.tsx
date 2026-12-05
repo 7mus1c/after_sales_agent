@@ -168,7 +168,12 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         if (event.seq <= high) return
 
         let succeeded = false
-        if (event.status === 'completed') {
+        // 只有 status_changed 事件代表 Run 生命周期状态；
+        // Step/Tool 事件只进入时间线，不修改 runStatus。
+        const status = event.event_type === 'status_changed' ? event.status : null
+        if (status === null) {
+          succeeded = true
+        } else if (status === 'completed') {
           patchEntry(id, runId, (entry) => ({
             ...entry,
             runStatus: 'completed',
@@ -203,7 +208,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           // 终态后订阅已停，abort 旧 Controller 防止残留请求继续工作。
           controller.abort()
           deleteIfCurrent(controllers.current, id, controller)
-        } else if (event.status === 'failed') {
+        } else if (status === 'failed') {
           patchEntry(id, runId, (entry) => ({
             ...entry,
             runStatus: 'failed',
@@ -217,7 +222,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           controller.abort()
           deleteIfCurrent(controllers.current, id, controller)
           succeeded = true
-        } else if (event.status === 'cancelled') {
+        } else if (status === 'cancelled') {
           patchEntry(id, runId, (entry) => ({
             ...entry,
             runStatus: 'cancelled',
@@ -233,9 +238,9 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         } else {
           patchEntry(id, runId, (entry) => ({
             ...entry,
-            runStatus: event.status,
+            runStatus: status,
             attempt: event.attempt,
-            reply: event.status === 'queued' ? '排队中…' : '执行中…',
+            reply: status === 'queued' ? '排队中…' : '执行中…',
             connection: 'live',
           }))
           succeeded = true
@@ -260,7 +265,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         eventRevisions.current.set(id, (eventRevisions.current.get(id) ?? 0) + 1)
         seenSeq.current.set(runId, event.seq)
         // 终态后订阅已永久关闭，旧回调不得再处理迟到的重放事件。
-        if (TERMINAL_STATUSES.has(event.status)) invalidateGeneration(id)
+        if (status !== null && TERMINAL_STATUSES.has(status)) invalidateGeneration(id)
       },
 
       // 暂时性错误由 SSE Client 自行退避，这里只更新连接状态。

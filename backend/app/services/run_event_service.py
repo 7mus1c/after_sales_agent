@@ -3,6 +3,7 @@
 10.3 起扩展 Step 事件：record_event() 是统一写入入口，
 record_status_event() 保持原有签名与语义，record_step_event() 在
 AgentRun 行锁与状态/attempt 守卫下写入 Step 事件。
+10.4 起扩展 Tool 事件：record_tool_event() 使用同一序列与同一守卫。
 """
 
 from uuid import UUID
@@ -19,12 +20,23 @@ _STEP_EVENT_TYPES = frozenset({
     RunEventType.STEP_FAILED,
 })
 
+_TOOL_EVENT_TYPES = frozenset({
+    RunEventType.TOOL_STARTED,
+    RunEventType.TOOL_COMPLETED,
+    RunEventType.TOOL_FAILED,
+})
+
 
 def _validate_event_structure(
     event_type: RunEventType,
     status: AgentRunStatus | None,
     step_id: UUID | None,
     step_name: str | None,
+    tool_id: UUID | None = None,
+    tool_name: str | None = None,
+    success: bool | None = None,
+    error_type: str | None = None,
+    error: str | None = None,
 ) -> None:
     """Python 层事件结构校验；数据库 CHECK 约束是第二层保护。"""
 
@@ -33,14 +45,44 @@ def _validate_event_structure(
             raise ValueError("status_changed 事件必须携带 status。")
         if step_id is not None or step_name is not None:
             raise ValueError("status_changed 事件不能携带 step_id/step_name。")
+        if tool_id is not None or tool_name is not None:
+            raise ValueError("status_changed 事件不能携带 tool_id/tool_name。")
+        if success is not None or error_type is not None:
+            raise ValueError("status_changed 事件不能携带 success/error_type。")
         return
 
-    if event_type not in _STEP_EVENT_TYPES:
-        raise ValueError(f"未知的事件类型：{event_type}")
-    if status is not None:
-        raise ValueError("Step 事件不能携带 status。")
-    if step_id is None or not step_name:
-        raise ValueError("Step 事件必须携带 step_id 和 step_name。")
+    if event_type in _STEP_EVENT_TYPES:
+        if status is not None:
+            raise ValueError("Step 事件不能携带 status。")
+        if step_id is None or not step_name:
+            raise ValueError("Step 事件必须携带 step_id 和 step_name。")
+        if tool_id is not None or tool_name is not None:
+            raise ValueError("Step 事件不能携带 tool_id/tool_name。")
+        if success is not None or error_type is not None:
+            raise ValueError("Step 事件不能携带 success/error_type。")
+        return
+
+    if event_type in _TOOL_EVENT_TYPES:
+        if status is not None:
+            raise ValueError("Tool 事件不能携带 status。")
+        if step_id is not None or step_name is not None:
+            raise ValueError("Tool 事件不能携带 step_id/step_name。")
+        if tool_id is None or not tool_name:
+            raise ValueError("Tool 事件必须携带 tool_id 和 tool_name。")
+        if event_type == RunEventType.TOOL_STARTED:
+            if success is not None or error_type is not None or error is not None:
+                raise ValueError("tool_started 事件不能携带 success/error_type/error。")
+            return
+        if event_type == RunEventType.TOOL_COMPLETED:
+            if error_type is not None or error is not None:
+                raise ValueError("tool_completed 事件不能携带 error_type/error。")
+            return
+        # tool_failed：success 必须为空，error_type/error 可选。
+        if success is not None:
+            raise ValueError("tool_failed 事件不能携带 success。")
+        return
+
+    raise ValueError(f"未知的事件类型：{event_type}")
 
 
 async def record_event(
@@ -53,6 +95,10 @@ async def record_event(
     status: AgentRunStatus | None = None,
     step_id: UUID | None = None,
     step_name: str | None = None,
+    tool_id: UUID | None = None,
+    tool_name: str | None = None,
+    success: bool | None = None,
+    error_type: str | None = None,
 ) -> RunEvent:
     """统一事件写入入口。
 
@@ -62,7 +108,17 @@ async def record_event(
     只 flush 不 commit，事务由调用方控制。
     """
 
-    _validate_event_structure(event_type, status, step_id, step_name)
+    _validate_event_structure(
+        event_type,
+        status,
+        step_id,
+        step_name,
+        tool_id,
+        tool_name,
+        success,
+        error_type,
+        error,
+    )
 
     last_seq = await db.scalar(
         select(func.max(RunEvent.seq)).where(RunEvent.run_id == run_id)
@@ -76,6 +132,10 @@ async def record_event(
         error=error,
         step_id=step_id,
         step_name=step_name,
+        tool_id=tool_id,
+        tool_name=tool_name,
+        success=success,
+        error_type=error_type,
     )
     db.add(event)
     # 立即执行 INSERT 但不提交：约束错误在这里暴露，事件与业务变更同进同退。
@@ -107,17 +167,8 @@ async def record_status_event(
     )
 
 
-async def record_step_event(
-    db: AsyncSession,
-    run_id: UUID,
-    *,
-    event_type: RunEventType,
-    attempt: int,
-    step_id: UUID,
-    step_name: str,
-    error: str | None = None,
-) -> RunEvent | None:
-    """写入一次节点执行的 Step 事件，事务由调用方控制，不 commit。
+async def _lock_writable_run(db: AsyncSession, run_id: UUID, attempt: int):
+    """锁住 AgentRun 父行并校验本次写入是否仍然有效。
 
     锁顺序：先对 AgentRun 执行 SELECT FOR UPDATE（与取消、重试的写回
     串行化），再校验 Run 状态与 attempt。
@@ -127,16 +178,10 @@ async def record_step_event(
     普通查询不会刷新它，会读到过期的 RUNNING 状态导致过期写入。
     一次 FOR UPDATE 查询同时完成加锁与强制刷新。
 
-    - Run 不存在或不在 RUNNING 状态（已取消/已完成等）→ 不写入，返回 None；
-    - attempt 与 Run 当前尝试不匹配（旧 Worker 的过期写入）→ 不写入，返回 None；
-    - 匹配时调用 record_event() 并返回创建的事件。
+    - Run 不存在或不在 RUNNING 状态（已取消/已完成等）→ 返回 None；
+    - attempt 与 Run 当前尝试不匹配（旧 Worker 的过期写入）→ 返回 None；
+    - 校验通过时返回已加锁的 Run。
     """
-
-    if event_type not in _STEP_EVENT_TYPES:
-        raise ValueError(
-            f"record_step_event 只允许 STEP_STARTED/STEP_COMPLETED/STEP_FAILED，"
-            f"收到：{event_type}"
-        )
 
     run = await db.scalar(
         select(AgentRun)
@@ -150,6 +195,33 @@ async def record_step_event(
         return None
     if run.attempt != attempt:
         return None
+    return run
+
+
+async def record_step_event(
+    db: AsyncSession,
+    run_id: UUID,
+    *,
+    event_type: RunEventType,
+    attempt: int,
+    step_id: UUID,
+    step_name: str,
+    error: str | None = None,
+) -> RunEvent | None:
+    """写入一次节点执行的 Step 事件，事务由调用方控制，不 commit。
+
+    守卫语义见 _lock_writable_run()：无法写入时返回 None，
+    attempt 使用执行开始时的快照，避免旧执行把事件写成新尝试。
+    """
+
+    if event_type not in _STEP_EVENT_TYPES:
+        raise ValueError(
+            f"record_step_event 只允许 STEP_STARTED/STEP_COMPLETED/STEP_FAILED，"
+            f"收到：{event_type}"
+        )
+
+    if await _lock_writable_run(db, run_id, attempt) is None:
+        return None
 
     return await record_event(
         db,
@@ -159,6 +231,46 @@ async def record_step_event(
         error=error,
         step_id=step_id,
         step_name=step_name,
+    )
+
+
+async def record_tool_event(
+    db: AsyncSession,
+    run_id: UUID,
+    *,
+    event_type: RunEventType,
+    attempt: int,
+    tool_id: UUID,
+    tool_name: str,
+    success: bool | None = None,
+    error_type: str | None = None,
+    error: str | None = None,
+) -> RunEvent | None:
+    """写入一次工具调用的 Tool 事件，事务由调用方控制，不 commit。
+
+    与 record_step_event 共用同一行锁、状态守卫、attempt 守卫和
+    seq 生成逻辑，因此 Tool 事件与状态/Step 事件在同一条序列上递增。
+    """
+
+    if event_type not in _TOOL_EVENT_TYPES:
+        raise ValueError(
+            f"record_tool_event 只允许 TOOL_STARTED/TOOL_COMPLETED/TOOL_FAILED，"
+            f"收到：{event_type}"
+        )
+
+    if await _lock_writable_run(db, run_id, attempt) is None:
+        return None
+
+    return await record_event(
+        db,
+        run_id,
+        event_type=event_type,
+        attempt=attempt,
+        error=error,
+        tool_id=tool_id,
+        tool_name=tool_name,
+        success=success,
+        error_type=error_type,
     )
 
 

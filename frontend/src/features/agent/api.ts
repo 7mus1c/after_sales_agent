@@ -1,5 +1,5 @@
 import type { AuthenticatedRequest } from '../../shared/http'
-import type { RunEventStatus } from './sse/types'
+import type { RunEventStatus, RunEventType } from './sse/types'
 
 /** POST /api/v1/agent/runs 的响应结构，对应后端 AgentRunAccepted。 */
 export interface AgentRunAccepted {
@@ -53,10 +53,16 @@ export function getAgentRun(
 /** GET /api/v1/agent/runs/{run_id}/events 的条目结构，对应后端 RunEventResponse（无 run_id 字段）。 */
 export interface RunEventHistoryItem {
   seq: number
-  event_type: 'status_changed'
-  status: RunEventStatus
+  event_type: RunEventType
+  status: RunEventStatus | null
   attempt: number
   error: string | null
+  step_id: string | null
+  step_name: string | null
+  tool_id: string | null
+  tool_name: string | null
+  success: boolean | null
+  error_type: string | null
   created_at: string
 }
 

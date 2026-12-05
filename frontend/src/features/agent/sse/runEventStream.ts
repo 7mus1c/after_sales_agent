@@ -1,6 +1,7 @@
 import { SseParser } from './sseParser'
 import {
   RUN_EVENT_STATUSES,
+  RUN_EVENT_TYPES,
   SseError,
   SSE_BASE_DELAY_MS,
   SSE_MAX_CONSECUTIVE_FAILURES,
@@ -13,6 +14,7 @@ import {
 import type {
   RunEventPayload,
   RunEventStatus,
+  RunEventType,
   SubscribeOptions,
   Subscription,
 } from './types'
@@ -24,21 +26,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** 对 JSON 解析结果做运行时校验，并确认 run_id 与当前订阅一致。 */
+/**
+ * 对 JSON 解析结果做运行时校验，并确认 run_id 与当前订阅一致。
+ * 按 event_type 分别校验专属字段：status_changed 只带 status；
+ * step_* 只带 step_id/step_name；tool_* 只带 tool_* 与 success/error_type。
+ */
 function validateRunEvent(value: unknown, runId: string): RunEventPayload | null {
   if (!isRecord(value)) return null
   if (value.run_id !== runId) return null
-  if (value.event_type !== 'status_changed') return null
+  if (
+    typeof value.event_type !== 'string' ||
+    !RUN_EVENT_TYPES.has(value.event_type)
+  ) {
+    return null
+  }
+  const eventType = value.event_type as RunEventType
   if (
     typeof value.seq !== 'number' ||
     !Number.isInteger(value.seq) ||
     value.seq < 1
-  ) {
-    return null
-  }
-  if (
-    typeof value.status !== 'string' ||
-    !RUN_EVENT_STATUSES.has(value.status)
   ) {
     return null
   }
@@ -56,15 +62,70 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
   ) {
     return null
   }
+
+  // status：仅 status_changed 有值，其余必须为空。
+  let status: RunEventStatus | null = null
+  if (eventType === 'status_changed') {
+    if (typeof value.status !== 'string' || !RUN_EVENT_STATUSES.has(value.status)) {
+      return null
+    }
+    status = value.status as RunEventStatus
+  } else if (value.status !== null && value.status !== undefined) {
+    return null
+  }
+
+  const stepId = readOptionalString(value.step_id)
+  const stepName = readOptionalString(value.step_name)
+  const toolId = readOptionalString(value.tool_id)
+  const toolName = readOptionalString(value.tool_name)
+  const errorType = readOptionalString(value.error_type)
+  if (!stepId.ok || !stepName.ok || !toolId.ok || !toolName.ok || !errorType.ok) {
+    return null
+  }
+  if (value.success !== null && value.success !== undefined && typeof value.success !== 'boolean') {
+    return null
+  }
+  const success = typeof value.success === 'boolean' ? value.success : null
+
+  // 事件专属字段互斥，与后端 CHECK 约束保持一致。
+  if (eventType === 'status_changed') {
+    if (stepId.value || stepName.value || toolId.value || toolName.value) return null
+    if (success !== null || errorType.value) return null
+  } else if (eventType.startsWith('step_')) {
+    if (!stepId.value || !stepName.value) return null
+    if (toolId.value || toolName.value || success !== null || errorType.value) return null
+  } else {
+    if (!toolId.value || !toolName.value) return null
+    if (stepId.value || stepName.value) return null
+    if (eventType === 'tool_completed' && errorType.value) return null
+    if (eventType !== 'tool_completed' && success !== null) return null
+    if (eventType !== 'tool_failed' && errorType.value) return null
+  }
+
   return {
     run_id: value.run_id,
     seq: value.seq,
-    event_type: 'status_changed',
-    status: value.status as RunEventStatus,
+    event_type: eventType,
+    status,
     attempt: value.attempt,
-    error: value.error,
+    error: (value.error ?? null) as string | null,
+    step_id: stepId.value,
+    step_name: stepName.value,
+    tool_id: toolId.value,
+    tool_name: toolName.value,
+    success,
+    error_type: errorType.value,
     created_at: value.created_at,
   }
+}
+
+/** 可空字符串字段：null/undefined 归一为 null，其他类型视为协议错误。 */
+function readOptionalString(
+  value: unknown,
+): { ok: true; value: string | null } | { ok: false } {
+  if (value === null || value === undefined) return { ok: true, value: null }
+  if (typeof value === 'string') return { ok: true, value }
+  return { ok: false }
 }
 
 /** 同时支持「秒」和 HTTP 日期两种 Retry-After 格式。 */
@@ -237,7 +298,11 @@ export function subscribeRunEvents(options: SubscribeOptions): Subscription {
           if (frame.id !== null && /^\d+$/.test(frame.id)) {
             restoreCursor = frame.id
           }
-          if (TERMINAL_STATUSES.has(payload.status)) {
+          if (
+            payload.event_type === 'status_changed' &&
+            payload.status !== null &&
+            TERMINAL_STATUSES.has(payload.status)
+          ) {
             terminalSeen = true
             break
           }

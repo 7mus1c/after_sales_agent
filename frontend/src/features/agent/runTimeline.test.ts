@@ -11,42 +11,60 @@ import {
 const RUN_ID = 'run-1'
 
 function historyItem(seq: number, status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled', overrides: Partial<RunEventHistoryItem> = {}): RunEventHistoryItem {
-  return {
+  const base: RunEventHistoryItem = {
     seq,
     event_type: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    step_id: null,
+    step_name: null,
+    tool_id: null,
+    tool_name: null,
+    success: null,
+    error_type: null,
     created_at: '2026-12-05T10:00:00.123456Z',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 function timelineEvent(seq: number, status: RunTimelineEvent['status'], overrides: Partial<RunTimelineEvent> = {}): RunTimelineEvent {
-  return {
+  const base: RunTimelineEvent = {
     runId: RUN_ID,
     seq,
     eventType: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    stepId: null,
+    stepName: null,
+    toolId: null,
+    toolName: null,
+    success: null,
+    errorType: null,
     createdAt: '2026-12-05T10:00:00.123456Z',
     source: 'sse',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 function ssePayload(seq: number, status: RunTimelineEvent['status'], overrides: Partial<Parameters<typeof toTimelineEventFromSse>[0]> = {}) {
-  return {
+  const base: Parameters<typeof toTimelineEventFromSse>[0] = {
     run_id: RUN_ID,
     seq,
-    event_type: 'status_changed' as const,
+    event_type: 'status_changed',
     status,
     attempt: 1,
     error: null,
+    step_id: null,
+    step_name: null,
+    tool_id: null,
+    tool_name: null,
+    success: null,
+    error_type: null,
     created_at: '2026-12-05T10:00:00.123456Z',
-    ...overrides,
   }
+  return Object.assign(base, overrides)
 }
 
 describe('sameCreatedAt', () => {
@@ -180,6 +198,12 @@ describe('mergeTimelineEvents', () => {
       status: 'failed',
       attempt: 1,
       error: '模型不可用',
+      stepId: null,
+      stepName: null,
+      toolId: null,
+      toolName: null,
+      success: null,
+      errorType: null,
       createdAt: '2026-12-05T10:00:00.123456Z',
       source: 'history',
     })
@@ -195,5 +219,105 @@ describe('mergeTimelineEvents', () => {
       attempt: 2,
       source: 'sse',
     })
+  })
+})
+
+describe('Tool 事件映射与合并', () => {
+  const TOOL_ID = '22222222-2222-2222-2222-222222222222'
+
+  it('toTimelineEventFromHistory 映射 Tool 字段', () => {
+    const event = toTimelineEventFromHistory(
+      historyItem(3, 'running', {
+        event_type: 'tool_completed',
+        status: null,
+        tool_id: TOOL_ID,
+        tool_name: 'get_ticket_tool',
+        success: false,
+        error_type: null,
+      }),
+      RUN_ID,
+    )
+    expect(event).toMatchObject({
+      runId: RUN_ID,
+      seq: 3,
+      eventType: 'tool_completed',
+      status: null,
+      toolId: TOOL_ID,
+      toolName: 'get_ticket_tool',
+      success: false,
+      errorType: null,
+      source: 'history',
+    })
+  })
+
+  it('toTimelineEventFromSse 映射 Tool 字段', () => {
+    const event = toTimelineEventFromSse(
+      ssePayload(3, null, {
+        event_type: 'tool_failed',
+        tool_id: TOOL_ID,
+        tool_name: 'get_ticket_tool',
+        error_type: 'RuntimeError',
+        error: '工具执行异常',
+      }),
+    )
+    expect(event).toMatchObject({
+      eventType: 'tool_failed',
+      status: null,
+      toolId: TOOL_ID,
+      success: null,
+      errorType: 'RuntimeError',
+      source: 'sse',
+    })
+  })
+
+  it('历史与 SSE 的同一条 Tool 事件按 (runId, seq) 去重', () => {
+    const history = [
+      toTimelineEventFromHistory(
+        historyItem(2, 'running', {
+          event_type: 'tool_started',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+        }),
+        RUN_ID,
+      ),
+    ]
+    const sse = [
+      toTimelineEventFromSse(
+        ssePayload(2, null, {
+          event_type: 'tool_started',
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+        }),
+      ),
+    ]
+    const result = mergeTimelineEvents(RUN_ID, history, sse)
+    expect(result.events).toHaveLength(1)
+    expect(result.events[0].source).toBe('history')
+    expect(result.conflictSeqs).toEqual([])
+  })
+
+  it('同 seq 但 success 不同视为冲突', () => {
+    const existing = [timelineEvent(2, null, { eventType: 'tool_completed', success: true })]
+    const incoming = [timelineEvent(2, null, { eventType: 'tool_completed', success: false })]
+    const result = mergeTimelineEvents(RUN_ID, existing, incoming)
+    expect(result.conflictSeqs).toEqual([2])
+    expect(result.events[0].success).toBe(true)
+  })
+
+  it('同名工具不同 tool_id 保留为独立事件并按 seq 排序', () => {
+    const result = mergeTimelineEvents(RUN_ID, [], [
+      timelineEvent(4, null, { eventType: 'tool_completed', toolId: 'tool-b', toolName: 'get_ticket_tool', success: false }),
+      timelineEvent(1, null, { eventType: 'tool_started', toolId: 'tool-a', toolName: 'get_ticket_tool' }),
+      timelineEvent(3, null, { eventType: 'tool_completed', toolId: 'tool-a', toolName: 'get_ticket_tool', success: true }),
+      timelineEvent(2, null, { eventType: 'tool_started', toolId: 'tool-b', toolName: 'get_ticket_tool' }),
+    ])
+    expect(result.events.map((event) => [event.seq, event.toolId])).toEqual([
+      [1, 'tool-a'],
+      [2, 'tool-b'],
+      [3, 'tool-a'],
+      [4, 'tool-b'],
+    ])
+    expect(result.conflictSeqs).toEqual([])
   })
 })
