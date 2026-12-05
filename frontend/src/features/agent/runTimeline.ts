@@ -21,6 +21,34 @@ export interface MergeResult {
 
 export type TimelineState = 'idle' | 'loading' | 'loaded' | 'error'
 
+/** History 请求元数据：runId + controller + promise，用于身份判定与 single-flight 复用。 */
+export interface HistoryRequest {
+  runId: string
+  controller: AbortController
+  promise: Promise<boolean>
+}
+
+/**
+ * History 响应是否可提交（可设置 error）。
+ * 与 SSE generation 解耦，仅依赖：mounted、Map 内身份、未 abort、entry 存在、runId 匹配。
+ * current 为 Map 中当前记录；entry 为提交时最新的 ChatEntry。
+ */
+export function historyResponseCommittable(
+  mounted: boolean,
+  current: HistoryRequest | undefined,
+  request: HistoryRequest,
+  entry: { runId?: string } | undefined,
+  requestedRunId: string,
+): boolean {
+  return (
+    mounted &&
+    current === request &&
+    !request.controller.signal.aborted &&
+    entry !== undefined &&
+    entry.runId === requestedRunId
+  )
+}
+
 /** 历史 API 条目映射：runId 从请求路径补齐，source 固定为 history。 */
 export function toTimelineEventFromHistory(item: RunEventHistoryItem, runId: string): RunTimelineEvent {
   return {
@@ -59,25 +87,60 @@ function normalizeOffset(offset: string | undefined): string {
   return offset
 }
 
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+    return leap ? 29 : 28
+  }
+  return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 28
+}
+
+interface ParsedIso {
+  epochMs: number
+  fraction: string
+}
+
+/** 严格解析：非法日历日期/时间/偏移一律返回 null，避免 Date.parse 静默滚动日期。 */
+function parseIsoStrict(value: string): ParsedIso | null {
+  const match = ISO_RE.exec(value)
+  if (!match) return null
+  const [, date, hourText, minuteText, secondText, fraction, offsetRaw] = match
+
+  const [year, month, day] = date.split('-').map(Number)
+  if (month < 1 || month > 12) return null
+  if (day < 1 || day > daysInMonth(year, month)) return null
+
+  const hour = Number(hourText)
+  const minute = Number(minuteText)
+  const second = Number(secondText)
+  if (hour > 23 || minute > 59 || second > 59) return null
+
+  const offset = normalizeOffset(offsetRaw)
+  if (offset !== 'Z') {
+    const offsetHour = Number(offset.slice(1, 3))
+    const offsetMinute = Number(offset.slice(4))
+    if (offsetHour > 23 || offsetMinute > 59) return null
+  }
+
+  const epochMs = Date.parse(`${date}T${hourText}:${minuteText}:${secondText}${offset}`)
+  if (Number.isNaN(epochMs)) return null
+  return { epochMs, fraction: fraction ?? '' }
+}
+
 /**
- * createdAt 完整精度比较：秒级 epoch（含时区归一化）+ 小数秒补零逐位比较。
- * 同一时刻的不同 UTC 时区表示视为相同；毫秒以下的精度差异视为不同。
+ * createdAt 完整精度比较：严格校验日历日期/时间/偏移后，
+ * 秒级 epoch（含时区归一化）+ 小数秒补零逐位比较。
+ * 同一时刻的不同 UTC 时区表示视为相同；毫秒以下精度差异视为不同。
  * 无法解析时回退原始字符串严格相等。
  */
 export function sameCreatedAt(a: string, b: string): boolean {
-  const ma = ISO_RE.exec(a)
-  const mb = ISO_RE.exec(b)
-  if (!ma || !mb) return a === b
+  const parsedA = parseIsoStrict(a)
+  const parsedB = parseIsoStrict(b)
+  if (!parsedA || !parsedB) return a === b
 
-  const epochA = Date.parse(`${ma[1]}T${ma[2]}:${ma[3]}:${ma[4]}${normalizeOffset(ma[6])}`)
-  const epochB = Date.parse(`${mb[1]}T${mb[2]}:${mb[3]}:${mb[4]}${normalizeOffset(mb[6])}`)
-  if (Number.isNaN(epochA) || Number.isNaN(epochB)) return a === b
-  if (epochA !== epochB) return false
-
-  const fractionA = ma[5] ?? ''
-  const fractionB = mb[5] ?? ''
-  const width = Math.max(fractionA.length, fractionB.length)
-  return fractionA.padEnd(width, '0') === fractionB.padEnd(width, '0')
+  if (parsedA.epochMs !== parsedB.epochMs) return false
+  const width = Math.max(parsedA.fraction.length, parsedB.fraction.length)
+  return parsedA.fraction.padEnd(width, '0') === parsedB.fraction.padEnd(width, '0')
 }
 
 function sameContent(a: RunTimelineEvent, b: RunTimelineEvent): boolean {

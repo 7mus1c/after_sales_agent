@@ -7,19 +7,20 @@ import type { AgentRunDetail } from './api'
 import { AgentChatContext } from './chat'
 import type { ChatEntry, UiOperationKind } from './chat'
 import { classifyCreationFailure } from './RunStatusPanel'
-import { mergeTimelineEvents, toTimelineEventFromHistory, toTimelineEventFromSse, unionConflictSeqs, unionRejectedRunIds } from './runTimeline'
+import {
+  historyResponseCommittable,
+  mergeTimelineEvents,
+  toTimelineEventFromHistory,
+  toTimelineEventFromSse,
+  unionConflictSeqs,
+  unionRejectedRunIds,
+} from './runTimeline'
+import type { HistoryRequest } from './runTimeline'
 import { subscribeRunEvents } from './sse/runEventStream'
 import { TERMINAL_STATUSES } from './sse/types'
 import type { RunEventPayload, SseError, Subscription } from './sse/types'
 
 type OperationKind = 'retry' | 'cancel' | 'resend'
-
-/** History 请求元数据：runId + controller + promise，用于身份判定与 single-flight 复用。 */
-interface HistoryRequest {
-  runId: string
-  controller: AbortController
-  promise: Promise<boolean>
-}
 
 export function AgentChatProvider({ children }: { children: ReactNode }) {
   const { api, token, onUnauthorized } = useSession()
@@ -177,19 +178,17 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           }))
           releaseSubscription(id)
 
+          // 事件本体已接收并通过校验；详情读取只是展示补充，其成败与事件提交分离。
           try {
             const detail = await getAgentRun(api, runId, controller.signal)
-            // 事件本体已成功处理；详情只补充展示，失败不阻断高水位推进。
-            if (isCurrent(id, gen)) {
-              patchEntry(id, runId, (entry) => ({
-                ...entry,
-                result: detail.result ?? '',
-                reply: detail.result || '已完成（无回复内容）',
-                failed: false,
-                detailError: undefined,
-              }))
-            }
-            succeeded = true
+            if (!isCurrent(id, gen)) return
+            patchEntry(id, runId, (entry) => ({
+              ...entry,
+              result: detail.result ?? '',
+              reply: detail.result || '已完成（无回复内容）',
+              failed: false,
+              detailError: undefined,
+            }))
           } catch {
             if (!isCurrent(id, gen)) return
             patchEntry(id, runId, (entry) => ({
@@ -198,8 +197,9 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
               reply: '已完成，但结果读取失败',
               failed: false,
             }))
-            // 详情读取不完整，不推进本地高水位。
           }
+          // completed SSE 事件本身处理成功：无论详情读取成败都提交时间线并推进高水位。
+          succeeded = true
           // 终态后订阅已停，abort 旧 Controller 防止残留请求继续工作。
           controller.abort()
           deleteIfCurrent(controllers.current, id, controller)
@@ -291,15 +291,6 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function isHistoryRequestValid(id: number, runId: string, request: HistoryRequest): boolean {
-    return (
-      mountedRef.current &&
-      historyRequests.current.get(id) === request &&
-      !request.controller.signal.aborted &&
-      findEntry(id)?.runId === runId
-    )
-  }
-
   function unionConflicts(current: number[] | undefined, added: number[]) {
     return unionConflictSeqs(current, added)
   }
@@ -321,7 +312,10 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     if (mode === 'normal') {
       if (entry.timelineState === 'loaded') return Promise.resolve(false)
       const existing = historyRequests.current.get(id)
-      if (existing && existing.runId === runId && !existing.controller.signal.aborted) {
+      if (
+        existing &&
+        historyResponseCommittable(mountedRef.current, historyRequests.current.get(id), existing, findEntry(id), runId)
+      ) {
         return existing.promise
       }
     }
@@ -343,7 +337,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     void (async () => {
       try {
         const items = await listRunEvents(api, runId, controller.signal)
-        if (!isHistoryRequestValid(id, runId, request)) {
+        // 提交前守卫：mounted、Map 身份、未 abort、entry 存在、runId 匹配（与 SSE generation 解耦）。
+        if (!historyResponseCommittable(mountedRef.current, historyRequests.current.get(id), request, findEntry(id), runId)) {
           resolveRequest(false)
           return
         }
@@ -354,7 +349,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         }
         const mapped = items.map((item) => toTimelineEventFromHistory(item, runId))
         const merged = mergeTimelineEvents(runId, latest.timeline, mapped)
-        if (!isHistoryRequestValid(id, runId, request)) {
+        if (!historyResponseCommittable(mountedRef.current, historyRequests.current.get(id), request, findEntry(id), runId)) {
           resolveRequest(false)
           return
         }
@@ -370,7 +365,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
         }))
         resolveRequest(true)
       } catch {
-        if (!isHistoryRequestValid(id, runId, request)) {
+        if (!historyResponseCommittable(mountedRef.current, historyRequests.current.get(id), request, findEntry(id), runId)) {
           resolveRequest(false)
           return
         }

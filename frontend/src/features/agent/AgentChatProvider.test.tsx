@@ -2,6 +2,8 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../shared/http'
+import { historyResponseCommittable } from './runTimeline'
+import type { HistoryRequest } from './runTimeline'
 import { useAgentChat } from './chat'
 import { AgentChatProvider } from './AgentChatProvider'
 import type { RunEventPayload, SseError, SubscribeOptions, Subscription } from './sse/types'
@@ -259,7 +261,7 @@ describe('AgentChatProvider 后台 Run 模式：基础流程', () => {
     expect(subscribeCalls[0].close).toHaveBeenCalled()
   })
 
-  it('completed 详情读取失败不改变业务状态', async () => {
+  it('completed 详情读取失败不改变业务状态，事件仍进入时间线', async () => {
     mocks.getAgentRun.mockRejectedValue(new Error('详情失败'))
     renderProvider()
     await clickSend()
@@ -271,8 +273,11 @@ describe('AgentChatProvider 后台 Run 模式：基础流程', () => {
     expect(screen.getByTestId('failed-0').textContent).toBe('false')
     expect(screen.getByTestId('detailError-0').textContent).toBe('结果读取失败')
     expect(screen.getByTestId('error-0').textContent).toBe('')
-    // 处理未成功，不能提前推进本地高水位。
-    expect(screen.getByTestId('seq-0').textContent).toBe('0')
+    // 事件已成功接收：详情失败也推进本地高水位。
+    expect(screen.getByTestId('seq-0').textContent).toBe('1')
+    // 与历史 queued 同 seq 冲突：保留先到者，记录冲突
+    expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"]]')
+    expect(screen.getByTestId('tlc-0').textContent).toBe('[1]')
   })
 
   it('failed 事件写入业务错误并关闭订阅', async () => {
@@ -1225,5 +1230,59 @@ describe('AgentChatProvider Run 历史事件时间线', () => {
     await act(async () => { resolvers[1]([historyItem(1, 'queued')]) })
     await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
     expect(screen.getByTestId('tl-0').textContent).toBe('[[1,"queued"]]')
+  })
+})
+
+describe('AgentChatProvider 8.12.4 审查修复', () => {
+  it('修复1：History 已 loaded 后收到 completed SSE，详情读取失败事件仍进入时间线', async () => {
+    mocks.listRunEvents.mockResolvedValue([historyItem(1, 'completed')])
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(screen.getByTestId('tls-0').textContent).toBe('loaded'))
+
+    mocks.getAgentRun.mockRejectedValueOnce(new Error('详情服务不可用'))
+    await emit(eventFrame(1, 'completed'))
+    await waitFor(() => expect(screen.getByTestId('status-0').textContent).toBe('completed'))
+
+    // 详情错误仅一处提示
+    expect(screen.getByTestId('detailError-0').textContent).toBe('结果读取失败')
+    // completed 事件与历史同内容去重，时间线保留一条 completed，不丢失也不重复
+    const timeline = JSON.parse(screen.getByTestId('tl-0').textContent) as Array<[number, string]>
+    expect(timeline).toEqual([[1, 'completed']])
+    expect(screen.getByTestId('tlc-0').textContent).toBe('[]')
+    // lastSeq / 高水位正常推进
+    expect(screen.getByTestId('seq-0').textContent).toBe('1')
+    expect(screen.getByTestId('tls-0').textContent).toBe('loaded')
+  })
+
+  it('修复2：H-O 旧 Run 的 History 响应不得提交到新 Run（纯函数守卫）', async () => {
+    const controllerOld = new AbortController()
+    const requestOld: HistoryRequest = {
+      runId: 'run-old', controller: controllerOld, promise: Promise.resolve(false),
+    }
+    const controllerNew = new AbortController()
+    const requestNew: HistoryRequest = {
+      runId: 'run-new', controller: controllerNew, promise: Promise.resolve(false),
+    }
+
+    // entry 已切到新 Run，Map 中当前记录是 H2：H1 不得提交
+    expect(historyResponseCommittable(true, requestNew, requestOld, { runId: 'run-new' }, 'run-old')).toBe(false)
+    // 同一请求、runId 未变时可提交
+    expect(historyResponseCommittable(true, requestOld, requestOld, { runId: 'run-old' }, 'run-old')).toBe(true)
+    // 被 H2 接管（identity 失配）不得提交
+    expect(historyResponseCommittable(true, requestNew, requestOld, { runId: 'run-old' }, 'run-old')).toBe(false)
+    // aborted 不得提交
+    controllerOld.abort()
+    expect(historyResponseCommittable(true, requestOld, requestOld, { runId: 'run-old' }, 'run-old')).toBe(false)
+    // 卸载不得提交
+    expect(historyResponseCommittable(false, requestOld, requestOld, { runId: 'run-old' }, 'run-old')).toBe(false)
+    // entry 不存在不得提交
+    expect(historyResponseCommittable(true, requestOld, requestOld, undefined, 'run-old')).toBe(false)
+
+    // runId 变化后旧请求的 finally 不删除新请求记录（deleteIfCurrent 身份语义）
+    const map = new Map([[0, requestNew]])
+    expect(map.get(0)).toBe(requestNew)
+    if (map.get(0) === requestOld) map.delete(0)
+    expect(map.get(0)).toBe(requestNew)
   })
 })

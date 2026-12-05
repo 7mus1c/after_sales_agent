@@ -73,6 +73,37 @@ describe('sameCreatedAt', () => {
     expect(sameCreatedAt('not-a-date', 'not-a-date')).toBe(true)
     expect(sameCreatedAt('not-a-date', 'other')).toBe(false)
   })
+
+  it('非法月份回退字符串比较，不与滚动后的日期等价', () => {
+    expect(sameCreatedAt('2026-13-01T00:00:00Z', '2026-13-01T00:00:00Z')).toBe(true)
+    expect(sameCreatedAt('2026-13-01T00:00:00Z', '2027-01-01T00:00:00Z')).toBe(false)
+  })
+
+  it('非法日（含平年 2 月 30 日）回退字符串比较', () => {
+    expect(sameCreatedAt('2026-02-30T00:00:00Z', '2026-03-02T00:00:00Z')).toBe(false)
+    expect(sameCreatedAt('2026-04-31T00:00:00Z', '2026-05-01T00:00:00Z')).toBe(false)
+  })
+
+  it('闰年 2 月 29 日有效，平年无效', () => {
+    expect(sameCreatedAt('2024-02-29T00:00:00Z', '2024-02-29T00:00:00.000Z')).toBe(true)
+    expect(sameCreatedAt('2026-02-29T00:00:00Z', '2026-03-01T00:00:00Z')).toBe(false)
+  })
+
+  it('非法小时/分钟/秒回退字符串比较，不与滚动后的时间等价', () => {
+    expect(sameCreatedAt('2026-12-05T25:00:00Z', '2026-12-06T01:00:00Z')).toBe(false)
+    expect(sameCreatedAt('2026-12-05T10:60:00Z', '2026-12-05T11:00:00Z')).toBe(false)
+    expect(sameCreatedAt('2026-12-05T10:00:60Z', '2026-12-05T10:01:00Z')).toBe(false)
+  })
+
+  it('非法时区偏移回退字符串比较', () => {
+    expect(sameCreatedAt('2026-12-05T10:00:00+24:00', '2026-12-06T10:00:00Z')).toBe(false)
+    expect(sameCreatedAt('2026-12-05T10:00:00-99:00', '2026-12-05T10:00:00Z')).toBe(false)
+  })
+
+  it('合法边界仍按时间比较', () => {
+    expect(sameCreatedAt('2026-12-05T00:00:00+23:59', '2026-12-04T00:01:00Z')).toBe(true)
+    expect(sameCreatedAt('2026-12-05T23:59:59-23:59', '2026-12-06T23:58:59Z')).toBe(true)
+  })
 })
 
 describe('mergeTimelineEvents', () => {
