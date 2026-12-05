@@ -791,4 +791,104 @@ describe('AgentChatProvider 业务重试与取消', () => {
     expect(screen.getByTestId('status-0').textContent).toBe('queued')
     expect(screen.getByTestId('error-0').textContent).toBe('')
   })
+
+  it('generation 失效后旧 sync 成功返回也不能提交状态', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'running'))
+
+    // cancel 409 后 sync 挂起；mock 忽略 AbortSignal，随后仍成功返回。
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    let resolveDetail: ((value: ReturnType<typeof detailOf>) => void) | undefined
+    mocks.getAgentRun.mockImplementation(
+      () => new Promise((resolve) => { resolveDetail = resolve }),
+    )
+    await clickButton('cancel')
+    await waitFor(() => expect(resolveDetail).toBeDefined())
+
+    // generation 因终态事件失效。
+    await emit(eventFrame(2, 'failed', { error: 'Worker 已失败', attempt: 1 }))
+
+    await act(async () => { resolveDetail?.(detailOf('completed', { result: '过期回答' })) })
+    await Promise.resolve()
+
+    expect(screen.getByTestId('status-0').textContent).toBe('failed')
+    expect(screen.getByTestId('result-0').textContent).toBe('')
+    expect(screen.getByTestId('syncError-0').textContent).toBe('')
+  })
+
+  it('attempt 更旧的终态 Detail 被丢弃，不关闭当前有效订阅', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'running', { attempt: 2 }))
+
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(
+      detailOf('completed', { result: '过期回答', attempt: 1 }),
+    )
+
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.getAgentRun).toHaveBeenCalledTimes(1))
+
+    // syncRunDetail 返回 null：不执行终态清理，订阅保持打开。
+    expect(subscribeCalls[0].close).not.toHaveBeenCalled()
+    expect(screen.getByTestId('status-0').textContent).toBe('running')
+    expect(screen.getByTestId('result-0').textContent).toBe('')
+    expect(screen.getByTestId('connection-0').textContent).toBe('live')
+  })
+
+  it('被丢弃的旧 sync 不影响后续新 sync 正常应用', async () => {
+    renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'running', { attempt: 2 }))
+
+    // 第一次 cancel：409 → sync 返回过期 attempt，被丢弃。
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(
+      detailOf('completed', { result: '过期回答', attempt: 1 }),
+    )
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.getAgentRun).toHaveBeenCalledTimes(1))
+    expect(screen.getByTestId('status-0').textContent).toBe('running')
+
+    // 第二次 cancel：409 → 新 sync 返回有效 completed，正常应用。
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockResolvedValueOnce(
+      detailOf('completed', { result: '最新回答', attempt: 2 }),
+    )
+    await clickButton('cancel')
+    await waitFor(() => expect(mocks.getAgentRun).toHaveBeenCalledTimes(2))
+
+    expect(screen.getByTestId('status-0').textContent).toBe('completed')
+    expect(screen.getByTestId('result-0').textContent).toBe('最新回答')
+    expect(subscribeCalls[0].close).toHaveBeenCalled()
+    expect(mocks.getAgentRun).toHaveBeenCalledTimes(2)
+  })
+
+  it('卸载后旧 sync 成功返回（忽略 abort）也不写入状态', async () => {
+    let syncSignal: AbortSignal | undefined
+    const view = renderProvider()
+    await clickSend()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'running'))
+
+    mocks.cancelAgentRun.mockRejectedValueOnce(new ApiError('冲突', 409))
+    mocks.getAgentRun.mockImplementation(
+      async (_api, _runId, signal) => {
+        syncSignal = signal
+        return detailOf('completed', { result: '卸载后回答' })
+      },
+    )
+    await clickButton('cancel')
+    await waitFor(() => expect(syncSignal).toBeDefined())
+
+    const logAtUnmount = renderLog.length
+    view.unmount()
+    await act(async () => { await Promise.resolve() })
+
+    expect(renderLog.length).toBe(logAtUnmount)
+  })
 })

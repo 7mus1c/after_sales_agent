@@ -505,32 +505,43 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
     return (async () => {
       try {
         const detail = await getAgentRun(api, runId, controller.signal)
+        // 提交前五重守卫：mounted、generation、revision、请求身份、未被 abort。
         if (!isCurrent(id, gen)) return null
+        if (syncControllers.current.get(id) !== controller) return null
+        if (controller.signal.aborted) return null
         if ((eventRevisions.current.get(id) ?? 0) !== revisionBefore) return null
-        patchEntry(id, runId, (entry) => {
-          if (detail.attempt < (entry.attempt ?? 0)) return entry
-          return {
-            ...entry,
-            runStatus: detail.status,
-            attempt: detail.attempt,
-            error: detail.status === 'failed' ? detail.error ?? undefined : undefined,
-            result:
-              detail.status === 'completed' ? detail.result ?? undefined : entry.result,
-            failed: detail.status === 'failed',
-            reply:
-              detail.status === 'completed'
-                ? detail.result || '已完成'
-                : detail.status === 'failed'
-                  ? detail.error || 'Run 执行失败'
-                  : detail.status === 'cancelled'
-                    ? '任务已取消'
-                    : entry.reply,
-          }
-        })
+
+        // 过期 attempt 的 Detail 直接丢弃：返回 null，调用方不得据此决策。
+        const current = findEntry(id)
+        if (!current || detail.attempt < (current.attempt ?? 0)) return null
+
+        patchEntry(id, runId, (entry) => ({
+          ...entry,
+          runStatus: detail.status,
+          attempt: detail.attempt,
+          error: detail.status === 'failed' ? detail.error ?? undefined : undefined,
+          result:
+            detail.status === 'completed' ? detail.result ?? undefined : entry.result,
+          failed: detail.status === 'failed',
+          reply:
+            detail.status === 'completed'
+              ? detail.result || '已完成'
+              : detail.status === 'failed'
+                ? detail.error || 'Run 执行失败'
+                : detail.status === 'cancelled'
+                  ? '任务已取消'
+                  : entry.reply,
+        }))
         return detail
       } catch (error) {
         // 被替换、已 abort 或 generation 已变化的旧请求，不得写入 syncError。
-        if (!isCurrent(id, gen) || controller.signal.aborted) return null
+        if (
+          !isCurrent(id, gen) ||
+          syncControllers.current.get(id) !== controller ||
+          controller.signal.aborted
+        ) {
+          return null
+        }
         patchEntry(id, runId, (entry) => ({
           ...entry,
           syncError: errorMessage(error),
