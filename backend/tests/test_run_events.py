@@ -78,21 +78,41 @@ def use_test_database(monkeypatch):
 
 
 async def test_failed_attempt_survives_retry(client, test_token):
-    """第一次尝试失败后重试成功，失败原因和时间仍能从事件里查到。"""
+    """第一次尝试失败后重试成功，失败原因和时间仍能从事件里查到。
+
+    10.3 起 Worker 通过 astream_events 采集 Step 事件：agent 与 error
+    节点的生命周期事件与状态事件共享同一 seq 序列。
+    """
 
     run_id = await _submit(client, test_token)
     run = await _claim()
     failing = FakeChatModel([RuntimeError("synthetic model failure")])
     await agent_runs.execute_run(build_ticket_agent_graph(failing), run, 30)
 
+    model_error = "模型服务暂时不可用，请稍后重试。"
+
+    def _full_timeline(events):
+        return [
+            (
+                event["seq"],
+                event["event_type"],
+                event["status"],
+                event["attempt"],
+                event["error"],
+            )
+            for event in events
+        ]
+
     events = await _events(client, test_token, run_id)
-    # 创建、领取、失败各有自己的事件，失败原因落在 attempt 1 上。
-    assert _timeline(events) == [
-        (1, "queued", 0, None),
-        (2, "running", 1, None),
-        (3, "failed", 1, MODEL_UNAVAILABLE),
+    assert _full_timeline(events) == [
+        (1, "status_changed", "queued", 0, None),
+        (2, "status_changed", "running", 1, None),
+        (3, "step_started", None, 1, None),
+        (4, "step_failed", None, 1, model_error),
+        (5, "step_started", None, 1, None),
+        (6, "step_completed", None, 1, None),
+        (7, "status_changed", "failed", 1, MODEL_UNAVAILABLE),
     ]
-    assert events[-1]["event_type"] == "status_changed"
     assert events[-1]["created_at"]
 
     retry = await client.post(
@@ -103,11 +123,15 @@ async def test_failed_attempt_survives_retry(client, test_token):
     assert retry.status_code == 202
     # agent_runs.error 已被重试清空，事件里仍留着第一次的原因。
     assert (await _detail(client, test_token, run_id))["error"] is None
-    assert _timeline(await _events(client, test_token, run_id)) == [
-        (1, "queued", 0, None),
-        (2, "running", 1, None),
-        (3, "failed", 1, MODEL_UNAVAILABLE),
-        (4, "queued", 1, None),
+    assert _full_timeline(await _events(client, test_token, run_id)) == [
+        (1, "status_changed", "queued", 0, None),
+        (2, "status_changed", "running", 1, None),
+        (3, "step_started", None, 1, None),
+        (4, "step_failed", None, 1, model_error),
+        (5, "step_started", None, 1, None),
+        (6, "step_completed", None, 1, None),
+        (7, "status_changed", "failed", 1, MODEL_UNAVAILABLE),
+        (8, "status_changed", "queued", 1, None),
     ]
 
     retried = await _claim()
@@ -116,17 +140,25 @@ async def test_failed_attempt_survives_retry(client, test_token):
     await agent_runs.execute_run(build_ticket_agent_graph(model), retried, 30)
 
     events = await _events(client, test_token, run_id)
-    assert _timeline(events) == [
-        (1, "queued", 0, None),
-        (2, "running", 1, None),
-        (3, "failed", 1, MODEL_UNAVAILABLE),
-        (4, "queued", 1, None),
-        (5, "running", 2, None),
-        (6, "completed", 2, None),
+    assert _full_timeline(events) == [
+        (1, "status_changed", "queued", 0, None),
+        (2, "status_changed", "running", 1, None),
+        (3, "step_started", None, 1, None),
+        (4, "step_failed", None, 1, model_error),
+        (5, "step_started", None, 1, None),
+        (6, "step_completed", None, 1, None),
+        (7, "status_changed", "failed", 1, MODEL_UNAVAILABLE),
+        (8, "status_changed", "queued", 1, None),
+        (9, "status_changed", "running", 2, None),
+        (10, "step_started", None, 2, None),
+        (11, "step_completed", None, 2, None),
+        (12, "step_started", None, 2, None),
+        (13, "step_completed", None, 2, None),
+        (14, "status_changed", "completed", 2, None),
     ]
     # after_seq 从指定序号之后接着取，供之后的断线补齐使用。
-    assert await _events(client, test_token, run_id, after_seq=5) == [events[5]]
-    assert await _events(client, test_token, run_id, after_seq=6) == []
+    assert await _events(client, test_token, run_id, after_seq=5) == events[5:]
+    assert await _events(client, test_token, run_id, after_seq=14) == []
 
 
 async def test_events_are_visible_only_to_the_owner(client, test_token, test_agent):
@@ -716,3 +748,35 @@ async def test_record_event_python_validation(client, test_token):
         (1, "queued", 0, None),
         (2, "running", 1, None),
     ]
+
+async def test_events_api_returns_step_fields(client, test_token):
+    """I：历史事件 API 返回 Step 事件字段；状态事件两个字段为 null。"""
+
+    run_id = await _submit(client, test_token)
+    await _claim()
+    step_id = uuid4()
+
+    async with TestSessionLocal.begin() as db:
+        started = await run_event_service.record_step_event(
+            db,
+            UUID(run_id),
+            event_type=RunEventType.STEP_STARTED,
+            attempt=1,
+            step_id=step_id,
+            step_name="agent",
+        )
+    assert started is not None
+
+    events = await _events(client, test_token, run_id)
+    step_events = [e for e in events if e["event_type"].startswith("step_")]
+    assert len(step_events) == 1
+    assert str(step_events[0]["step_id"]) == str(step_id)
+    assert step_events[0]["step_name"] == "agent"
+    assert step_events[0]["status"] is None
+    assert step_events[0]["attempt"] == 1
+
+    status_events = [e for e in events if e["event_type"] == "status_changed"]
+    assert status_events
+    assert all(
+        e["step_id"] is None and e["step_name"] is None for e in status_events
+    )

@@ -61,6 +61,8 @@ def format_event(event: RunEvent) -> str:
         "status": event.status,
         "attempt": event.attempt,
         "error": event.error,
+        "step_id": str(event.step_id) if event.step_id else None,
+        "step_name": event.step_name,
         "created_at": event.created_at.isoformat(),
     }
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

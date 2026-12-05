@@ -15,6 +15,7 @@ from app.models import (
     UserRole,
 )
 from app.models.agent_run import AgentRunStatus
+from app.models.run_event import RunEventType
 from app.services import agent_run_service, run_event_service
 from app.workers import agent_runs
 from langchain_core.messages import AIMessage
@@ -295,3 +296,32 @@ async def test_restarted_worker_expires_abandoned_attempt(client, test_token):
     async with TestSessionLocal.begin() as db:
         events = await run_event_service.list_run_events(db, run_id)
     assert all(e.status != AgentRunStatus.COMPLETED for e in events)
+
+async def test_worker_records_step_lifecycle_events(client, test_token):
+    """Worker 走 astream_events 采集路径：正常执行产生完整 Step 生命周期。"""
+
+    run_id = await _submit(client, test_token)
+    run = await _claim()
+    model = FakeChatModel([AIMessage(content="已处理")])
+    await agent_runs.execute_run(build_ticket_agent_graph(model), run, 30)
+
+    detail = await _detail(client, test_token, run_id)
+    assert detail["status"] == "completed" and detail["result"] == "已处理"
+
+    async with TestSessionLocal.begin() as db:
+        events = await run_event_service.list_run_events(db, run_id)
+    assert [(e.seq, e.event_type, e.step_name) for e in events] == [
+        (1, RunEventType.STATUS_CHANGED, None),
+        (2, RunEventType.STATUS_CHANGED, None),
+        (3, RunEventType.STEP_STARTED, "agent"),
+        (4, RunEventType.STEP_COMPLETED, "agent"),
+        (5, RunEventType.STEP_STARTED, "complete"),
+        (6, RunEventType.STEP_COMPLETED, "complete"),
+        (7, RunEventType.STATUS_CHANGED, None),
+    ]
+    assert all(
+        isinstance(e.step_id, UUID)
+        for e in events
+        if e.event_type != RunEventType.STATUS_CHANGED
+    )
+    assert all(e.step_name is None for e in events if e.event_type == RunEventType.STATUS_CHANGED)

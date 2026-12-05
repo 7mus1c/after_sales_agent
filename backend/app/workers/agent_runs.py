@@ -44,7 +44,14 @@ async def _execute_attempt(graph, run: AgentRun) -> str | None:
             user_id=run.user_id,
             commit_ticket_writes=False,
         )
-        state = await run_ticket_agent(graph, run.message, context, run_id=run.id)
+        # Step 事件用独立短事务写入；工单写入仍走本函数的长事务 Session。
+        state = await run_ticket_agent(
+            graph,
+            run.message,
+            context,
+            run_id=run.id,
+            event_session_factory=AsyncSessionLocal,
+        )
         if state["task_status"] != "completed":
             return state["error"] or "Agent 执行失败。"
 

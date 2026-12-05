@@ -67,4 +67,8 @@ class RunEventResponse(BaseModel):
     )
     attempt: int = Field(description="事件所属的执行尝试编号")
     error: str | None = Field(description="失败原因，只有 failed 事件有值")
+    step_id: UUID | None = Field(
+        description="LangGraph 节点执行事件 run_id；仅 Step 事件有值"
+    )
+    step_name: str | None = Field(description="节点名称；仅 Step 事件有值")
     created_at: datetime

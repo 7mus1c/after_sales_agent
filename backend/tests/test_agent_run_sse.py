@@ -2,13 +2,14 @@
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
 from app.core.security import create_access_token
 from app.models import Permission, Role, RolePermission, Tenant, User, UserRole
 from app.models.agent_run import AgentRun, AgentRunStatus
+from app.models.run_event import RunEvent, RunEventType
 from app.services import agent_run_service, run_event_service
 from app.services import run_event_stream_service as stream_service
 from app.workers import agent_runs
@@ -597,3 +598,55 @@ async def test_sse_auth_session_closed_before_stream(
     assert response.status_code == 200
     assert tracker.closed
     assert len(tracker.opened) == len(tracker.closed)
+
+def test_format_event_includes_step_fields():
+    """J：Step 事件 SSE payload 携带 step_id 和 step_name。"""
+
+    run_id = UUID("00000000-0000-0000-0000-000000000001")
+    step_id = UUID("00000000-0000-0000-0000-000000000002")
+    event = RunEvent(
+        run_id=run_id,
+        seq=3,
+        event_type=RunEventType.STEP_STARTED,
+        status=None,
+        attempt=1,
+        error=None,
+        step_id=step_id,
+        step_name="agent",
+        created_at=datetime(2026, 12, 6, 0, 0, 0),
+    )
+
+    frame = stream_service.format_event(event)
+    assert frame.startswith("id: 3\nevent: run_event\ndata: ")
+    data = json.loads(frame.split("data: ", 1)[1].strip())
+    assert data["step_id"] == str(step_id)
+    assert data["step_name"] == "agent"
+    assert data["status"] is None
+    assert data["run_id"] == str(run_id)
+    assert data["seq"] == 3
+    assert data["attempt"] == 1
+    assert data["error"] is None
+
+
+def test_format_event_status_event_has_null_step_fields():
+    """J：status_changed 事件的 step_id/step_name 为 null，原有字段不变。"""
+
+    event = RunEvent(
+        run_id=UUID("00000000-0000-0000-0000-000000000001"),
+        seq=1,
+        event_type=RunEventType.STATUS_CHANGED,
+        status=AgentRunStatus.QUEUED,
+        attempt=0,
+        error=None,
+        step_id=None,
+        step_name=None,
+        created_at=datetime(2026, 12, 6, 0, 0, 0),
+    )
+
+    data = json.loads(
+        stream_service.format_event(event).split("data: ", 1)[1].strip()
+    )
+    assert data["step_id"] is None
+    assert data["step_name"] is None
+    assert data["status"] == "queued"
+    assert data["event_type"] == "status_changed"
