@@ -123,9 +123,7 @@ def use_test_database(monkeypatch):
     monkeypatch.setattr(stream_service, "POLL_INTERVAL", 0.02)
 
 
-async def test_run_creation_to_terminal_state_with_full_event_chain(
-    client, test_token
-):
+async def test_run_creation_to_terminal_state_with_full_event_chain(client, test_token):
     """创建 → Worker → 终态，并验证 Run/Step/Tool 事件全部按统一序列持久化。"""
 
     run_id = await _submit(client, test_token)
@@ -252,7 +250,10 @@ async def test_sse_http_streams_persisted_events(client, test_token, test_agent)
         client,
         test_token,
         FakeChatModel(
-            [_two_tool_call_message(), AIMessage(content="工单已创建，另一条查询失败。")]
+            [
+                _two_tool_call_message(),
+                AIMessage(content="工单已创建，另一条查询失败。"),
+            ]
         ),
     )
     persisted = await _events(run_id)
@@ -307,7 +308,8 @@ async def test_sse_http_last_event_id_resumes_without_gap_or_duplicate(
         for block in _blocks(
             (
                 await client.get(
-                    _stream_url(run_id), headers=_auth(test_token, **{"Last-Event-ID": str(cursor)})
+                    _stream_url(run_id),
+                    headers=_auth(test_token, **{"Last-Event-ID": str(cursor)}),
                 )
             ).text
         )
