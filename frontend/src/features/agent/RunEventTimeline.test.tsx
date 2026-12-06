@@ -20,6 +20,7 @@ function timelineEvent(seq: number, status: RunTimelineEvent['status'], override
     toolName: null,
     success: null,
     errorType: null,
+    approvalId: null,
     createdAt: '2026-12-05T10:00:00.123456Z',
     source: 'sse',
   }
@@ -154,11 +155,75 @@ function toolEvent(
     toolName: 'get_ticket_tool',
     success: null,
     errorType: null,
+    approvalId: null,
     createdAt: '2026-12-05T10:00:00.123456Z',
     source: 'sse',
   }
   return Object.assign(base, overrides)
 }
+
+describe('RunEventTimeline 审批事件', () => {
+  const APPROVAL_ID = '33333333-3333-3333-3333-333333333333'
+
+  function approvalEvent(
+    seq: number,
+    eventType: 'approval_requested' | 'approval_resolved' | 'approval_expired' | 'approval_cancelled',
+    overrides: Partial<RunTimelineEvent> = {},
+  ): RunTimelineEvent {
+    return timelineEvent(seq, null, { eventType, approvalId: APPROVAL_ID, ...overrides })
+  }
+
+  it('approval_requested 展示等待人工审批与审批单入口', () => {
+    renderTimeline({ timeline: [approvalEvent(2, 'approval_requested')], state: 'loaded' })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('等待人工审批')
+    expect(item.textContent).toContain(APPROVAL_ID)
+    expect(item.textContent).toContain('尝试 1')
+    expect(item.getAttribute('data-approval-id')).toBe(APPROVAL_ID)
+    expect(item.getAttribute('data-event-type')).toBe('approval_requested')
+    const link = screen.getByText('查看审批').closest('a')
+    expect(link?.getAttribute('href')).toBe(`/approvals?approval_id=${APPROVAL_ID}`)
+  })
+
+  it('approval_resolved 展示审批已完成', () => {
+    renderTimeline({ timeline: [approvalEvent(3, 'approval_resolved')], state: 'loaded' })
+    expand()
+    expect(screen.getAllByRole('listitem')[0].textContent).toContain('审批已完成')
+  })
+
+  it('approval_expired 展示审批已过期', () => {
+    renderTimeline({ timeline: [approvalEvent(4, 'approval_expired')], state: 'loaded' })
+    expand()
+    expect(screen.getAllByRole('listitem')[0].textContent).toContain('审批已过期')
+  })
+
+  it('approval_cancelled 展示审批已撤销', () => {
+    renderTimeline({ timeline: [approvalEvent(5, 'approval_cancelled')], state: 'loaded' })
+    expand()
+    expect(screen.getAllByRole('listitem')[0].textContent).toContain('审批已撤销')
+  })
+
+  it('审批事件使用独立样式，不显示成 Tool 或 Step 事件', () => {
+    renderTimeline({ timeline: [approvalEvent(2, 'approval_requested')], state: 'loaded' })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.className).toContain('timeline-approval-requested')
+    expect(item.textContent).not.toContain('工具')
+    expect(item.textContent).not.toContain('节点开始')
+  })
+
+  it('没有 approval_id 时正常展示事件但不渲染无效入口', () => {
+    renderTimeline({
+      timeline: [timelineEvent(6, null, { eventType: 'approval_cancelled', approvalId: null })],
+      state: 'loaded',
+    })
+    expand()
+    const item = screen.getAllByRole('listitem')[0]
+    expect(item.textContent).toContain('审批已撤销')
+    expect(screen.queryByText('查看审批')).toBeNull()
+  })
+})
 
 describe('RunEventTimeline Tool 事件', () => {
   it('展示工具名称与开始状态', () => {

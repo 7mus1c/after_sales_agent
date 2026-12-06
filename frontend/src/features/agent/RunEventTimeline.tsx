@@ -18,6 +18,14 @@ const STEP_LABEL: Record<string, string> = {
   step_failed: '节点失败',
 }
 
+/** 审批事件与 Run 状态独立：这里只是事件历史，不推断 Run 的最终状态。 */
+const APPROVAL_LABEL: Record<string, string> = {
+  approval_requested: '等待人工审批',
+  approval_resolved: '审批已完成',
+  approval_expired: '审批已过期',
+  approval_cancelled: '审批已撤销',
+}
+
 /**
  * Tool 事件的状态文案：明确区分「执行异常」与「执行完成但业务结果」三种情况。
  * TOOL_COMPLETED + success=null 表示业务结果未知，不等同于失败。
@@ -101,6 +109,7 @@ export function RunEventTimeline({
               data-event-type={event.eventType}
               data-tool-id={event.toolId ?? undefined}
               data-step-id={event.stepId ?? undefined}
+              data-approval-id={event.approvalId ?? undefined}
             >
               {event.eventType === 'status_changed' && (
                 <span className={`timeline-status-badge status-${event.status}`}>
@@ -124,6 +133,25 @@ export function RunEventTimeline({
                   </span>
                   {event.errorType && (
                     <span className="timeline-tool-error-type">{event.errorType}</span>
+                  )}
+                </>
+              )}
+              {event.eventType.startsWith('approval_') && (
+                <>
+                  <span className="timeline-approval-badge">审批</span>
+                  <span className="timeline-approval-state">
+                    {APPROVAL_LABEL[event.eventType] ?? event.eventType}
+                  </span>
+                  {event.approvalId && (
+                    <>
+                      <span className="timeline-approval-id">审批单 {event.approvalId}</span>
+                      <a
+                        className="timeline-approval-link"
+                        href={`/approvals?approval_id=${encodeURIComponent(event.approvalId)}`}
+                      >
+                        查看审批
+                      </a>
+                    </>
                   )}
                 </>
               )}

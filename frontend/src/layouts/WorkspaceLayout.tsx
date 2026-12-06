@@ -18,6 +18,7 @@ export function WorkspaceLayout() {
       <nav aria-label="工作台导航">
         <NavLink to="/tickets">工单管理</NavLink>
         <NavLink to="/agent">Agent 助手</NavLink>
+        <NavLink to="/approvals">审批中心</NavLink>
       </nav>
       <button className="logout" onClick={exitWorkspace}>退出登录</button>
     </aside>

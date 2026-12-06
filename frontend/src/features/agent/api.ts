@@ -63,6 +63,8 @@ export interface RunEventHistoryItem {
   tool_name: string | null
   success: boolean | null
   error_type: string | null
+  /** 仅 approval_* 事件有值，其余事件为 null。 */
+  approval_id: string | null
   created_at: string
 }
 
@@ -99,6 +101,102 @@ export function cancelAgentRun(
 ) {
   return api<AgentRunDetail>(
     `/agent/runs/${encodeURIComponent(runId)}/cancel`,
+    { method: 'POST', signal },
+  )
+}
+
+/** 审批单状态，对应后端 ApprovalStatus。 */
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
+
+/** 审批单详情，对应后端 ApprovalResponse（列表与决策接口共用）。 */
+export interface ApprovalResponse {
+  approval_id: string
+  run_id: string
+  attempt: number
+  tool_call_id: string
+  tool_name: string
+  status: ApprovalStatus
+  approval_type: string
+  title: string
+  description: string | null
+  payload_snapshot: Record<string, unknown>
+  requested_by: string
+  decided_by: string | null
+  decision: string | null
+  rejection_reason: string | null
+  expires_at: string
+  decided_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ApprovalListFilters {
+  page: number
+  pageSize: number
+  status?: ApprovalStatus | null
+  runId?: string | null
+}
+
+/** GET /api/v1/agent/approvals：分页 + 可选状态、Run 过滤。 */
+export function listApprovals(
+  api: AuthenticatedRequest,
+  filters: ApprovalListFilters,
+  signal?: AbortSignal,
+) {
+  const params = new URLSearchParams({
+    page: String(filters.page),
+    page_size: String(filters.pageSize),
+  })
+  if (filters.status) params.set('status', filters.status)
+  if (filters.runId) params.set('run_id', filters.runId)
+  return api<ApprovalResponse[]>(`/agent/approvals?${params}`, { signal })
+}
+
+/** GET /api/v1/agent/approvals/{approval_id}。 */
+export function getApproval(
+  api: AuthenticatedRequest,
+  approvalId: string,
+  signal?: AbortSignal,
+) {
+  return api<ApprovalResponse>(
+    `/agent/approvals/${encodeURIComponent(approvalId)}`,
+    { signal },
+  )
+}
+
+/** POST /api/v1/agent/approvals/{approval_id}/approve，无请求体。 */
+export function approveApproval(
+  api: AuthenticatedRequest,
+  approvalId: string,
+  signal?: AbortSignal,
+) {
+  return api<ApprovalResponse>(
+    `/agent/approvals/${encodeURIComponent(approvalId)}/approve`,
+    { method: 'POST', signal },
+  )
+}
+
+/** POST /api/v1/agent/approvals/{approval_id}/reject，reason 可选。 */
+export function rejectApproval(
+  api: AuthenticatedRequest,
+  approvalId: string,
+  reason?: string,
+  signal?: AbortSignal,
+) {
+  return api<ApprovalResponse>(
+    `/agent/approvals/${encodeURIComponent(approvalId)}/reject`,
+    { method: 'POST', body: reason ? { reason } : undefined, signal },
+  )
+}
+
+/** POST /api/v1/agent/approvals/{approval_id}/cancel，无请求体。 */
+export function cancelApproval(
+  api: AuthenticatedRequest,
+  approvalId: string,
+  signal?: AbortSignal,
+) {
+  return api<ApprovalResponse>(
+    `/agent/approvals/${encodeURIComponent(approvalId)}/cancel`,
     { method: 'POST', signal },
   )
 }

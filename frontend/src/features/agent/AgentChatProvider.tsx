@@ -240,7 +240,12 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
             ...entry,
             runStatus: status,
             attempt: event.attempt,
-            reply: status === 'queued' ? '排队中…' : '执行中…',
+            reply:
+              status === 'queued'
+                ? '排队中…'
+                : status === 'waiting_approval'
+                  ? '等待人工审批…'
+                  : '执行中…',
             connection: 'live',
           }))
           succeeded = true

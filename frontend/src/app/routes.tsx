@@ -2,6 +2,7 @@ import { Link, Navigate, useLocation, useRoutes } from 'react-router'
 import type { RouteObject } from 'react-router'
 import { AgentChatProvider } from '../features/agent/AgentChatProvider'
 import { AgentPage } from '../features/agent/AgentPage'
+import { ApprovalPage } from '../features/agent/ApprovalPage'
 import { LoginPage } from '../features/auth/LoginPage'
 import { RequireSession } from '../features/auth/RequireSession'
 import { NewTicketPage } from '../features/tickets/NewTicketPage'
@@ -40,6 +41,7 @@ const routes: RouteObject[] = [
           ],
         },
         { path: 'agent', element: <AgentPage /> },
+        { path: 'approvals', element: <ApprovalPage /> },
         { path: '*', element: <NotFoundPage /> },
       ],
     }],

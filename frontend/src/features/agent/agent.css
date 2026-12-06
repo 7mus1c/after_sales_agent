@@ -16,6 +16,7 @@
 .run-badge.run-completed { background: var(--pale); color: var(--green); }
 .run-badge.run-failed { background: #fdf0ef; color: #842424; }
 .run-badge.run-cancelled { background: var(--line); color: var(--muted); font-style: italic; }
+.run-badge.run-waiting_approval { background: #fff7e6; color: #8a5b00; border: 1px solid #e6c98a; }
 .run-badge.creation-submitting, .run-badge.creation-unknown { background: #fff7e6; color: #8a5b00; border: 1px solid #e6c98a; }
 .run-badge.creation-failed { background: #fdf0ef; color: #842424; }
 .run-badge.creation-stopped { background: var(--line); color: var(--muted); }
@@ -66,3 +67,22 @@
 .timeline-tool-state.tool-business-failed, .timeline-tool-state.tool-failed { background: #fdf0ef; color: #842424; }
 .timeline-tool-state.tool-unknown { background: #fdf6e3; color: #7a5b00; }
 .timeline-tool-error-type { color: #842424; font-size: .76rem; }
+
+/* —— 审批事件（第十一章）：与 Tool/Step 事件区分，只作为事件历史展示 —— */
+.timeline-item.timeline-approval-requested,
+.timeline-item.timeline-approval-resolved,
+.timeline-item.timeline-approval-expired,
+.timeline-item.timeline-approval-cancelled {
+  border-left: 3px solid #e6c98a;
+  background: #fffdf5;
+}
+.timeline-item.timeline-approval-resolved { border-left-color: var(--green); background: #f8fbf7; }
+.timeline-item.timeline-approval-cancelled { border-left-color: var(--line); background: var(--paper); }
+.timeline-approval-badge { padding: 1px 8px; border-radius: 999px; font-weight: 650; background: #fff7e6; color: #8a5b00; }
+.timeline-approval-state { font-weight: 650; color: #8a5b00; }
+.timeline-item.timeline-approval-resolved .timeline-approval-state { color: var(--green); }
+.timeline-approval-id {
+  color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .74rem; overflow-wrap: anywhere;
+}
+.timeline-approval-link { font-size: .76rem; text-underline-offset: 3px; }

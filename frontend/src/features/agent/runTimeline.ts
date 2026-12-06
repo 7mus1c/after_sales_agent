@@ -15,6 +15,8 @@ export interface RunTimelineEvent {
   toolName: string | null
   success: boolean | null
   errorType: string | null
+  /** 仅 approval_* 事件有值；参与内容一致性比较，避免不同审批被误判为同一事件。 */
+  approvalId: string | null
   createdAt: string
   source: 'history' | 'sse'
 }
@@ -70,6 +72,7 @@ export function toTimelineEventFromHistory(item: RunEventHistoryItem, runId: str
     toolName: item.tool_name,
     success: item.success,
     errorType: item.error_type,
+    approvalId: item.approval_id ?? null,
     createdAt: item.created_at,
     source: 'history',
   }
@@ -90,6 +93,7 @@ export function toTimelineEventFromSse(event: RunEventPayload): RunTimelineEvent
     toolName: event.tool_name,
     success: event.success,
     errorType: event.error_type,
+    approvalId: event.approval_id ?? null,
     createdAt: event.created_at,
     source: 'sse',
   }
@@ -173,6 +177,7 @@ function sameContent(a: RunTimelineEvent, b: RunTimelineEvent): boolean {
     a.toolName === b.toolName &&
     a.success === b.success &&
     a.errorType === b.errorType &&
+    a.approvalId === b.approvalId &&
     sameCreatedAt(a.createdAt, b.createdAt)
   )
 }

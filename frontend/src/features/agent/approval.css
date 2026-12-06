@@ -1,0 +1,62 @@
+.approval-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.approval-list { overflow: hidden; }
+.approval-items { list-style: none; margin: 0; padding: 0; display: grid; }
+.approval-items li + li { border-top: 1px solid var(--line); }
+.approval-item {
+  display: grid; gap: 6px; width: 100%; text-align: left;
+  background: transparent; border: 0; border-radius: 0; padding: 12px 14px;
+}
+.approval-item[aria-current="true"] { background: var(--pale); }
+.approval-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.approval-item-title { font-weight: 650; overflow-wrap: anywhere; }
+.approval-item-meta { display: flex; flex-wrap: wrap; gap: 10px; color: var(--muted); font-size: .78rem; }
+
+.approval-status {
+  display: inline-flex; flex-shrink: 0; align-items: center; border-radius: 999px;
+  padding: 2px 9px; font-size: .78rem; font-weight: 650; white-space: nowrap;
+  background: var(--line); color: var(--muted);
+}
+.approval-status.approval-pending { background: #fff7e6; color: #8a5b00; }
+.approval-status.approval-approved { background: var(--pale); color: var(--green); }
+.approval-status.approval-rejected { background: #fdf0ef; color: #842424; }
+.approval-status.approval-expired { background: #edf0ee; color: #45534a; }
+.approval-status.approval-cancelled { background: var(--line); color: var(--muted); font-style: italic; }
+
+.approval-detail { padding: clamp(16px, 3vw, 24px); display: grid; gap: 16px; }
+.approval-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.approval-meta {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 18px; margin: 0;
+}
+.approval-meta div { display: grid; gap: 2px; }
+.approval-meta dt { font-size: .76rem; color: var(--muted); font-weight: 600; }
+.approval-meta dd { margin: 0; }
+.approval-block { display: grid; gap: 6px; }
+.approval-block h3 { font-size: .9rem; margin: 0; }
+
+.approval-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .78rem; overflow-wrap: anywhere;
+}
+.approval-payload {
+  margin: 0; padding: 10px 12px; background: #f8faf7; border: 1px solid var(--line);
+  border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 320px; overflow: auto;
+}
+
+.approval-actions { display: grid; gap: 12px; border-top: 1px solid var(--line); padding-top: 14px; }
+.approval-action-buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+.approval-detail-slot { display: grid; gap: 12px; }
+
+.notice-ok { background: var(--pale); color: var(--green); }
+
+@media (max-width: 900px) {
+  .approval-layout { grid-template-columns: minmax(0, 1fr); }
+}

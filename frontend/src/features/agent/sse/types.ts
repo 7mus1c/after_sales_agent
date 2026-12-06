@@ -1,6 +1,13 @@
-export type RunEventStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+export type RunEventStatus =
+  | 'queued'
+  | 'running'
+  /** 等待人工审批：Run 暂停在 Interrupt 上，尚未进入终态。 */
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
 
-/** RunEvent 的事件类型：状态变更、节点生命周期、工具调用生命周期。 */
+/** RunEvent 的事件类型：状态变更、节点生命周期、工具调用生命周期、人工审批生命周期。 */
 export type RunEventType =
   | 'status_changed'
   | 'step_started'
@@ -9,11 +16,16 @@ export type RunEventType =
   | 'tool_started'
   | 'tool_completed'
   | 'tool_failed'
+  | 'approval_requested'
+  | 'approval_resolved'
+  | 'approval_expired'
+  | 'approval_cancelled'
 
 /**
  * 一条 Run 事件（历史 API 与 SSE payload 的公共字段）。
  * status 只有 status_changed 事件有值，其余事件为 null；
- * step_id/step_name 仅 Step 事件有值，tool 字段仅 Tool 事件有值。
+ * step_id/step_name 仅 Step 事件有值，tool 字段仅 Tool 事件有值；
+ * approval_id 仅 approval_* 事件有值，其余事件为 null。
  */
 export interface RunEventPayload {
   run_id: string
@@ -28,6 +40,7 @@ export interface RunEventPayload {
   tool_name: string | null
   success: boolean | null
   error_type: string | null
+  approval_id: string | null
   created_at: string
 }
 
@@ -104,6 +117,7 @@ export const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
 export const RUN_EVENT_STATUSES: ReadonlySet<string> = new Set([
   'queued',
   'running',
+  'waiting_approval',
   'completed',
   'failed',
   'cancelled',
@@ -117,4 +131,8 @@ export const RUN_EVENT_TYPES: ReadonlySet<string> = new Set([
   'tool_started',
   'tool_completed',
   'tool_failed',
+  'approval_requested',
+  'approval_resolved',
+  'approval_expired',
+  'approval_cancelled',
 ])

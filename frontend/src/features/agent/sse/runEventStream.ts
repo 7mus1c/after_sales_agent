@@ -29,7 +29,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * 对 JSON 解析结果做运行时校验，并确认 run_id 与当前订阅一致。
  * 按 event_type 分别校验专属字段：status_changed 只带 status；
- * step_* 只带 step_id/step_name；tool_* 只带 tool_* 与 success/error_type。
+ * step_* 只带 step_id/step_name；tool_* 只带 tool_* 与 success/error_type；
+ * approval_* 只带 approval_id。
  */
 function validateRunEvent(value: unknown, runId: string): RunEventPayload | null {
   if (!isRecord(value)) return null
@@ -79,7 +80,16 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
   const toolId = readOptionalString(value.tool_id)
   const toolName = readOptionalString(value.tool_name)
   const errorType = readOptionalString(value.error_type)
-  if (!stepId.ok || !stepName.ok || !toolId.ok || !toolName.ok || !errorType.ok) {
+  // 旧数据可能没有该字段：缺失按 null 处理；approval_* 事件必须携带。
+  const approvalId = readOptionalString(value.approval_id)
+  if (
+    !stepId.ok ||
+    !stepName.ok ||
+    !toolId.ok ||
+    !toolName.ok ||
+    !errorType.ok ||
+    !approvalId.ok
+  ) {
     return null
   }
   if (value.success !== null && value.success !== undefined && typeof value.success !== 'boolean') {
@@ -91,18 +101,25 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
   // 事件专属字段互斥，与后端 CHECK 约束保持一致。
   if (eventType === 'status_changed') {
     if (stepId.value || stepName.value || toolId.value || toolName.value) return null
-    if (success !== null || errorType.value) return null
+    if (success !== null || errorType.value || approvalId.value) return null
   } else if (eventType.startsWith('step_')) {
     if (!stepId.value || !stepName.value) return null
     if (toolId.value || toolName.value || success !== null || errorType.value) return null
-  } else {
+    if (approvalId.value) return null
+  } else if (eventType.startsWith('tool_')) {
     if (!toolId.value || !toolName.value) return null
     if (stepId.value || stepName.value) return null
+    if (approvalId.value) return null
     if (eventType === 'tool_completed' && errorType.value) return null
     if (eventType !== 'tool_completed' && success !== null) return null
     if (eventType !== 'tool_failed' && errorType.value) return null
     // 与后端 CHECK 一致：只有 tool_failed 允许携带 error。
     if (eventType !== 'tool_failed' && error !== null) return null
+  } else {
+    // approval_*：必须携带 approval_id，不得携带 step/tool/success/error 字段。
+    if (!approvalId.value) return null
+    if (stepId.value || stepName.value || toolId.value || toolName.value) return null
+    if (success !== null || errorType.value || error !== null) return null
   }
 
   return {
@@ -118,6 +135,7 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
     tool_name: toolName.value,
     success,
     error_type: errorType.value,
+    approval_id: approvalId.value,
     created_at: value.created_at,
   }
 }

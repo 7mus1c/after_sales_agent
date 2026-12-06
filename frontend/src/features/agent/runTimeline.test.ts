@@ -10,7 +10,7 @@ import {
 
 const RUN_ID = 'run-1'
 
-function historyItem(seq: number, status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled', overrides: Partial<RunEventHistoryItem> = {}): RunEventHistoryItem {
+function historyItem(seq: number, status: RunTimelineEvent['status'], overrides: Partial<RunEventHistoryItem> = {}): RunEventHistoryItem {
   const base: RunEventHistoryItem = {
     seq,
     event_type: 'status_changed',
@@ -23,6 +23,7 @@ function historyItem(seq: number, status: 'queued' | 'running' | 'completed' | '
     tool_name: null,
     success: null,
     error_type: null,
+    approval_id: null,
     created_at: '2026-12-05T10:00:00.123456Z',
   }
   return Object.assign(base, overrides)
@@ -42,6 +43,7 @@ function timelineEvent(seq: number, status: RunTimelineEvent['status'], override
     toolName: null,
     success: null,
     errorType: null,
+    approvalId: null,
     createdAt: '2026-12-05T10:00:00.123456Z',
     source: 'sse',
   }
@@ -62,6 +64,7 @@ function ssePayload(seq: number, status: RunTimelineEvent['status'], overrides: 
     tool_name: null,
     success: null,
     error_type: null,
+    approval_id: null,
     created_at: '2026-12-05T10:00:00.123456Z',
   }
   return Object.assign(base, overrides)
@@ -204,6 +207,7 @@ describe('mergeTimelineEvents', () => {
       toolName: null,
       success: null,
       errorType: null,
+      approvalId: null,
       createdAt: '2026-12-05T10:00:00.123456Z',
       source: 'history',
     })
@@ -319,5 +323,95 @@ describe('Tool 事件映射与合并', () => {
       [4, 'tool-b'],
     ])
     expect(result.conflictSeqs).toEqual([])
+  })
+})
+
+describe('审批事件映射与合并', () => {
+  const APPROVAL_ID = '33333333-3333-3333-3333-333333333333'
+  const APPROVAL_TYPES = [
+    'approval_requested',
+    'approval_resolved',
+    'approval_expired',
+    'approval_cancelled',
+  ] as const
+
+  it('历史事件为四种审批事件保留 approval_id', () => {
+    APPROVAL_TYPES.forEach((eventType, index) => {
+      const event = toTimelineEventFromHistory(
+        historyItem(index + 1, 'running', {
+          event_type: eventType,
+          status: null,
+          approval_id: APPROVAL_ID,
+        }),
+        RUN_ID,
+      )
+      expect(event).toMatchObject({
+        eventType,
+        status: null,
+        approvalId: APPROVAL_ID,
+        source: 'history',
+      })
+    })
+  })
+
+  it('SSE 事件为四种审批事件保留 approval_id', () => {
+    APPROVAL_TYPES.forEach((eventType, index) => {
+      const event = toTimelineEventFromSse(
+        ssePayload(index + 1, null, { event_type: eventType, approval_id: APPROVAL_ID }),
+      )
+      expect(event).toMatchObject({ eventType, approvalId: APPROVAL_ID, source: 'sse' })
+    })
+  })
+
+  it('非审批事件的 approvalId 为 null', () => {
+    expect(toTimelineEventFromSse(ssePayload(1, 'running')).approvalId).toBeNull()
+    expect(toTimelineEventFromHistory(historyItem(1, 'running'), RUN_ID).approvalId).toBeNull()
+  })
+
+  it('历史与 SSE 的同一条审批事件按 (runId, seq) 去重', () => {
+    const payload = { event_type: 'approval_requested' as const, status: null, approval_id: APPROVAL_ID }
+    const history = [toTimelineEventFromHistory(historyItem(2, null, payload), RUN_ID)]
+    const sse = [toTimelineEventFromSse(ssePayload(2, null, payload))]
+    const result = mergeTimelineEvents(RUN_ID, history, sse)
+    expect(result.events).toHaveLength(1)
+    expect(result.events[0].source).toBe('history')
+    expect(result.events[0].approvalId).toBe(APPROVAL_ID)
+    expect(result.conflictSeqs).toEqual([])
+  })
+
+  it('先 SSE 后历史同样只保留一份', () => {
+    const payload = { event_type: 'approval_resolved' as const, status: null, approval_id: APPROVAL_ID }
+    const sse = [toTimelineEventFromSse(ssePayload(3, null, payload))]
+    const history = [toTimelineEventFromHistory(historyItem(3, null, payload), RUN_ID)]
+    const result = mergeTimelineEvents(RUN_ID, sse, history)
+    expect(result.events).toHaveLength(1)
+    expect(result.events[0].source).toBe('sse')
+    expect(result.conflictSeqs).toEqual([])
+  })
+
+  it('同 seq 但 approval_id 不同视为内容冲突', () => {
+    const existing = [
+      timelineEvent(4, null, {
+        eventType: 'approval_resolved',
+        approvalId: APPROVAL_ID,
+      }),
+    ]
+    const incoming = [
+      timelineEvent(4, null, {
+        eventType: 'approval_resolved',
+        approvalId: '44444444-4444-4444-4444-444444444444',
+      }),
+    ]
+    const result = mergeTimelineEvents(RUN_ID, existing, incoming)
+    expect(result.conflictSeqs).toEqual([4])
+    expect(result.events[0].approvalId).toBe(APPROVAL_ID)
+  })
+
+  it('审批事件不携带 status，不参与 Run 状态推断', () => {
+    const event = toTimelineEventFromSse(
+      ssePayload(5, null, { event_type: 'approval_resolved', approval_id: APPROVAL_ID }),
+    )
+    expect(event.status).toBeNull()
+    expect(event.eventType).toBe('approval_resolved')
   })
 })
