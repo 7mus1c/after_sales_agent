@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalDecision, ApprovalStatus
 from app.models.run_event import RunEventType
-from app.services import recovery_task_service
+from app.services import after_sales_approval_sync, recovery_task_service
 from app.services.agent_run_service import APPROVAL_TIMEOUT_ERROR
 from app.services.run_event_service import record_approval_event, record_status_event
 
@@ -256,6 +256,13 @@ async def _expire_locked_approval(
     )
     # 过期审批不会产生恢复任务；若此前误建了任务，一并取消。
     await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
+    # Run 不会恢复执行，业务单据必须在这里同步取消。
+    await after_sales_approval_sync.sync_approval_terminated(
+        db,
+        approval,
+        code="approval_expired",
+        message="审批已过期，业务申请已取消",
+    )
 
     if (
         run is not None
@@ -356,6 +363,13 @@ async def reject(
     approval.rejection_reason = reason
 
     await _create_recovery_task(db, approval)
+    # 审批拒绝即刻同步业务单据，避免 Run 无法恢复时留下悬挂的待处理退款。
+    await after_sales_approval_sync.sync_approval_terminated(
+        db,
+        approval,
+        code="approval_rejected",
+        message="审批未通过，业务申请已取消",
+    )
     await record_approval_event(
         db,
         approval.run_id,
@@ -397,6 +411,12 @@ async def cancel(
     )
 
     await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
+    await after_sales_approval_sync.sync_approval_terminated(
+        db,
+        approval,
+        code="approval_cancelled",
+        message="审批已撤销，业务申请已取消",
+    )
 
     if run is not None and run.status in (
         AgentRunStatus.RUNNING,
@@ -424,6 +444,12 @@ async def cancel(
                 event_type=RunEventType.APPROVAL_CANCELLED,
                 attempt=other.attempt,
                 approval_id=other.id,
+            )
+            await after_sales_approval_sync.sync_approval_terminated(
+                db,
+                other,
+                code="approval_cancelled",
+                message="审批已撤销，业务申请已取消",
             )
         await recovery_task_service.cancel_tasks_for_run(db, run.id)
         run.status = AgentRunStatus.CANCELLED

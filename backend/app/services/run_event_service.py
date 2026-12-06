@@ -9,6 +9,7 @@ AgentRun 行锁与状态/attempt 守卫下写入 Step 事件。
 from uuid import UUID
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent_run import AgentRun, AgentRunStatus
@@ -369,3 +370,69 @@ async def list_run_events(
         statement = statement.limit(limit)
     events = await db.scalars(statement)
     return list(events)
+
+
+async def record_logical_event(
+    db: AsyncSession,
+    run_id: UUID,
+    *,
+    event_type: RunEventType,
+    attempt: int,
+    logical_event_key: str,
+    error: str | None = None,
+    status: AgentRunStatus | None = None,
+    step_id: UUID | None = None,
+    step_name: str | None = None,
+    tool_id: UUID | None = None,
+    tool_name: str | None = None,
+    success: bool | None = None,
+    error_type: str | None = None,
+    approval_id: UUID | None = None,
+) -> RunEvent | None:
+    """写入一条带逻辑身份的事件；重复投递命中唯一约束时直接忽略。
+
+    Outbox 投递使用该入口：同一条逻辑事件无论投递多少次，都只会分配一次 seq，
+    SSE 的 after_seq 与 Last-Event-ID 语义因此保持不变。
+    """
+
+    _validate_event_structure(
+        event_type,
+        status,
+        step_id,
+        step_name,
+        tool_id,
+        tool_name,
+        success,
+        error_type,
+        error,
+        approval_id,
+    )
+
+    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+        return None
+
+    last_seq = await db.scalar(
+        select(func.max(RunEvent.seq)).where(RunEvent.run_id == run_id)
+    )
+    statement = (
+        insert(RunEvent)
+        .values(
+            run_id=run_id,
+            seq=(last_seq or 0) + 1,
+            event_type=event_type,
+            status=status,
+            attempt=attempt,
+            error=error,
+            step_id=step_id,
+            step_name=step_name,
+            tool_id=tool_id,
+            tool_name=tool_name,
+            success=success,
+            error_type=error_type,
+            approval_id=approval_id,
+            logical_event_key=logical_event_key,
+        )
+        .on_conflict_do_nothing(constraint="uq_run_events_run_logical_key")
+        .returning(RunEvent)
+    )
+    return await db.scalar(statement)

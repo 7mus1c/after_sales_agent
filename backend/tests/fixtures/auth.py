@@ -6,13 +6,20 @@ from sqlalchemy import delete, select
 
 from app.core.security import create_access_token, hash_password
 from app.models.agent_run import AgentRun
+from app.models.complaint import Complaint, ComplaintAction
+from app.models.exchange import Exchange
+from app.models.external_operation import ExternalOperation, OutboxEvent
+from app.models.inventory import InventoryReservation, InventoryStock
+from app.models.order import Order, OrderItem
 from app.models.permission import Permission
+from app.models.refund import Refund
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.tenant import Tenant
 from app.models.ticket import Ticket
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.models.workflow import AfterSalesWorkflow
 from tests.fixtures.database import TestSessionLocal
 
 TICKET_PERMISSIONS = [
@@ -21,6 +28,42 @@ TICKET_PERMISSIONS = [
     ("工单更新", "ticket:update"),
     ("工单删除", "ticket:delete"),
     ("Agent 审批", "agent:approve"),
+    ("订单读取", "order:read"),
+    ("退款读取", "refund:read"),
+    ("退款创建", "refund:create"),
+    ("换货读取", "exchange:read"),
+    ("换货创建", "exchange:create"),
+    ("投诉读取", "complaint:read"),
+    ("投诉创建", "complaint:create"),
+    ("投诉处理", "complaint:update"),
+]
+
+CUSTOMER_PERMISSIONS = [
+    "ticket:read",
+    "ticket:create",
+    "order:read",
+    "refund:read",
+    "refund:create",
+    "exchange:read",
+    "exchange:create",
+    "complaint:read",
+    "complaint:create",
+]
+
+AGENT_PERMISSIONS = [
+    "ticket:read",
+    "ticket:create",
+    "ticket:update",
+    "ticket:delete",
+    "agent:approve",
+    "order:read",
+    "refund:read",
+    "refund:create",
+    "exchange:read",
+    "exchange:create",
+    "complaint:read",
+    "complaint:create",
+    "complaint:update",
 ]
 
 
@@ -74,8 +117,8 @@ async def test_tenant():
                 code,
             )
 
-        # 客户拥有读取和创建工单权限
-        for code in ["ticket:read", "ticket:create"]:
+        # 客户拥有读取和创建工单、订单与售后申请权限
+        for code in CUSTOMER_PERMISSIONS:
             db.add(
                 RolePermission(
                     role_id=customer_role.id,
@@ -83,14 +126,8 @@ async def test_tenant():
                 )
             )
 
-        # 客服拥有全部工单权限和独立审批权限
-        for code in [
-            "ticket:read",
-            "ticket:create",
-            "ticket:update",
-            "ticket:delete",
-            "agent:approve",
-        ]:
+        # 客服拥有全部工单权限、独立审批权限与售后处理权限
+        for code in AGENT_PERMISSIONS:
             db.add(
                 RolePermission(
                     role_id=agent_role.id,
@@ -114,6 +151,35 @@ async def test_tenant():
     async with TestSessionLocal() as db:
         # 清理顺序按照外键依赖关系进行
         await db.execute(delete(AgentRun).where(AgentRun.tenant_id == tenant_id))
+
+        # 第十二章售后业务数据
+        await db.execute(
+            delete(AfterSalesWorkflow).where(
+                AfterSalesWorkflow.tenant_id == tenant_id
+            )
+        )
+        await db.execute(
+            delete(OutboxEvent).where(OutboxEvent.tenant_id == tenant_id)
+        )
+        await db.execute(
+            delete(ExternalOperation).where(ExternalOperation.tenant_id == tenant_id)
+        )
+        await db.execute(delete(Refund).where(Refund.tenant_id == tenant_id))
+        await db.execute(delete(Exchange).where(Exchange.tenant_id == tenant_id))
+        await db.execute(
+            delete(ComplaintAction).where(ComplaintAction.tenant_id == tenant_id)
+        )
+        await db.execute(delete(Complaint).where(Complaint.tenant_id == tenant_id))
+        await db.execute(
+            delete(InventoryReservation).where(
+                InventoryReservation.tenant_id == tenant_id
+            )
+        )
+        await db.execute(
+            delete(InventoryStock).where(InventoryStock.tenant_id == tenant_id)
+        )
+        await db.execute(delete(OrderItem).where(OrderItem.tenant_id == tenant_id))
+        await db.execute(delete(Order).where(Order.tenant_id == tenant_id))
 
         # 1. 工单
         await db.execute(delete(Ticket).where(Ticket.tenant_id == tenant_id))

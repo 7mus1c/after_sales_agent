@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.state import TicketAgentState
-from app.agents.ticket_agent.tools.ticket_tools import TICKET_TOOLS
+from app.agents.ticket_agent.tools import ALL_TOOLS
 from app.models.run_event import RunEvent, RunEventType
 from app.services import run_event_service
 
@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 BUSINESS_NODE_NAMES = frozenset({"agent", "tools", "complete", "error"})
 NODE_LIFECYCLE_EVENTS = frozenset({"on_chain_start", "on_chain_end"})
 
-# 业务工具白名单直接由真实工具列表生成，避免与 TICKET_TOOLS 失去同步。
-BUSINESS_TOOL_NAMES = frozenset(tool.name for tool in TICKET_TOOLS)
+# 业务工具白名单直接由真实工具列表生成，避免与工具注册失去同步。
+BUSINESS_TOOL_NAMES = frozenset(tool.name for tool in ALL_TOOLS)
 TOOL_LIFECYCLE_EVENTS = frozenset({"on_tool_start", "on_tool_end", "on_tool_error"})
 
 # 真正的节点异常（未被节点内部捕获）向外传播时使用的安全错误信息，

@@ -111,5 +111,7 @@ async def test_graph_completes_normal_conversation(
     # 模型只调用一次
     assert fake_model.invocation_count == 1
 
-    # Graph 构建时绑定了工具
-    assert len(fake_model.bound_tools) == 5
+    # Graph 构建时绑定了全部业务工具（工单 + 订单 + 售后）
+    from app.agents.ticket_agent.tools import ALL_TOOLS
+
+    assert len(fake_model.bound_tools) == len(ALL_TOOLS)

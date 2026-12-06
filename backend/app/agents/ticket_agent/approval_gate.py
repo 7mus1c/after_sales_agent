@@ -31,6 +31,10 @@ HIGH_RISK_TOOLS = frozenset(
         "create_ticket_tool",
         "update_ticket_tool",
         "change_ticket_status_tool",
+        "create_refund_tool",
+        "create_exchange_tool",
+        "create_complaint_tool",
+        "escalate_complaint_tool",
     }
 )
 
@@ -86,8 +90,13 @@ async def run_side_effect_tool(
     tool_call_id: str | None,
     arguments: dict,
     action: Action,
+    business_snapshot: dict | None = None,
 ) -> ActionResult:
-    """执行一个可能有副作用的工具。"""
+    """执行一个可能有副作用的工具。
+
+    business_snapshot 是可选业务快照（退款单号、金额、业务版本等）；
+    传入后会与参数一起写入审批单，恢复执行时用于校验业务数据是否变化。
+    """
 
     # 普通同步聊天：保持原有行为，直接使用请求级 Session。
     if context.run_id is None:
@@ -109,6 +118,7 @@ async def run_side_effect_tool(
     attempt = context.attempt
     factory = context.session_factory
     arguments_snapshot = _json_safe(arguments)
+    snapshot_payload = _json_safe(business_snapshot) if business_snapshot else None
 
     # 1. 已经成功执行过：直接回放持久化结果，不再审批、不再产生副作用。
     async with factory() as db:
@@ -135,6 +145,11 @@ async def run_side_effect_tool(
                 payload_snapshot={
                     "tool_name": tool_name,
                     "arguments": arguments_snapshot,
+                    **(
+                        {"business_snapshot": snapshot_payload}
+                        if snapshot_payload is not None
+                        else {}
+                    ),
                 },
                 requested_by=context.user_id,
             )
@@ -148,6 +163,7 @@ async def run_side_effect_tool(
                 "title": _approval_title(tool_name),
                 "description": _approval_description(tool_name, arguments_snapshot),
                 "arguments": arguments_snapshot,
+                "business_snapshot": snapshot_payload,
             }
         )
 

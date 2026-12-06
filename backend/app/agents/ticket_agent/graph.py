@@ -11,7 +11,7 @@ from app.agents.ticket_agent.nodes.complete_node import complete_node
 from app.agents.ticket_agent.nodes.error_node import error_node
 from app.agents.ticket_agent.prompts import SYSTEM_PROMPT
 from app.agents.ticket_agent.state import TicketAgentState
-from app.agents.ticket_agent.tools.ticket_tools import TICKET_TOOLS
+from app.agents.ticket_agent.tools import ALL_TOOLS
 
 
 def route_after_agent(state: TicketAgentState):
@@ -33,7 +33,7 @@ def build_ticket_agent_graph(model, checkpointer=None):
     """
 
     # LangChain：绑定工具
-    model_with_tools = model.bind_tools(TICKET_TOOLS)
+    model_with_tools = model.bind_tools(ALL_TOOLS)
 
     # LangChain：构建 Prompt 定义聊天模型的消息模板
     prompt = ChatPromptTemplate.from_messages(
@@ -55,7 +55,7 @@ def build_ticket_agent_graph(model, checkpointer=None):
 
     # 注册节点
     graph.add_node("agent", agent_node)
-    graph.add_node("tools", ToolNode(TICKET_TOOLS))
+    graph.add_node("tools", ToolNode(ALL_TOOLS))
     graph.add_node("complete", complete_node)
     graph.add_node("error", error_node)
 

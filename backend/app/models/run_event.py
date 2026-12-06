@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     func,
 )
@@ -103,6 +104,11 @@ class RunEvent(Base):
         nullable=True,
         comment="关联的审批单 ID；仅 approval_* 事件有值",
     )
+    logical_event_key: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment="稳定的逻辑事件标识，供 Outbox 重复投递时去重",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.clock_timestamp(),
@@ -116,6 +122,10 @@ class RunEvent(Base):
             ["agent_runs.id"],
             name="fk_run_events_run",
             ondelete="CASCADE",
+        ),
+        # 同一逻辑事件只能分配一次 seq：重复投递命中唯一约束后直接忽略。
+        UniqueConstraint(
+            "run_id", "logical_event_key", name="uq_run_events_run_logical_key"
         ),
         # 事件类型和状态必须在枚举里。
         CheckConstraint(

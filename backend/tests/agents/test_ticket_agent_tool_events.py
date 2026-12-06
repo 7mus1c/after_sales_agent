@@ -418,9 +418,12 @@ async def test_tool_event_without_matching_metadata_is_ignored(
 async def test_business_tool_names_derive_from_real_tools():
     """白名单必须来自真实工具列表，不能是手抄副本。"""
 
+    from app.agents.ticket_agent.tools import ALL_TOOLS
     from app.agents.ticket_agent.tools.ticket_tools import TICKET_TOOLS
 
-    assert BUSINESS_TOOL_NAMES == frozenset(tool.name for tool in TICKET_TOOLS)
+    assert BUSINESS_TOOL_NAMES == frozenset(tool.name for tool in ALL_TOOLS)
+    # 工单工具仍然全部在白名单内，新增工具不影响既有行为
+    assert {tool.name for tool in TICKET_TOOLS} <= BUSINESS_TOOL_NAMES
     assert "create_ticket_tool" in BUSINESS_TOOL_NAMES
 
 
