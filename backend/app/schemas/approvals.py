@@ -13,10 +13,13 @@ class ApprovalResponse(BaseModel):
 
     # ORM 主键叫 id，对外统一返回 approval_id。
     approval_id: UUID = Field(validation_alias="id")
-    run_id: UUID
-    attempt: int
-    tool_call_id: str
+    # 业务审批不依赖 Agent Run：这些字段可以为空。
+    run_id: UUID | None = None
+    attempt: int | None = None
+    tool_call_id: str | None = None
     tool_name: str
+    business_type: str | None = None
+    business_id: UUID | None = None
     status: ApprovalStatus
     approval_type: str
     title: str

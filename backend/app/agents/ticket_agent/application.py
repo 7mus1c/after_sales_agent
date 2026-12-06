@@ -208,6 +208,18 @@ async def _persist_step_event(
         )
 
 
+def _tool_event_key(
+    run_id: UUID, attempt: int, tool_id: UUID, event_type: RunEventType
+) -> str:
+    """Tool 生命周期事件的稳定逻辑键。
+
+    工具事务内（ToolExecution 同一事务）与事件流消费方使用同一个键，
+    重复投递或重复写入都只会产生一条 RunEvent。
+    """
+
+    return f"tool:{run_id}:{attempt}:{tool_id}:{event_type.value}"
+
+
 async def _persist_tool_event(
     event_session_factory: EventSessionFactory,
     run_id: UUID,
@@ -220,19 +232,21 @@ async def _persist_tool_event(
     error_type: str | None = None,
     error: str | None = None,
 ) -> RunEvent | None:
-    """用独立短事务写入一条 Tool 事件，离开事务上下文时自动 commit。
+    """用独立短事务写入一条 Tool 事件（带稳定逻辑键）。
 
-    与 Step 事件使用同一套守卫：attempt 取执行开始时的快照，
-    行锁 + populate_existing 保证 Run 取消/重试后不会再写入过期事件。
-    Service 返回 None 表示守卫不允许写入，不视为数据库故障。
+    有副作用的工具会在业务事务内先写入同一逻辑键的事件；这里的写入
+    命中唯一约束后直接忽略，只作为只读工具与事务外场景的补充。
     """
 
     async with event_session_factory.begin() as event_db:
-        return await run_event_service.record_tool_event(
+        return await run_event_service.record_logical_event(
             event_db,
             run_id,
             event_type=event_type,
             attempt=attempt,
+            logical_event_key=_tool_event_key(
+                run_id, attempt, tool_id, event_type
+            ),
             tool_id=tool_id,
             tool_name=tool_name,
             success=success,
@@ -405,6 +419,8 @@ async def run_ticket_agent(
                 if kind == "on_tool_start":
                     if tool_id in active_tools:
                         raise ToolLifecycleError(f"Tool {tool_id} 重复开始。")
+                    # 工具事务内需要 tool_id 写入终态事件；先登记再持久化。
+                    context.register_tool_run(tool_name, tool_id)
                     await persist_tool(tool_id, tool_name, RunEventType.TOOL_STARTED)
                     # 开始事件持久化成功后才登记为活动 Tool。
                     active_tools[tool_id] = tool_name

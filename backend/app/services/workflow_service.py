@@ -24,6 +24,10 @@ from app.models.workflow import (
 # waiting_approval 必须等审批决策，不能被后台扫描直接推进。
 RECOVERABLE_STATUSES = (WorkflowStatus.PENDING, WorkflowStatus.RUNNING)
 
+# 进入等待审批后不再由后台推进，必须立即释放租约；
+# 否则审批通过、Workflow 重新排队后会被旧租约挡住，无法被再次认领。
+LEASE_RELEASE_STATUSES = (WorkflowStatus.WAITING_APPROVAL,)
+
 
 def safe_error(message: str, limit: int = 500) -> str:
     """把异常信息压成安全摘要：单行、限长，避免写入堆栈。"""
@@ -133,6 +137,12 @@ async def advance(
     workflow.last_error = safe_error(error) if error else None
     if increment_retry:
         workflow.retry_count += 1
+    if status in LEASE_RELEASE_STATUSES and retry_backoff_seconds is None:
+        # 业务服务内部的推进不持有 fence，不能在 Worker 写回前提前释放租约；
+        # 由 Worker 带 fencing_token 的最终写回负责释放。
+        if fencing_token is not None or workflow.lease_owner is None:
+            workflow.lease_owner = None
+            workflow.lease_expires_at = None
     if retry_backoff_seconds is not None:
         # 失败退避：释放租约并推迟下次认领，避免忙循环。
         workflow.lease_owner = None

@@ -82,6 +82,8 @@ async def create_refund(
             amount=data.amount,
             reason=data.reason,
             idempotency_key=key,
+            # API 创建不直接出款：同一事务内生成业务审批，等待人工审批入口。
+            request_approval=True,
         )
     except Exception as error:  # noqa: BLE001 - 统一转换为 HTTP 语义
         _handle_error(error)
@@ -163,6 +165,8 @@ async def create_exchange(
             quantity=data.quantity,
             reason=data.reason,
             idempotency_key=key,
+            # API 创建不预留库存：审批通过后由售后 Worker 执行。
+            request_approval=True,
         )
     except Exception as error:  # noqa: BLE001
         _handle_error(error)

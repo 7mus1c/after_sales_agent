@@ -38,6 +38,22 @@ class TicketAgentContext:
     # 记录详情或写入工具实际触及的工单，只有唯一 ID 时才写入 Run。
     ticket_ids: set[UUID] = field(default_factory=set, init=False, repr=False)
 
+    # LangGraph 工具运行的 run_id 队列（按工具名 FIFO）。
+    # on_tool_start 时登记，工具事务内取用，用于把 ToolExecution 的终态
+    # 事件与 Tool 生命周期事件写成同一个逻辑事件。
+    tool_run_ids: dict[str, list[UUID]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def register_tool_run(self, tool_name: str, tool_id: UUID) -> None:
+        self.tool_run_ids.setdefault(tool_name, []).append(tool_id)
+
+    def claim_tool_run(self, tool_name: str) -> UUID | None:
+        pending = self.tool_run_ids.get(tool_name)
+        if not pending:
+            return None
+        return pending.pop(0)
+
     # 防止多个工具并发使用同一个请求级 AsyncSession。
     db_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock,

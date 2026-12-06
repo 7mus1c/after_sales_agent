@@ -28,6 +28,7 @@ from app.models.refund import (
 )
 from app.models.workflow import BusinessType, WorkflowStatus, WorkflowStep
 from app.services import (
+    business_approval_service,
     external_operation_service,
     outbox_service,
     workflow_service,
@@ -130,9 +131,16 @@ async def create_refund(
     reason: str,
     idempotency_key: str,
     require_approval: bool = False,
+    request_approval: bool = False,
     commit: bool = True,
 ) -> Refund:
-    """创建退款申请；金额校验与订单累计退款在同一事务内完成。"""
+    """创建退款申请；金额校验与订单累计退款在同一事务内完成。
+
+    request_approval=True 时在同一事务内生成业务审批记录（API 直接创建），
+    退款进入 AWAITING_APPROVAL，绝不会出现没有审批记录的等待状态。
+    """
+
+    require_approval = require_approval or request_approval
 
     if not isinstance(amount, Decimal):
         amount = Decimal(str(amount))
@@ -226,6 +234,19 @@ async def create_refund(
         },
     )
     await db.flush()
+    if request_approval:
+        approval = await business_approval_service.create_business_approval(
+            db,
+            tenant_id=tenant_id,
+            business_type=BusinessType.REFUND,
+            business_id=refund.id,
+            title=f"退款申请待审批：{refund.id}",
+            description=f"订单 {refund.order_id} 退款 {refund.amount} {refund.currency}",
+            snapshot=approval_snapshot(refund, order),
+            requested_by=user_id,
+        )
+        refund.approval_id = approval.id
+        await db.flush()
     if commit:
         await db.commit()
         await db.refresh(refund)
@@ -243,11 +264,16 @@ async def attach_approval(
 
 
 async def assert_approval_snapshot(
-    db: AsyncSession, *, refund_id: UUID, snapshot: dict
+    db: AsyncSession,
+    *,
+    refund_id: UUID,
+    snapshot: dict,
+    previous_approval=None,
 ) -> Refund:
     """恢复执行前重新读取业务数据，校验审批快照是否仍然成立。
 
-    任一关键字段或业务版本变化，旧审批都不能直接授权执行。
+    任一关键字段或业务版本变化，旧审批都不能直接授权执行：
+    业务单据进入明确等待重新审批状态，旧审批立即失效，并生成新的业务审批。
     """
 
     refund = await db.scalar(
@@ -275,20 +301,60 @@ async def assert_approval_snapshot(
         if str(snapshot.get(key)) != str(current.get(key))
     ]
     if changed:
-        await workflow_service.advance(
-            db,
-            (
-                await workflow_service.get_workflow(
-                    db, refund.tenant_id, BusinessType.REFUND, refund.id
-                )
-            ).id,
-            step=WorkflowStep.APPROVAL_STALE,
-            status=WorkflowStatus.PENDING,
-            error=f"审批快照与业务数据不一致：{','.join(changed)}",
-            increment_retry=True,
+        await _enter_reapproval(
+            db, refund, order, previous_approval=previous_approval, changed=changed
         )
         raise RefundConflict("业务数据已变更，旧审批不能继续执行，必须重新审批")
     return refund
+
+
+async def _enter_reapproval(
+    db: AsyncSession,
+    refund: Refund,
+    order: Order,
+    *,
+    previous_approval,
+    changed: list[str],
+) -> None:
+    """快照失效：进入等待重新审批，并生成关联原退款单的新审批。"""
+
+    if refund.status == RefundStatus.PENDING:
+        _ensure_transition(refund.status, RefundStatus.AWAITING_APPROVAL)
+        refund.status = RefundStatus.AWAITING_APPROVAL
+
+    workflow = await workflow_service.get_workflow(
+        db, refund.tenant_id, BusinessType.REFUND, refund.id
+    )
+    if workflow is not None:
+        await workflow_service.advance(
+            db,
+            workflow.id,
+            step=WorkflowStep.APPROVAL_STALE,
+            # waiting_approval 不会被普通 Worker 认领，避免被误判为失败。
+            status=WorkflowStatus.WAITING_APPROVAL,
+            error=f"审批快照与业务数据不一致：{','.join(changed)}",
+        )
+
+    if previous_approval is not None:
+        await business_approval_service.supersede(
+            db,
+            previous_approval,
+            reason="审批快照与业务数据不一致，原审批自动失效",
+        )
+
+    approval = await business_approval_service.create_business_approval(
+        db,
+        tenant_id=refund.tenant_id,
+        business_type=BusinessType.REFUND,
+        business_id=refund.id,
+        title=f"退款重新审批：{refund.id}",
+        description=f"业务数据已变更（{','.join(changed)}），需要重新审批",
+        snapshot=approval_snapshot(refund, order),
+        requested_by=refund.user_id,
+    )
+    refund.approval_id = approval.id
+    refund.last_error = "业务数据已变更，等待重新审批"
+    await db.flush()
 
 
 async def mark_processing(

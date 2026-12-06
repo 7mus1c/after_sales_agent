@@ -89,6 +89,10 @@ class FakeScenario(StrEnum):
 
 FAKE_PAYMENT_SCENARIOS: dict[str, FakeScenario] = {}
 
+# 查询接口可用性与退款请求结果分开控制：
+# 场景决定「退款请求」的结果，这里决定「查询/对账」是否可用。
+FAKE_QUERY_UNAVAILABLE_KEYS: set[str] = set()
+
 
 def _scenario_for(key: str) -> FakeScenario:
     """按幂等键查场景；未登记的键默认成功，便于常规流程测试。"""
@@ -99,11 +103,26 @@ def _scenario_for(key: str) -> FakeScenario:
 def set_fake_scenario(key: str, scenario: FakeScenario | str) -> None:
     """登记某个幂等键对应的 Fake 场景（测试与本地演示使用）。"""
 
-    FAKE_PAYMENT_SCENARIOS[key] = FakeScenario(scenario)
+    scenario = FakeScenario(scenario)
+    FAKE_PAYMENT_SCENARIOS[key] = scenario
+    if scenario is FakeScenario.QUERY_UNAVAILABLE:
+        FAKE_QUERY_UNAVAILABLE_KEYS.add(key)
+
+
+def set_fake_query_unavailable(
+    key: str, unavailable: bool = True
+) -> None:
+    """单独控制查询接口是否可用，不改变退款请求本身的结果。"""
+
+    if unavailable:
+        FAKE_QUERY_UNAVAILABLE_KEYS.add(key)
+    else:
+        FAKE_QUERY_UNAVAILABLE_KEYS.discard(key)
 
 
 def reset_fake_scenarios() -> None:
     FAKE_PAYMENT_SCENARIOS.clear()
+    FAKE_QUERY_UNAVAILABLE_KEYS.clear()
 
 
 class FakePaymentAdapter:
@@ -176,20 +195,20 @@ class FakePaymentAdapter:
             )
             raise ProviderTimeout("支付供应商请求超时")
 
-        # QUERY_UNAVAILABLE：请求本身成功，但随后查询暂时不可用。
+        # QUERY_UNAVAILABLE：退款请求本身超时（结果未知），
+        # 但供应商实际已出款；查询接口随后不可用，必须等对账恢复。
         self._ledger[idempotency_key] = PaymentQueryResult(
             reference=reference,
-            outcome=None,
+            outcome=PaymentOutcome.SUCCEEDED,
             safe_to_retry=False,
-            raw={**raw, "actually": "unknown"},
+            raw={**raw, "actually": "succeeded"},
         )
-        return PaymentResult(reference, PaymentOutcome.SUCCEEDED, raw)
+        raise ProviderTimeout("支付供应商请求超时")
 
     async def query(
         self, *, tenant_id: UUID, idempotency_key: str
     ) -> PaymentQueryResult:
-        scenario = _scenario_for(idempotency_key)
-        if scenario is FakeScenario.QUERY_UNAVAILABLE:
+        if idempotency_key in FAKE_QUERY_UNAVAILABLE_KEYS:
             raise PaymentQueryUnavailable("支付供应商查询接口暂时不可用")
 
         result = self._ledger.get(idempotency_key)

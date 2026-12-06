@@ -18,10 +18,17 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
 from app.db.session import AsyncSessionLocal, engine
+from app.models.approval import ApprovalStatus
 from app.models.exchange import Exchange, ExchangeStatus
 from app.models.refund import Refund, RefundStatus
 from app.models.workflow import BusinessType, WorkflowStatus, WorkflowStep
-from app.services import refund_service, workflow_service
+from app.services import (
+    business_approval_service,
+    exchange_service,
+    refund_service,
+    workflow_service,
+)
+from app.services.workflow_service import safe_error
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +36,20 @@ POLL_INTERVAL = 1
 BATCH_SIZE = 5
 
 LEASE_OWNER = f"after-sales:{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
+
+
+async def _load_approval(db, *, tenant_id, approval_id):
+    """读取业务单据当前绑定的审批单（跨租户视为不存在）。"""
+
+    return await business_approval_service.load_business_approval(
+        db, tenant_id=tenant_id, approval_id=approval_id
+    )
+
+
+def _approval_snapshot(approval) -> dict:
+    payload = approval.payload_snapshot or {}
+    snapshot = payload.get("business_snapshot")
+    return snapshot if isinstance(snapshot, dict) else {}
 
 
 async def _dispatch_refund(db, business_id: UUID) -> tuple[str, str]:
@@ -44,15 +65,42 @@ async def _dispatch_refund(db, business_id: UUID) -> tuple[str, str]:
         return WorkflowStep.FAILED, WorkflowStatus.FAILED
 
     if refund.status == RefundStatus.PENDING:
-        # API 直接创建的退款需要等待审批入口，暂不推进。
-        return WorkflowStep.AWAITING_APPROVAL, WorkflowStatus.WAITING_APPROVAL
+        # 尚未提交审批的申请：不得出款，也不判定失败，等审批入口推进。
+        return WorkflowStep.CREATED, WorkflowStatus.WAITING_APPROVAL
+
+    if refund.status == RefundStatus.AWAITING_APPROVAL:
+        approval = await _load_approval(
+            db, tenant_id=refund.tenant_id, approval_id=refund.approval_id
+        )
+        if approval is None or approval.status == ApprovalStatus.PENDING:
+            return WorkflowStep.AWAITING_APPROVAL, WorkflowStatus.WAITING_APPROVAL
+        if approval.status != ApprovalStatus.APPROVED:
+            await refund_service.cancel(
+                db,
+                refund,
+                code="approval_terminated",
+                message="审批未通过，退款已取消",
+            )
+            return WorkflowStep.CANCELLED, WorkflowStatus.CANCELLED
+        try:
+            refund = await refund_service.assert_approval_snapshot(
+                db,
+                refund_id=refund.id,
+                snapshot=_approval_snapshot(approval),
+                previous_approval=approval,
+            )
+        except refund_service.RefundConflict:
+            # 审批后业务数据再次变化：Workflow 已进入等待重新审批，不能失败。
+            return WorkflowStep.APPROVAL_STALE, WorkflowStatus.WAITING_APPROVAL
+        refund = await refund_service.mark_processing(
+            db, refund, approval_id=approval.id
+        )
+        refund = await refund_service.process_refund(db, refund)
+        return _refund_outcome(refund)
+
     if refund.status in (RefundStatus.PROCESSING, RefundStatus.UNKNOWN):
         refund = await refund_service.process_refund(db, refund)
-        if refund.status == RefundStatus.SUCCEEDED:
-            return WorkflowStep.COMPLETED, WorkflowStatus.SUCCEEDED
-        if refund.status == RefundStatus.FAILED:
-            return WorkflowStep.FAILED, WorkflowStatus.FAILED
-        return WorkflowStep.EXECUTING_EXTERNAL, WorkflowStatus.RUNNING
+        return _refund_outcome(refund)
     if refund.status == RefundStatus.SUCCEEDED:
         return WorkflowStep.COMPLETED, WorkflowStatus.SUCCEEDED
     if refund.status == RefundStatus.CANCELLED:
@@ -60,9 +108,17 @@ async def _dispatch_refund(db, business_id: UUID) -> tuple[str, str]:
     return WorkflowStep.FAILED, WorkflowStatus.FAILED
 
 
-async def _dispatch_exchange(db, business_id: UUID) -> tuple[str, str]:
-    from app.services import exchange_service
+def _refund_outcome(refund: Refund) -> tuple[str, str]:
+    if refund.status == RefundStatus.SUCCEEDED:
+        return WorkflowStep.COMPLETED, WorkflowStatus.SUCCEEDED
+    if refund.status == RefundStatus.FAILED:
+        return WorkflowStep.FAILED, WorkflowStatus.FAILED
+    if refund.status == RefundStatus.CANCELLED:
+        return WorkflowStep.CANCELLED, WorkflowStatus.CANCELLED
+    return WorkflowStep.EXECUTING_EXTERNAL, WorkflowStatus.RUNNING
 
+
+async def _dispatch_exchange(db, business_id: UUID) -> tuple[str, str]:
     exchange = await db.scalar(
         select(Exchange)
         .where(Exchange.id == business_id)
@@ -72,19 +128,45 @@ async def _dispatch_exchange(db, business_id: UUID) -> tuple[str, str]:
     if exchange is None:
         return WorkflowStep.FAILED, WorkflowStatus.FAILED
 
-    if exchange.status in (
-        ExchangeStatus.PENDING,
-        ExchangeStatus.RESERVED,
-        ExchangeStatus.PROCESSING,
-    ):
+    if exchange.status == ExchangeStatus.PENDING:
+        # 缺少审批授权：绝不直接预留库存，也不判定失败。
+        return WorkflowStep.CREATED, WorkflowStatus.WAITING_APPROVAL
+
+    if exchange.status == ExchangeStatus.AWAITING_APPROVAL:
+        approval = await _load_approval(
+            db, tenant_id=exchange.tenant_id, approval_id=exchange.approval_id
+        )
+        if approval is None or approval.status == ApprovalStatus.PENDING:
+            return WorkflowStep.AWAITING_APPROVAL, WorkflowStatus.WAITING_APPROVAL
+        if approval.status != ApprovalStatus.APPROVED:
+            await exchange_service.cancel(
+                db,
+                exchange,
+                code="approval_terminated",
+                message="审批未通过，换货已取消",
+            )
+            return WorkflowStep.CANCELLED, WorkflowStatus.CANCELLED
+        try:
+            exchange = await exchange_service.assert_approval_snapshot(
+                db,
+                exchange_id=exchange.id,
+                snapshot=_approval_snapshot(approval),
+                previous_approval=approval,
+            )
+        except exchange_service.ExchangeConflict:
+            return WorkflowStep.APPROVAL_STALE, WorkflowStatus.WAITING_APPROVAL
+        await exchange_service.process_exchange(
+            db, exchange, approval_id=approval.id
+        )
+        return WorkflowStep.COMPLETED, WorkflowStatus.SUCCEEDED
+
+    if exchange.status in (ExchangeStatus.RESERVED, ExchangeStatus.PROCESSING):
         await exchange_service.process_exchange(db, exchange)
         return WorkflowStep.COMPLETED, WorkflowStatus.SUCCEEDED
     if exchange.status == ExchangeStatus.SUCCEEDED:
         return WorkflowStep.COMPLETED, WorkflowStatus.SUCCEEDED
     if exchange.status == ExchangeStatus.CANCELLED:
         return WorkflowStep.CANCELLED, WorkflowStatus.CANCELLED
-    if exchange.status == ExchangeStatus.AWAITING_APPROVAL:
-        return WorkflowStep.AWAITING_APPROVAL, WorkflowStatus.WAITING_APPROVAL
     return WorkflowStep.FAILED, WorkflowStatus.FAILED
 
 
@@ -123,7 +205,7 @@ async def process_workflow_once(limit: int = BATCH_SIZE) -> int:
                     await db.rollback()
                     continue
                 step, status = await _dispatch(db, workflow)
-                await workflow_service.advance(
+                advanced = await workflow_service.advance(
                     db,
                     workflow.id,
                     step=step,
@@ -136,35 +218,73 @@ async def process_workflow_once(limit: int = BATCH_SIZE) -> int:
                     fencing_token=fencing_token,
                     lease_owner=LEASE_OWNER,
                 )
+                if advanced is None:
+                    # 租约已被新 Worker 接管：放弃本次写回。
+                    await db.rollback()
+                    continue
                 await db.commit()
             except Exception as exc:  # noqa: BLE001 - 失败需要落库并退避
                 logger.exception("Workflow %s 推进失败", workflow_id)
                 await db.rollback()
-                async with AsyncSessionLocal() as retry_db:
-                    workflow = await workflow_service.lock_workflow(
-                        retry_db, workflow_id
-                    )
-                    if workflow is not None:
-                        attempts = workflow.retry_count + 1
-                        if attempts >= settings.AGENT_RECOVERY_MAX_ATTEMPTS:
-                            await workflow_service.advance(
-                                retry_db,
-                                workflow.id,
-                                step=WorkflowStep.FAILED,
-                                status=WorkflowStatus.FAILED,
-                                error=str(exc),
-                                increment_retry=True,
-                            )
-                        else:
-                            await workflow_service.advance(
-                                retry_db,
-                                workflow.id,
-                                error=str(exc),
-                                increment_retry=True,
-                                retry_backoff_seconds=5,
-                            )
-                    await retry_db.commit()
+                await _write_failure(
+                    workflow_id, fencing_token, exc
+                )
     return len(work)
+
+
+async def _write_failure(
+    workflow_id: UUID, fencing_token: int, exc: Exception
+) -> None:
+    """异常写回：必须先校验 fencing_token / lease_owner，旧 Worker 直接放弃。
+
+    错误只保存安全摘要（单行、限长），不写入原始堆栈或供应商报文。
+    """
+
+    # 记录异常类型即可定位问题，不把堆栈写进数据库。
+    logger.warning(
+        "Workflow %s 失败写回准备：%s", workflow_id, type(exc).__name__
+    )
+    async with AsyncSessionLocal() as retry_db:
+        try:
+            if not await workflow_service.assert_fence(
+                retry_db, workflow_id, fencing_token, LEASE_OWNER
+            ):
+                # 租约已被接管：旧 Worker 不得覆盖新 Worker 的状态。
+                await retry_db.rollback()
+                return
+            workflow = await workflow_service.lock_workflow(retry_db, workflow_id)
+            if workflow is None:
+                await retry_db.rollback()
+                return
+            attempts = workflow.retry_count + 1
+            if attempts >= settings.AGENT_RECOVERY_MAX_ATTEMPTS:
+                advanced = await workflow_service.advance(
+                    retry_db,
+                    workflow.id,
+                    step=WorkflowStep.FAILED,
+                    status=WorkflowStatus.FAILED,
+                    error=safe_error(str(exc)),
+                    increment_retry=True,
+                    fencing_token=fencing_token,
+                    lease_owner=LEASE_OWNER,
+                )
+            else:
+                advanced = await workflow_service.advance(
+                    retry_db,
+                    workflow.id,
+                    error=safe_error(str(exc)),
+                    increment_retry=True,
+                    retry_backoff_seconds=5,
+                    fencing_token=fencing_token,
+                    lease_owner=LEASE_OWNER,
+                )
+            if advanced is None:
+                await retry_db.rollback()
+                return
+            await retry_db.commit()
+        except Exception:  # noqa: BLE001 - 写回失败不能影响下一轮扫描
+            await retry_db.rollback()
+            logger.exception("Workflow %s 失败写回异常", workflow_id)
 
 
 async def serve() -> None:

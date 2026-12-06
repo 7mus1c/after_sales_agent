@@ -120,6 +120,20 @@ async def run_side_effect_tool(
     arguments_snapshot = _json_safe(arguments)
     snapshot_payload = _json_safe(business_snapshot) if business_snapshot else None
 
+    # 工具终态事件要写进 ToolExecution 的同一个事务：tool_id 由事件流在
+    # on_tool_start 时登记，这里按工具名取用；缺失时退化为事件流补偿写入。
+    claimed_tool_id = context.claim_tool_run(tool_name)
+    tool_event = (
+        tool_execution_service.ToolEvent(
+            run_id=run_id,
+            attempt=attempt,
+            tool_id=claimed_tool_id,
+            tool_name=tool_name,
+        )
+        if claimed_tool_id is not None
+        else None
+    )
+
     # 1. 已经成功执行过：直接回放持久化结果，不再审批、不再产生副作用。
     async with factory() as db:
         existing = await tool_execution_service.get_succeeded_execution(
@@ -217,6 +231,7 @@ async def run_side_effect_tool(
                 action=action,
                 commit=False,
                 fence=fence,
+                tool_event=tool_event,
             )
             await db.commit()
         except Exception:

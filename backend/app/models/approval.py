@@ -62,15 +62,27 @@ class Approval(Base):
     tenant_id: Mapped[UUID] = mapped_column(
         PgUUID(as_uuid=True), nullable=False, comment="所属租户 ID"
     )
-    run_id: Mapped[UUID] = mapped_column(
-        PgUUID(as_uuid=True), nullable=False, comment="所属 Run ID"
+    # 业务审批（API 直接创建退款/换货、快照失效后的重新审批）不依赖 Agent Run，
+    # 因此这三列允许为空；工具调用审批仍然必须填写。
+    run_id: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), nullable=True, comment="所属 Run ID（业务审批为空）"
     )
-    attempt: Mapped[int] = mapped_column(nullable=False, comment="所属执行尝试编号")
-    tool_call_id: Mapped[str] = mapped_column(
-        String(128), nullable=False, comment="触发审批的模型 Tool Call ID"
+    attempt: Mapped[int | None] = mapped_column(
+        nullable=True, comment="所属执行尝试编号（业务审批为空）"
+    )
+    tool_call_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="触发审批的模型 Tool Call ID（业务审批为空）"
     )
     tool_name: Mapped[str] = mapped_column(
         String(100), nullable=False, comment="需要审批的工具名称"
+    )
+    # 业务审批关联的原始业务单据：重新审批也必须指向同一张单据，
+    # 不允许通过新建业务单据绕过审批失效。
+    business_type: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, comment="关联业务类型：refund、exchange"
+    )
+    business_id: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), nullable=True, comment="关联业务单据 ID"
     )
     status: Mapped[str] = mapped_column(
         String(20),
@@ -147,11 +159,19 @@ class Approval(Base):
             name="fk_approvals_decided_by_tenant",
         ),
         # 同一次执行中的同一个 tool_call_id 只能创建一条审批。
+        # 业务审批三列为空，PostgreSQL 唯一约束按 NULL 互不相等处理，不受影响。
         UniqueConstraint(
             "run_id",
             "attempt",
             "tool_call_id",
             name="uq_approvals_run_attempt_tool_call",
+        ),
+        # 业务审批按业务单据查询（Worker 校验当前审批状态）。
+        Index(
+            "ix_approvals_business",
+            "tenant_id",
+            "business_type",
+            "business_id",
         ),
         # 一个 Run 可以有多条审批，按 Run 查询需要索引。
         Index("ix_approvals_run", "run_id", "attempt", "created_at"),

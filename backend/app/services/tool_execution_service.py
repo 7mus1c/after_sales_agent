@@ -8,17 +8,85 @@
 """
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.run_event import RunEventType
 from app.models.tool_execution import ToolExecution, ToolExecutionStatus
-from app.services import recovery_task_service
+from app.services import outbox_service, recovery_task_service, run_event_service
 
 ActionResult = dict
 Action = Callable[[AsyncSession, dict, bool], Awaitable[ActionResult]]
+
+RUN_EVENT_AGGREGATE = "agent_run"
+
+
+@dataclass(frozen=True)
+class ToolEvent:
+    """Tool 终态事件在业务事务内写 RunEvent / Outbox 所需的最小信息。"""
+
+    run_id: UUID
+    attempt: int
+    tool_id: UUID
+    tool_name: str
+
+
+def tool_event_key(event: ToolEvent, event_type: RunEventType) -> str:
+    """Tool 生命周期事件的稳定逻辑键（与事件流消费方保持一致）。"""
+
+    return (
+        f"tool:{event.run_id}:{event.attempt}:{event.tool_id}:{event_type.value}"
+    )
+
+
+async def _record_tool_outcome(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    event: ToolEvent,
+    success: bool,
+) -> None:
+    """在业务事务内写入 Tool 终态事件与 Outbox。
+
+    业务写入、ToolExecution、RunEvent 与 Outbox 同进同退：
+    ToolExecution 提交成功就一定能在时间线上看到该事件，Worker 崩溃后
+    也能由 Outbox Worker 补投。
+    """
+
+    event_type = RunEventType.TOOL_COMPLETED
+    logical_key = tool_event_key(event, event_type)
+    payload = {
+        "target": "run_event",
+        "run_id": str(event.run_id),
+        "attempt": event.attempt,
+        "event_type": event_type.value,
+        "tool_id": str(event.tool_id),
+        "tool_name": event.tool_name,
+        "success": success,
+    }
+    await outbox_service.enqueue(
+        db,
+        tenant_id=tenant_id,
+        aggregate_type=RUN_EVENT_AGGREGATE,
+        aggregate_id=event.run_id,
+        event_type="run.tool_completed",
+        logical_key=logical_key,
+        payload=payload,
+    )
+    await run_event_service.record_logical_event(
+        db,
+        event.run_id,
+        event_type=event_type,
+        attempt=event.attempt,
+        logical_event_key=logical_key,
+        tool_id=event.tool_id,
+        tool_name=event.tool_name,
+        success=success,
+    )
 
 
 class StaleRecoveryLease(RuntimeError):
@@ -68,6 +136,7 @@ async def execute_once(
     action: Action,
     commit: bool = False,
     fence: tuple[UUID, int, str] | None = None,
+    tool_event: ToolEvent | None = None,
 ) -> ActionResult:
     """在调用方事务内执行一次工具，并保证同一 tool_call_id 只产生一次副作用。
 
@@ -146,4 +215,12 @@ async def execute_once(
         row.output_snapshot = output
     row.finished_at = now
     await db.flush()
+
+    if tool_event is not None:
+        await _record_tool_outcome(
+            db,
+            tenant_id=tenant_id,
+            event=tool_event,
+            success=output.get("success") is True,
+        )
     return output

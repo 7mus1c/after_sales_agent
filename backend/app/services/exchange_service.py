@@ -19,7 +19,12 @@ from app.models.exchange import (
 )
 from app.models.order import REFUNDABLE_ORDER_STATUSES, Order, OrderItem
 from app.models.workflow import BusinessType, WorkflowStatus, WorkflowStep
-from app.services import inventory_service, outbox_service, workflow_service
+from app.services import (
+    business_approval_service,
+    inventory_service,
+    outbox_service,
+    workflow_service,
+)
 
 CREATE_PERMISSION = "exchange:create"
 READ_PERMISSION = "exchange:read"
@@ -88,9 +93,16 @@ async def create_exchange(
     reason: str,
     idempotency_key: str,
     require_approval: bool = False,
+    request_approval: bool = False,
     commit: bool = True,
 ) -> Exchange:
-    """创建换货申请；库存预留在审批通过后的执行阶段完成。"""
+    """创建换货申请；库存预留在审批通过后的执行阶段完成。
+
+    request_approval=True 时在同一事务内生成业务审批记录（API 直接创建），
+    换货进入 AWAITING_APPROVAL，Worker 在审批通过前不会预留库存。
+    """
+
+    require_approval = require_approval or request_approval
 
     if quantity <= 0:
         raise ValueError("换货数量必须大于 0")
@@ -201,6 +213,22 @@ async def create_exchange(
         },
     )
     await db.flush()
+    if request_approval:
+        approval = await business_approval_service.create_business_approval(
+            db,
+            tenant_id=tenant_id,
+            business_type=BusinessType.EXCHANGE,
+            business_id=exchange.id,
+            title=f"换货申请待审批：{exchange.id}",
+            description=(
+                f"订单 {exchange.order_id} 换货 {exchange.quantity} 件"
+                f"（{exchange.original_sku} → {exchange.target_sku}）"
+            ),
+            snapshot=approval_snapshot(exchange),
+            requested_by=user_id,
+        )
+        exchange.approval_id = approval.id
+        await db.flush()
     if commit:
         await db.commit()
         await db.refresh(exchange)
@@ -208,7 +236,7 @@ async def create_exchange(
 
 
 async def assert_approval_snapshot(
-    db: AsyncSession, *, exchange_id: UUID, snapshot: dict
+    db: AsyncSession, *, exchange_id: UUID, snapshot: dict, previous_approval=None
 ) -> Exchange:
     """恢复执行前校验换货关键字段与业务版本，变化则要求重新审批。"""
 
@@ -234,15 +262,58 @@ async def assert_approval_snapshot(
         if str(snapshot.get(key)) != str(current.get(key))
     ]
     if changed:
-        await _advance_workflow(
-            db,
-            exchange,
-            step=WorkflowStep.APPROVAL_STALE,
-            status=WorkflowStatus.PENDING,
-            error=f"审批快照与业务数据不一致：{','.join(changed)}",
+        await _enter_reapproval(
+            db, exchange, previous_approval=previous_approval, changed=changed
         )
         raise ExchangeConflict("业务数据已变更，旧审批不能继续执行，必须重新审批")
     return exchange
+
+
+async def _enter_reapproval(
+    db: AsyncSession,
+    exchange: Exchange,
+    *,
+    previous_approval,
+    changed: list[str],
+) -> None:
+    """快照失效：进入等待重新审批，并生成关联原换货单的新审批。"""
+
+    if exchange.status == ExchangeStatus.PENDING:
+        _ensure_transition(exchange.status, ExchangeStatus.AWAITING_APPROVAL)
+        exchange.status = ExchangeStatus.AWAITING_APPROVAL
+
+    workflow = await workflow_service.get_workflow(
+        db, exchange.tenant_id, BusinessType.EXCHANGE, exchange.id
+    )
+    if workflow is not None:
+        await workflow_service.advance(
+            db,
+            workflow.id,
+            step=WorkflowStep.APPROVAL_STALE,
+            status=WorkflowStatus.WAITING_APPROVAL,
+            error=f"审批快照与业务数据不一致：{','.join(changed)}",
+        )
+
+    if previous_approval is not None:
+        await business_approval_service.supersede(
+            db,
+            previous_approval,
+            reason="审批快照与业务数据不一致，原审批自动失效",
+        )
+
+    approval = await business_approval_service.create_business_approval(
+        db,
+        tenant_id=exchange.tenant_id,
+        business_type=BusinessType.EXCHANGE,
+        business_id=exchange.id,
+        title=f"换货重新审批：{exchange.id}",
+        description=f"业务数据已变更（{','.join(changed)}），需要重新审批",
+        snapshot=approval_snapshot(exchange),
+        requested_by=exchange.user_id,
+    )
+    exchange.approval_id = approval.id
+    exchange.last_error = "业务数据已变更，等待重新审批"
+    await db.flush()
 
 
 async def _advance_workflow(

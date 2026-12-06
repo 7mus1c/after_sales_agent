@@ -16,6 +16,7 @@ from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalDecision, ApprovalStatus
 from app.models.run_event import RunEventType
 from app.services import after_sales_approval_sync, recovery_task_service
+from app.services.business_approval_service import BUSINESS_APPROVAL_TYPE
 from app.services.agent_run_service import APPROVAL_TIMEOUT_ERROR
 from app.services.run_event_service import record_approval_event, record_status_event
 
@@ -178,19 +179,28 @@ async def get_approval_for_tool_call(
 async def _lock_run_and_approval(
     db: AsyncSession, tenant_id: UUID, approval_id: UUID
 ) -> tuple[AgentRun | None, Approval]:
-    """按 Run → Approval 的固定顺序加锁，避免与取消/过期扫描互相死锁。"""
+    """按 Run → Approval 的固定顺序加锁，避免与取消/过期扫描互相死锁。
+
+    业务审批没有关联 Run，只锁审批单本身。
+    """
 
     preview = await get_approval(db, tenant_id, approval_id)
-    run = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == preview.run_id, AgentRun.tenant_id == tenant_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    run = None
+    if preview.run_id is not None:
+        run = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == preview.run_id, AgentRun.tenant_id == tenant_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     approval = await get_approval(db, tenant_id, approval_id, for_update=True)
-    if approval.run_id != preview.run_id:
+    if preview.run_id is not None and approval.run_id != preview.run_id:
         raise ApprovalConflict("审批单关联的 Run 不一致。")
     return run, approval
+
+
+def _is_business_approval(approval: Approval) -> bool:
+    return approval.approval_type == BUSINESS_APPROVAL_TYPE
 
 
 def _ensure_can_decide(
@@ -200,6 +210,9 @@ def _ensure_can_decide(
 
     if approval.requested_by == approver_id:
         raise ApprovalForbidden("申请人不能审批自己发起的请求。")
+    # 业务审批不依赖 Agent Run：状态推进由售后 Worker 负责。
+    if _is_business_approval(approval):
+        return
     if run is None:
         raise ApprovalConflict("审批单关联的 Run 不存在。")
     if run.status not in (
@@ -247,13 +260,14 @@ async def _expire_locked_approval(
     approval.decided_at = now
     approval.rejection_reason = None
 
-    await record_approval_event(
-        db,
-        approval.run_id,
-        event_type=RunEventType.APPROVAL_EXPIRED,
-        attempt=approval.attempt,
-        approval_id=approval.id,
-    )
+    if approval.run_id is not None:
+        await record_approval_event(
+            db,
+            approval.run_id,
+            event_type=RunEventType.APPROVAL_EXPIRED,
+            attempt=approval.attempt,
+            approval_id=approval.id,
+        )
     # 过期审批不会产生恢复任务；若此前误建了任务，一并取消。
     await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
     # Run 不会恢复执行，业务单据必须在这里同步取消。
@@ -317,6 +331,13 @@ async def approve(
     approval.decided_at = now
     approval.rejection_reason = None
 
+    if _is_business_approval(approval):
+        # 业务审批不恢复 Agent Run：把原业务单据交回售后 Worker。
+        await after_sales_approval_sync.sync_approval_granted(db, approval)
+        await db.commit()
+        await db.refresh(approval)
+        return approval
+
     await _create_recovery_task(db, approval)
     await record_approval_event(
         db,
@@ -362,7 +383,8 @@ async def reject(
     approval.decided_at = now
     approval.rejection_reason = reason
 
-    await _create_recovery_task(db, approval)
+    if not _is_business_approval(approval):
+        await _create_recovery_task(db, approval)
     # 审批拒绝即刻同步业务单据，避免 Run 无法恢复时留下悬挂的待处理退款。
     await after_sales_approval_sync.sync_approval_terminated(
         db,
@@ -370,13 +392,14 @@ async def reject(
         code="approval_rejected",
         message="审批未通过，业务申请已取消",
     )
-    await record_approval_event(
-        db,
-        approval.run_id,
-        event_type=RunEventType.APPROVAL_RESOLVED,
-        attempt=approval.attempt,
-        approval_id=approval.id,
-    )
+    if not _is_business_approval(approval):
+        await record_approval_event(
+            db,
+            approval.run_id,
+            event_type=RunEventType.APPROVAL_RESOLVED,
+            attempt=approval.attempt,
+            approval_id=approval.id,
+        )
     await db.commit()
     await db.refresh(approval)
     return approval
@@ -402,13 +425,14 @@ async def cancel(
     approval.status = ApprovalStatus.CANCELLED
     approval.decision = ApprovalDecision.CANCELLED
     approval.decided_at = now
-    await record_approval_event(
-        db,
-        approval.run_id,
-        event_type=RunEventType.APPROVAL_CANCELLED,
-        attempt=approval.attempt,
-        approval_id=approval.id,
-    )
+    if approval.run_id is not None:
+        await record_approval_event(
+            db,
+            approval.run_id,
+            event_type=RunEventType.APPROVAL_CANCELLED,
+            attempt=approval.attempt,
+            approval_id=approval.id,
+        )
 
     await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
     await after_sales_approval_sync.sync_approval_terminated(
@@ -487,14 +511,14 @@ async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
         run_id = await db.scalar(
             select(Approval.run_id).where(Approval.id == approval_id)
         )
-        if run_id is None:
-            continue
-        run = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == run_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        run = None
+        if run_id is not None:
+            run = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == run_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
         approval = await db.scalar(
             select(Approval)
             .where(Approval.id == approval_id)

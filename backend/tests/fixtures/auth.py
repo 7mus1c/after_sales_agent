@@ -6,6 +6,7 @@ from sqlalchemy import delete, select
 
 from app.core.security import create_access_token, hash_password
 from app.models.agent_run import AgentRun
+from app.models.approval import Approval
 from app.models.complaint import Complaint, ComplaintAction
 from app.models.exchange import Exchange
 from app.models.external_operation import ExternalOperation, OutboxEvent
@@ -151,6 +152,8 @@ async def test_tenant():
     async with TestSessionLocal() as db:
         # 清理顺序按照外键依赖关系进行
         await db.execute(delete(AgentRun).where(AgentRun.tenant_id == tenant_id))
+        # 业务审批不依赖 AgentRun，必须独立清理（否则阻塞用户/租户删除）。
+        await db.execute(delete(Approval).where(Approval.tenant_id == tenant_id))
 
         # 第十二章售后业务数据
         await db.execute(
