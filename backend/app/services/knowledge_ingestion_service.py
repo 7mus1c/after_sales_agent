@@ -1,16 +1,26 @@
-"""文档摄取任务的状态机与并发控制。
+"""文档摄取任务的状态机、并发控制与统一锁顺序。
 
 任务生命周期：
 
     pending ──领取──▶ processing ──完成──▶ completed
        ▲                  │
        └──失败但未达上限──┤
-                          └──达到上限──▶ failed
+                          └──达到上限（或被归档取消）──▶ failed / cancelled
 
 并发保护：
 - 领取使用 SELECT ... FOR UPDATE SKIP LOCKED，多个 Worker 不会拿到同一条任务；
 - 每次领取递增 fencing_token，旧 Worker 即使恢复执行也无法写回；
 - lease_expires_at 过期后任务可以被重新领取，覆盖 Worker 崩溃场景。
+
+统一锁顺序（所有多行写事务都必须遵守）：
+
+    knowledge_documents → knowledge_document_versions → knowledge_ingestion_tasks
+
+原因：归档要锁文档并取消任务，Worker 写回要锁文档再切换版本，失败收敛要改
+版本与文档状态。如果允许「先锁任务、再锁文档」的反向路径，两个事务就可能互相
+等待形成 PostgreSQL deadlock。因此领取任务也改成「先选出候选（只读）→ 按上述
+顺序加锁并重新校验」。候选查询不带锁，锁冲突时用 SKIP LOCKED 跳过而不是等待，
+这样多个 Worker 仍可并行领取不同任务，且不会与归档形成反向锁等待。
 """
 
 import re
@@ -32,6 +42,11 @@ from app.models.knowledge import (
 # 错误摘要长度上限：既保留排障线索，也避免把超长堆栈写进数据库。
 ERROR_MAX_LENGTH = 500
 
+# 每轮领取/收尾最多检查的候选任务数。候选只读、不加锁，真正的串行化发生在
+# 下面的「文档 → 版本 → 任务」加锁环节，因此上限只影响单轮吞吐，不影响正确性。
+CLAIM_CANDIDATE_LIMIT = 20
+EXHAUSTED_CANDIDATE_LIMIT = 50
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -44,86 +59,222 @@ def _safe_error(error: str) -> str:
     return first_line[:ERROR_MAX_LENGTH]
 
 
+async def _lock_document(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    document_id: uuid.UUID,
+    *,
+    skip_locked: bool = False,
+) -> Document | None:
+    """统一锁顺序第 1 步：锁定文档行。
+
+    skip_locked=True 用于领取任务：文档正被归档/写回持有时直接跳过该候选，
+    既不阻塞 Worker，也不会产生「任务锁等文档锁」的反向等待。
+    """
+
+    statement = select(Document).where(
+        Document.tenant_id == tenant_id, Document.id == document_id
+    )
+    statement = (
+        statement.with_for_update(skip_locked=True)
+        if skip_locked
+        else statement.with_for_update()
+    )
+    return await db.scalar(statement)
+
+
+async def _lock_version(
+    db: AsyncSession, tenant_id: uuid.UUID, version_id: uuid.UUID
+) -> DocumentVersion | None:
+    """统一锁顺序第 2 步：锁定版本行。"""
+
+    return await db.scalar(
+        select(DocumentVersion)
+        .where(
+            DocumentVersion.tenant_id == tenant_id,
+            DocumentVersion.id == version_id,
+        )
+        .with_for_update()
+    )
+
+
+async def _lock_versions_for_document(
+    db: AsyncSession, tenant_id: uuid.UUID, document_id: uuid.UUID
+) -> list[DocumentVersion]:
+    """按 id 升序锁定文档的全部版本，固定多行加锁顺序。"""
+
+    return list(
+        await db.scalars(
+            select(DocumentVersion)
+            .where(
+                DocumentVersion.tenant_id == tenant_id,
+                DocumentVersion.document_id == document_id,
+            )
+            .order_by(DocumentVersion.id)
+            .with_for_update()
+        )
+    )
+
+
+async def _lock_pending_tasks(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    document_id: uuid.UUID | None = None,
+    version_id: uuid.UUID | None = None,
+) -> list[KnowledgeIngestionTask]:
+    """统一锁顺序第 3 步：按 id 升序锁定待取消/待收敛的任务。"""
+
+    conditions = [
+        KnowledgeIngestionTask.tenant_id == tenant_id,
+        KnowledgeIngestionTask.status.in_(
+            [IngestionTaskStatus.PENDING, IngestionTaskStatus.PROCESSING]
+        ),
+    ]
+    if document_id is not None:
+        conditions.append(KnowledgeIngestionTask.document_id == document_id)
+    if version_id is not None:
+        conditions.append(KnowledgeIngestionTask.version_id == version_id)
+    return list(
+        await db.scalars(
+            select(KnowledgeIngestionTask)
+            .where(*conditions)
+            .order_by(KnowledgeIngestionTask.id)
+            .with_for_update()
+        )
+    )
+
+
+def _cancel_task(task: KnowledgeIngestionTask, *, reason: str) -> None:
+    """把任务收敛为 cancelled 并释放租约；不触碰 fencing_token。"""
+
+    task.status = IngestionTaskStatus.CANCELLED
+    task.lease_owner = None
+    task.lease_expires_at = None
+    task.last_error = reason
+    task.updated_at = _now()
+
+
 async def claim_next_task(
     db: AsyncSession, *, lease_owner: str, lease_seconds: int
 ) -> KnowledgeIngestionTask | None:
-    """领取一条可执行任务：普通待处理或租约已过期的处理中任务。"""
+    """领取一条可执行任务：普通待处理或租约已过期的处理中任务。
+
+    旧的实现用一条 `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED)`
+    同时完成「选任务 + 锁任务」，锁顺序是 任务 → 版本 → 文档，与归档/写回的
+    文档优先顺序相反，存在真实死锁可能。现在改成两阶段：
+
+    1. 只读地选出若干候选任务（不加任何锁）；
+    2. 按 文档 → 版本 → 任务 的顺序逐个尝试加锁，并在最终写入前重新校验
+       状态、租约、attempts 与文档是否已归档。
+
+    文档/任务锁使用 SKIP LOCKED：被归档或写回占用的候选直接跳过，既不等待，
+    也不阻塞其他 Worker 领取别的任务，从而保留多 Worker 并行与 SKIP LOCKED 语义。
+    """
 
     now = func.statement_timestamp()
-    # 已归档文档的任务绝不再被领取：归档会主动取消任务，这里是最后一道兜底，
-    # 防止「归档与领取并发」时仍有 Worker 把已归档文档重新处理成 active。
-    archived_documents = select(Document.id).where(
-        Document.tenant_id == KnowledgeIngestionTask.tenant_id,
-        Document.status == DocumentStatus.ARCHIVED,
-    )
-    eligible = (
-        select(KnowledgeIngestionTask.id)
-        .where(
-            KnowledgeIngestionTask.attempts
-            < KnowledgeIngestionTask.max_attempts,
-            KnowledgeIngestionTask.document_id.not_in(archived_documents),
-            or_(
-                and_(
+    candidate_ids = list(
+        await db.scalars(
+            select(KnowledgeIngestionTask.id)
+            .where(
+                KnowledgeIngestionTask.attempts
+                < KnowledgeIngestionTask.max_attempts,
+                or_(
                     KnowledgeIngestionTask.status == IngestionTaskStatus.PENDING,
-                    KnowledgeIngestionTask.next_attempt_at <= now,
+                    and_(
+                        KnowledgeIngestionTask.status
+                        == IngestionTaskStatus.PROCESSING,
+                        KnowledgeIngestionTask.lease_expires_at.is_not(None),
+                        KnowledgeIngestionTask.lease_expires_at <= now,
+                    ),
                 ),
-                and_(
-                    KnowledgeIngestionTask.status == IngestionTaskStatus.PROCESSING,
-                    KnowledgeIngestionTask.lease_expires_at.is_not(None),
-                    KnowledgeIngestionTask.lease_expires_at <= now,
-                ),
-            ),
+            )
+            .order_by(
+                KnowledgeIngestionTask.next_attempt_at,
+                KnowledgeIngestionTask.created_at,
+                KnowledgeIngestionTask.id,
+            )
+            .limit(CLAIM_CANDIDATE_LIMIT)
         )
-        .order_by(
-            KnowledgeIngestionTask.next_attempt_at,
-            KnowledgeIngestionTask.created_at,
-            KnowledgeIngestionTask.id,
-        )
-        .limit(1)
-        .with_for_update(skip_locked=True)
-        .scalar_subquery()
     )
-
-    task = await db.scalar(
-        update(KnowledgeIngestionTask)
-        .where(KnowledgeIngestionTask.id == eligible)
-        .values(
-            status=IngestionTaskStatus.PROCESSING,
-            attempts=KnowledgeIngestionTask.attempts + 1,
-            lease_owner=lease_owner,
-            lease_expires_at=now + timedelta(seconds=lease_seconds),
-            fencing_token=KnowledgeIngestionTask.fencing_token + 1,
-            updated_at=now,
-        )
-        .returning(KnowledgeIngestionTask)
-    )
-    if task is None:
+    if not candidate_ids:
         return None
 
-    # 版本进入 processing；已有生效版本的文档保持 active，旧版本仍可检索。
-    await db.execute(
-        update(DocumentVersion)
-        .where(
-            DocumentVersion.id == task.version_id,
-            DocumentVersion.status.in_(
-                [
-                    DocumentVersionStatus.PENDING,
-                    DocumentVersionStatus.FAILED,
-                    DocumentVersionStatus.PROCESSING,
-                ]
-            ),
+    # 一次性读出候选，避免在加锁循环里反复查询；真正的判定仍以加锁后的行为准。
+    candidates = {
+        task.id: task
+        for task in await db.scalars(
+            select(KnowledgeIngestionTask).where(
+                KnowledgeIngestionTask.id.in_(candidate_ids)
+            )
         )
-        .values(status=DocumentVersionStatus.PROCESSING, error_message=None)
-    )
-    await db.execute(
-        update(Document)
-        .where(
-            Document.id == task.document_id,
-            Document.active_version_id.is_(None),
+    }
+    db_now = await db.scalar(select(now))
+    if db_now is None:  # pragma: no cover - 数据库时间永远可读
+        return None
+
+    for candidate_id in candidate_ids:
+        candidate = candidates.get(candidate_id)
+        if candidate is None:
+            continue
+
+        # 1. 锁文档（SKIP LOCKED）：被其他事务占用或已归档时跳过该候选。
+        document = await _lock_document(
+            db,
+            candidate.tenant_id,
+            candidate.document_id,
+            skip_locked=True,
         )
-        .values(status=DocumentStatus.PROCESSING, updated_at=now)
-    )
-    return task
+        if document is None or document.status == DocumentStatus.ARCHIVED:
+            continue
+
+        # 2. 锁版本。
+        version = await _lock_version(db, candidate.tenant_id, candidate.version_id)
+        if version is None:
+            continue
+
+        # 3. 锁任务，并在锁内重新校验可领取条件（候选是之前读到的快照）。
+        task = await db.scalar(
+            select(KnowledgeIngestionTask)
+            .where(KnowledgeIngestionTask.id == candidate_id)
+            .with_for_update(skip_locked=True)
+        )
+        if task is None or task.attempts >= task.max_attempts:
+            continue
+        if task.status == IngestionTaskStatus.PENDING:
+            if task.next_attempt_at > db_now:
+                continue
+        elif task.status == IngestionTaskStatus.PROCESSING:
+            # 只有租约确实过期的处理中任务才允许被重新领取。
+            if task.lease_expires_at is None or task.lease_expires_at > db_now:
+                continue
+        else:
+            continue
+
+        # 领取成功：递增 fencing_token（单调递增），写入租约。
+        task.status = IngestionTaskStatus.PROCESSING
+        task.attempts += 1
+        task.fencing_token += 1
+        task.lease_owner = lease_owner
+        task.lease_expires_at = db_now + timedelta(seconds=lease_seconds)
+        task.updated_at = db_now
+
+        # 版本进入 processing；已有生效版本的文档保持 active，旧版本仍可检索。
+        if version.status in (
+            DocumentVersionStatus.PENDING,
+            DocumentVersionStatus.FAILED,
+            DocumentVersionStatus.PROCESSING,
+        ):
+            version.status = DocumentVersionStatus.PROCESSING
+            version.error_message = None
+        if document.active_version_id is None and document.status != DocumentStatus.ARCHIVED:
+            document.status = DocumentStatus.PROCESSING
+            document.updated_at = db_now
+
+        # 立即 flush：主循环随后提交事务，调用方拿到的对象已是领取后的状态。
+        await db.flush()
+        return task
+    return None
 
 
 async def fail_exhausted_tasks(db: AsyncSession) -> None:
@@ -131,11 +282,14 @@ async def fail_exhausted_tasks(db: AsyncSession) -> None:
 
     Worker 在最后一次领取后崩溃时，任务会停在 processing；租约过期后
     claim 不会再领取它（attempts 已达上限），必须显式标记失败。
+
+    这里同样遵守 文档 → 版本 → 任务 的锁顺序：先只读选出候选，再逐个加锁收敛。
+    文档/任务锁使用 SKIP LOCKED，避免与正在写回或归档的事务互相等待。
     """
 
-    tasks = list(
+    candidate_ids = list(
         await db.scalars(
-            select(KnowledgeIngestionTask)
+            select(KnowledgeIngestionTask.id)
             .where(
                 KnowledgeIngestionTask.attempts
                 >= KnowledgeIngestionTask.max_attempts,
@@ -150,42 +304,73 @@ async def fail_exhausted_tasks(db: AsyncSession) -> None:
                     ),
                 ),
             )
-            .with_for_update(skip_locked=True)
+            .order_by(KnowledgeIngestionTask.id)
+            .limit(EXHAUSTED_CANDIDATE_LIMIT)
         )
     )
-    for task in tasks:
+    if not candidate_ids:
+        return
+
+    db_now = await db.scalar(select(func.statement_timestamp()))
+    if db_now is None:  # pragma: no cover - 数据库时间永远可读
+        return
+
+    for candidate_id in candidate_ids:
+        candidate = await db.get(KnowledgeIngestionTask, candidate_id)
+        if candidate is None:
+            continue
+
+        document = await _lock_document(
+            db,
+            candidate.tenant_id,
+            candidate.document_id,
+            skip_locked=True,
+        )
+        if document is None or document.status == DocumentStatus.ARCHIVED:
+            # 归档优先：已归档文档的任务已被取消，这里不再改写任何状态。
+            continue
+
+        version = await _lock_version(db, candidate.tenant_id, candidate.version_id)
+        if version is None:
+            continue
+
+        task = await db.scalar(
+            select(KnowledgeIngestionTask)
+            .where(KnowledgeIngestionTask.id == candidate_id)
+            .with_for_update(skip_locked=True)
+        )
+        if task is None or task.attempts < task.max_attempts:
+            continue
+        if task.status == IngestionTaskStatus.PROCESSING:
+            # 锁内复核租约：仍被其他 Worker 有效持有时不抢占。
+            if task.lease_expires_at is None or task.lease_expires_at > db_now:
+                continue
+        elif task.status != IngestionTaskStatus.PENDING:
+            continue
+
+        error = task.last_error or "处理尝试次数已耗尽。"
         task.status = IngestionTaskStatus.FAILED
         task.lease_owner = None
         task.lease_expires_at = None
-        task.last_error = task.last_error or "处理尝试次数已耗尽。"
+        task.last_error = error
         task.updated_at = _now()
-        await _mark_version_failed(db, task, task.last_error)
+        _mark_version_failed(document, version, error)
 
 
-async def _mark_version_failed(
-    db: AsyncSession, task: KnowledgeIngestionTask, error: str
+def _mark_version_failed(
+    document: Document, version: DocumentVersion, error: str
 ) -> None:
-    """失败版本落地：版本失败；没有生效版本时文档也标记失败。"""
+    """失败版本落地（调用方必须已按统一顺序持有文档与版本行锁）。
 
-    await db.execute(
-        update(DocumentVersion)
-        .where(
-            DocumentVersion.id == task.version_id,
-            DocumentVersion.tenant_id == task.tenant_id,
-        )
-        .values(
-            status=DocumentVersionStatus.FAILED,
-            error_message=_safe_error(error),
-        )
-    )
-    await db.execute(
-        update(Document)
-        .where(
-            Document.id == task.document_id,
-            Document.active_version_id.is_(None),
-        )
-        .values(status=DocumentStatus.FAILED, updated_at=func.clock_timestamp())
-    )
+    版本标记失败；只有文档还没有任何生效版本时才把文档标记失败，
+    已归档文档的状态不会被失败收敛覆盖。
+    """
+
+    version.status = DocumentVersionStatus.FAILED
+    version.error_message = _safe_error(error)
+    if document.active_version_id is None and document.status != DocumentStatus.ARCHIVED:
+        document.status = DocumentStatus.FAILED
+        document.updated_at = _now()
 
 
 async def fail_task(
@@ -203,7 +388,17 @@ async def fail_task(
     其余错误在未达次数上限时重新排队。
     返回 "pending"（已重新排队）或 "failed"（达到上限/永久失败）；
     返回 None 表示租约/令牌已失效，调用方不得写回任何状态。
+
+    锁顺序：文档 → 版本 → 任务。旧实现先锁任务再改版本/文档，会与 Worker
+    写回、归档形成反向等待，这里按统一顺序重排后再做「状态 + 令牌」校验。
     """
+
+    document = await _lock_document(db, task.tenant_id, task.document_id)
+    if document is None:
+        return None
+    version = await _lock_version(db, task.tenant_id, task.version_id)
+    if version is None:
+        return None
 
     locked = await db.scalar(
         select(KnowledgeIngestionTask)
@@ -218,27 +413,22 @@ async def fail_task(
     ):
         return None
 
+    now = _now()
     locked.last_error = _safe_error(error)
     locked.lease_owner = None
     locked.lease_expires_at = None
-    locked.updated_at = _now()
+    locked.updated_at = now
 
     if permanent or locked.attempts >= locked.max_attempts:
         locked.status = IngestionTaskStatus.FAILED
-        await _mark_version_failed(db, locked, error)
+        _mark_version_failed(document, version, error)
         return "failed"
 
     locked.status = IngestionTaskStatus.PENDING
-    locked.next_attempt_at = _now() + timedelta(seconds=retry_delay_seconds)
+    locked.next_attempt_at = now + timedelta(seconds=retry_delay_seconds)
     # 版本回到 pending，清空上一轮错误摘要；任务保留 last_error 供排障。
-    await db.execute(
-        update(DocumentVersion)
-        .where(
-            DocumentVersion.id == locked.version_id,
-            DocumentVersion.tenant_id == locked.tenant_id,
-        )
-        .values(status=DocumentVersionStatus.PENDING, error_message=None)
-    )
+    version.status = DocumentVersionStatus.PENDING
+    version.error_message = None
     return "pending"
 
 
@@ -283,28 +473,35 @@ async def assert_fence(
 
 async def cancel_tasks_for_version(
     db: AsyncSession, tenant_id: uuid.UUID, version_id: uuid.UUID
-) -> None:
-    """归档/删除版本时取消未完成任务。"""
+) -> int:
+    """取消某个版本下未完成的任务（例如文档已归档、Worker 提前退出）。
 
-    await db.execute(
-        update(KnowledgeIngestionTask)
-        .where(
-            KnowledgeIngestionTask.tenant_id == tenant_id,
-            KnowledgeIngestionTask.version_id == version_id,
-            KnowledgeIngestionTask.status.in_(
-                [
-                    IngestionTaskStatus.PENDING,
-                    IngestionTaskStatus.PROCESSING,
-                ]
-            ),
-        )
-        .values(
-            status=IngestionTaskStatus.CANCELLED,
-            lease_owner=None,
-            lease_expires_at=None,
-            updated_at=func.clock_timestamp(),
+    锁顺序：文档 → 版本 → 任务。版本与文档的归属关系不可变，因此先无锁读出
+    document_id，再按统一顺序加锁；这样即使单独调用也不会引入反向锁等待。
+    """
+
+    document_id = await db.scalar(
+        select(DocumentVersion.document_id).where(
+            DocumentVersion.tenant_id == tenant_id,
+            DocumentVersion.id == version_id,
         )
     )
+    if document_id is None:
+        return 0
+
+    document = await _lock_document(db, tenant_id, document_id)
+    if document is None:
+        return 0
+    if await _lock_version(db, tenant_id, version_id) is None:
+        return 0
+
+    tasks = await _lock_pending_tasks(
+        db, tenant_id=tenant_id, version_id=version_id
+    )
+    for task in tasks:
+        # 取消不重置 fencing_token：旧 Worker 仍持原令牌，但状态已不是 processing。
+        _cancel_task(task, reason="文档已归档，摄取任务取消。")
+    return len(tasks)
 
 
 async def cancel_tasks_for_document(
@@ -312,36 +509,27 @@ async def cancel_tasks_for_document(
 ) -> int:
     """归档文档时取消该文档全部未完成任务，并释放租约。
 
+    锁顺序：文档 → 版本（按 id 升序）→ 任务（按 id 升序）。调用方（归档）
+    通常已经持有文档行锁，这里的重复加锁是同事务内的重入，不会自锁。
+
     重要：这里 **不重置 fencing_token**。fencing_token 只在重新领取时递增，
     取消任务只改变状态与租约归属。旧 Worker 恢复执行后仍持有原令牌，
     但由于任务状态已不是 processing，最终写回会被
     `_write_chunks_and_switch` / `fail_task` 的「状态 + 令牌」双重校验拒绝，
     因此不可能借取消动作「洗白」旧 Worker 的写回权限。
-
-    调用方必须已经持有文档行锁（归档事务），保证取消与归档原子提交。
     """
 
-    result = await db.execute(
-        update(KnowledgeIngestionTask)
-        .where(
-            KnowledgeIngestionTask.tenant_id == tenant_id,
-            KnowledgeIngestionTask.document_id == document_id,
-            KnowledgeIngestionTask.status.in_(
-                [
-                    IngestionTaskStatus.PENDING,
-                    IngestionTaskStatus.PROCESSING,
-                ]
-            ),
-        )
-        .values(
-            status=IngestionTaskStatus.CANCELLED,
-            lease_owner=None,
-            lease_expires_at=None,
-            last_error="文档已归档，摄取任务取消。",
-            updated_at=func.clock_timestamp(),
-        )
+    document = await _lock_document(db, tenant_id, document_id)
+    if document is None:
+        return 0
+    # 先按 id 升序锁住该文档所有版本，避免与并发写回/失败收敛的加锁顺序冲突。
+    await _lock_versions_for_document(db, tenant_id, document_id)
+    tasks = await _lock_pending_tasks(
+        db, tenant_id=tenant_id, document_id=document_id
     )
-    return int(result.rowcount or 0)
+    for task in tasks:
+        _cancel_task(task, reason="文档已归档，摄取任务取消。")
+    return len(tasks)
 
 
 async def get_vector_column_dimension(db: AsyncSession) -> int | None:
