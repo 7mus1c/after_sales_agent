@@ -407,6 +407,151 @@ async def test_retry_and_archive_concurrently(
     assert document.active_version_id is None
 
 
+async def _claim_in_session(db):
+    """在指定 Session 中领取任务并提交，便于测试复用同一 Identity Map。"""
+
+    task = await knowledge_ingestion_service.claim_next_task(
+        db, lease_owner="stale-claim-worker", lease_seconds=60
+    )
+    await db.commit()
+    return task
+
+
+async def _fail_exhausted_in_session(db):
+    """在指定 Session 中执行收尾并提交。"""
+
+    await knowledge_ingestion_service.fail_exhausted_tasks(db)
+    await db.commit()
+
+
+@pytest.fixture
+def paused_document_lock(monkeypatch):
+    """在首次锁文档前暂停，用于确定性编排「候选已读、尚未加锁」的交错。
+
+    选择 `_lock_document` 作为切点：此时候选查询已经执行完，任务尚未加锁，
+    另一个独立事务可以在没有任何锁冲突的情况下改写任务状态并提交。
+    """
+
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    original = knowledge_ingestion_service._lock_document
+
+    async def paused(*args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(knowledge_ingestion_service, "_lock_document", paused)
+    return reached, release
+
+
+async def test_claim_refreshes_task_state_after_candidate_read(
+    test_tenant, test_agent, storage, paused_document_lock
+):
+    """候选读取后任务被其他事务取消，claim 不得按陈旧状态重新领取。
+
+    时序：
+    1. claim 读完候选（只读标量）后，在锁文档前暂停；
+    2. 第二个独立 Session 将任务置为 cancelled 并提交；
+    3. claim 恢复：锁文档 → 锁版本 → 锁任务（populate_existing）→ 看到最新状态；
+    4. 最终数据库状态必须是 cancelled，且 attempts / fencing_token 未被改写。
+    """
+
+    reached, release = paused_document_lock
+    document, version, task = await _upload(
+        test_tenant["id"], test_agent["id"], storage
+    )
+
+    async with TestSessionLocal() as claim_db:
+        # 关键前置：让 claim 所在 Session 的 Identity Map 里已存在该任务的旧实例，
+        # 这样只有锁内 populate_existing 刷新才能读到其他事务写入的最新状态。
+        stale = await claim_db.get(KnowledgeIngestionTask, task.id)
+        assert stale.status == IngestionTaskStatus.PENDING
+
+        claim_task = asyncio.create_task(_claim_in_session(claim_db))
+        await asyncio.wait_for(reached.wait(), timeout=5)
+
+        # 第二个独立 Session：取消任务并提交（模拟归档/人工取消），此刻任务行无锁。
+        async with TestSessionLocal.begin() as other_db:
+            locked = await other_db.get(KnowledgeIngestionTask, task.id)
+            locked.status = IngestionTaskStatus.CANCELLED
+            locked.lease_owner = None
+            locked.lease_expires_at = None
+            locked.last_error = "外部取消"
+
+        release.set()
+        claimed = await asyncio.wait_for(claim_task, timeout=CONCURRENCY_TIMEOUT)
+
+    assert claimed is None
+
+    async with TestSessionLocal() as db:
+        fresh_task = await db.get(KnowledgeIngestionTask, task.id)
+        fresh_document = await db.get(Document, document.id)
+
+    # 用最终数据库状态证明「旧状态没有被重新写回」。
+    assert fresh_task.status == IngestionTaskStatus.CANCELLED
+    assert fresh_task.attempts == 0
+    assert fresh_task.fencing_token == 0
+    assert fresh_task.lease_owner is None
+    assert fresh_task.lease_expires_at is None
+    assert fresh_document.status != DocumentStatus.PROCESSING
+
+
+async def test_fail_exhausted_refreshes_task_state_after_candidate_read(
+    test_tenant, test_agent, storage, paused_document_lock
+):
+    """候选读取后任务已完成，收尾逻辑不得再按旧状态把它改成 failed。
+
+    时序：
+    1. 任务 attempts 已到上限且为 pending，具备被收尾的条件；
+    2. fail_exhausted 读完候选后，在锁文档前暂停；
+    3. 第二个独立 Session 把任务置为 completed 并提交；
+    4. fail_exhausted 恢复后必须看到最新状态并跳过，版本/文档不得被标记失败。
+    """
+
+    reached, release = paused_document_lock
+    document, version, task = await _upload(
+        test_tenant["id"], test_agent["id"], storage
+    )
+
+    async with TestSessionLocal.begin() as db:
+        row = await db.get(KnowledgeIngestionTask, task.id)
+        row.attempts = row.max_attempts
+
+    async with TestSessionLocal() as converge_db:
+        # 预加载陈旧实例：Identity Map 中保留「attempts 已达上限且 pending」的快照。
+        stale = await converge_db.get(KnowledgeIngestionTask, task.id)
+        assert stale.status == IngestionTaskStatus.PENDING
+        assert stale.attempts == stale.max_attempts
+
+        converge_task = asyncio.create_task(
+            _fail_exhausted_in_session(converge_db)
+        )
+        await asyncio.wait_for(reached.wait(), timeout=5)
+
+        # 第二个独立 Session：任务已被别的流程完成并提交。
+        async with TestSessionLocal.begin() as other_db:
+            row = await other_db.get(KnowledgeIngestionTask, task.id)
+            row.status = IngestionTaskStatus.COMPLETED
+            row.lease_owner = None
+            row.lease_expires_at = None
+
+        release.set()
+        await asyncio.wait_for(converge_task, timeout=CONCURRENCY_TIMEOUT)
+
+    async with TestSessionLocal() as db:
+        fresh_task = await db.get(KnowledgeIngestionTask, task.id)
+        fresh_version = await db.get(DocumentVersion, version.id)
+        fresh_document = await db.get(Document, document.id)
+
+    # 已完成的任务不得被收敛成 failed，失败摘要也不得被写入。
+    assert fresh_task.status == IngestionTaskStatus.COMPLETED
+    assert fresh_task.last_error is None
+    assert fresh_version.status != DocumentVersionStatus.FAILED
+    assert fresh_document.status != DocumentStatus.FAILED
+
+
 async def test_claim_skips_locked_document_without_waiting(
     test_tenant, test_agent, storage
 ):

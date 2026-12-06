@@ -170,12 +170,24 @@ async def claim_next_task(
 
     文档/任务锁使用 SKIP LOCKED：被归档或写回占用的候选直接跳过，既不等待，
     也不阻塞其他 Worker 领取别的任务，从而保留多 Worker 并行与 SKIP LOCKED 语义。
+
+    Identity Map 注意：候选阶段只读取标量字段（id/tenant/document/version），
+    绝不提前把 Task ORM 对象放进 Session。否则后续 `SELECT ... FOR UPDATE`
+    会直接返回 Identity Map 里的陈旧实例，导致「另一个事务已取消任务，本事务
+    却按旧状态重新领取并把 processing 写回数据库」。最终的任务加锁查询统一带
+    `populate_existing=True`，强制用数据库最新行刷新对象后再做判断。
     """
 
     now = func.statement_timestamp()
-    candidate_ids = list(
-        await db.scalars(
-            select(KnowledgeIngestionTask.id)
+    # 候选只取标量字段：不构造 ORM 实体，避免提前污染 Identity Map。
+    candidate_rows = (
+        await db.execute(
+            select(
+                KnowledgeIngestionTask.id,
+                KnowledgeIngestionTask.tenant_id,
+                KnowledgeIngestionTask.document_id,
+                KnowledgeIngestionTask.version_id,
+            )
             .where(
                 KnowledgeIngestionTask.attempts
                 < KnowledgeIngestionTask.max_attempts,
@@ -196,28 +208,15 @@ async def claim_next_task(
             )
             .limit(CLAIM_CANDIDATE_LIMIT)
         )
-    )
-    if not candidate_ids:
+    ).all()
+    if not candidate_rows:
         return None
 
-    # 一次性读出候选，避免在加锁循环里反复查询；真正的判定仍以加锁后的行为准。
-    candidates = {
-        task.id: task
-        for task in await db.scalars(
-            select(KnowledgeIngestionTask).where(
-                KnowledgeIngestionTask.id.in_(candidate_ids)
-            )
-        )
-    }
     db_now = await db.scalar(select(now))
     if db_now is None:  # pragma: no cover - 数据库时间永远可读
         return None
 
-    for candidate_id in candidate_ids:
-        candidate = candidates.get(candidate_id)
-        if candidate is None:
-            continue
-
+    for candidate in candidate_rows:
         # 1. 锁文档（SKIP LOCKED）：被其他事务占用或已归档时跳过该候选。
         document = await _lock_document(
             db,
@@ -233,13 +232,21 @@ async def claim_next_task(
         if version is None:
             continue
 
-        # 3. 锁任务，并在锁内重新校验可领取条件（候选是之前读到的快照）。
+        # 3. 锁任务，并强制刷新为数据库最新状态后再复核。
+        #    populate_existing=True 是这里的关键：即使 Session 里已有同 id 的
+        #    Task 实例（例如同一 Session 之前读过），也必须用锁到的行覆盖它。
         task = await db.scalar(
             select(KnowledgeIngestionTask)
-            .where(KnowledgeIngestionTask.id == candidate_id)
+            .where(KnowledgeIngestionTask.id == candidate.id)
             .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         )
-        if task is None or task.attempts >= task.max_attempts:
+        if task is None:
+            continue
+        # 锁内重新校验全部可领取条件，不依赖候选阶段读到的任何状态。
+        if task.attempts >= task.max_attempts:
+            continue
+        if task.next_attempt_at is None:  # pragma: no cover - 列非空
             continue
         if task.status == IngestionTaskStatus.PENDING:
             if task.next_attempt_at > db_now:
@@ -285,11 +292,21 @@ async def fail_exhausted_tasks(db: AsyncSession) -> None:
 
     这里同样遵守 文档 → 版本 → 任务 的锁顺序：先只读选出候选，再逐个加锁收敛。
     文档/任务锁使用 SKIP LOCKED，避免与正在写回或归档的事务互相等待。
+
+    与 claim 一样，候选阶段只读标量字段，不提前 `db.get` 加载 Task 实体；
+    最终加锁查询使用 `populate_existing=True`，确保按数据库最新状态（可能已被
+    其他事务完成、取消或重新排队）决定是否收敛失败。
     """
 
-    candidate_ids = list(
-        await db.scalars(
-            select(KnowledgeIngestionTask.id)
+    # 候选只取标量字段，避免把陈旧 Task 实例放进 Identity Map。
+    candidate_rows = (
+        await db.execute(
+            select(
+                KnowledgeIngestionTask.id,
+                KnowledgeIngestionTask.tenant_id,
+                KnowledgeIngestionTask.document_id,
+                KnowledgeIngestionTask.version_id,
+            )
             .where(
                 KnowledgeIngestionTask.attempts
                 >= KnowledgeIngestionTask.max_attempts,
@@ -307,19 +324,15 @@ async def fail_exhausted_tasks(db: AsyncSession) -> None:
             .order_by(KnowledgeIngestionTask.id)
             .limit(EXHAUSTED_CANDIDATE_LIMIT)
         )
-    )
-    if not candidate_ids:
+    ).all()
+    if not candidate_rows:
         return
 
     db_now = await db.scalar(select(func.statement_timestamp()))
     if db_now is None:  # pragma: no cover - 数据库时间永远可读
         return
 
-    for candidate_id in candidate_ids:
-        candidate = await db.get(KnowledgeIngestionTask, candidate_id)
-        if candidate is None:
-            continue
-
+    for candidate in candidate_rows:
         document = await _lock_document(
             db,
             candidate.tenant_id,
@@ -334,12 +347,16 @@ async def fail_exhausted_tasks(db: AsyncSession) -> None:
         if version is None:
             continue
 
+        # 强制刷新：候选阶段读到的 attempts/status 不能作为收敛依据。
         task = await db.scalar(
             select(KnowledgeIngestionTask)
-            .where(KnowledgeIngestionTask.id == candidate_id)
+            .where(KnowledgeIngestionTask.id == candidate.id)
             .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         )
-        if task is None or task.attempts < task.max_attempts:
+        if task is None:
+            continue
+        if task.attempts < task.max_attempts:
             continue
         if task.status == IngestionTaskStatus.PROCESSING:
             # 锁内复核租约：仍被其他 Worker 有效持有时不抢占。
