@@ -12,6 +12,7 @@ from app.agents.ticket_agent.nodes.error_node import error_node
 from app.agents.ticket_agent.prompts import SYSTEM_PROMPT
 from app.agents.ticket_agent.state import TicketAgentState
 from app.agents.ticket_agent.tools import ALL_TOOLS
+from app.agents.ticket_agent.tool_call_binding import bind_tool_call_id
 
 
 def route_after_agent(state: TicketAgentState):
@@ -55,7 +56,9 @@ def build_ticket_agent_graph(model, checkpointer=None):
 
     # 注册节点
     graph.add_node("agent", agent_node)
-    graph.add_node("tools", ToolNode(ALL_TOOLS))
+    graph.add_node(
+        "tools", ToolNode(ALL_TOOLS, awrap_tool_call=bind_tool_call_id)
+    )
     graph.add_node("complete", complete_node)
     graph.add_node("error", error_node)
 

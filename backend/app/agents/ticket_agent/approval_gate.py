@@ -40,6 +40,10 @@ HIGH_RISK_TOOLS = frozenset(
 
 Action = Callable[[AsyncSession, dict, bool], Awaitable[ActionResult]]
 
+# 等待事件流登记当前 tool_call_id 对应 tool_id 的上限。
+# 事件流在同一事件循环内消费，正常会在毫秒级完成；超时只是安全兜底。
+TOOL_CALL_BIND_TIMEOUT_SECONDS = 1.0
+
 REJECTION_MESSAGES = {
     ApprovalStatus.REJECTED: "审批未通过，工具未执行。",
     ApprovalStatus.EXPIRED: "审批已过期，工具未执行。",
@@ -120,9 +124,16 @@ async def run_side_effect_tool(
     arguments_snapshot = _json_safe(arguments)
     snapshot_payload = _json_safe(business_snapshot) if business_snapshot else None
 
-    # 工具终态事件要写进 ToolExecution 的同一个事务：tool_id 由事件流在
-    # on_tool_start 时登记，这里按工具名取用；缺失时退化为事件流补偿写入。
-    claimed_tool_id = context.claim_tool_run(tool_name)
+    # 工具终态事件要写进 ToolExecution 的同一个事务。事件流已按
+    # metadata.tool_call_id 精确登记了本次调用的 tool_id，这里用同一个
+    # tool_call_id 取用；事件流未启动（同步聊天 / 直接调用）时退化为
+    # 直接读取，缺失则交由事件流补偿写入。
+    if context.event_stream_active:
+        claimed_tool_id = await context.wait_tool_call(
+            tool_call_id, TOOL_CALL_BIND_TIMEOUT_SECONDS
+        )
+    else:
+        claimed_tool_id = context.claim_tool_call(tool_call_id)
     tool_event = (
         tool_execution_service.ToolEvent(
             run_id=run_id,

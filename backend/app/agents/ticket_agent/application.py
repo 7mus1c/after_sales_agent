@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.state import TicketAgentState
+from app.agents.ticket_agent.tool_call_binding import TOOL_CALL_ID_METADATA_KEY
 from app.agents.ticket_agent.tools import ALL_TOOLS
 from app.models.run_event import RunEvent, RunEventType
 from app.services import run_event_service
@@ -328,6 +329,9 @@ async def run_ticket_agent(
             )
         # 给 LangSmith Trace 附上业务 Run ID，方便从任务记录找到模型和工具调用。
         config["metadata"] = {"agent_run_id": str(run_id)}
+        # 事件流会对 on_tool_start 登记 tool_call_id → tool_id；
+        # 工具事务可以等待该登记，确保并发调用各取各的 tool_id。
+        context.event_stream_active = True
 
     if run_id is None:
         # 普通同步聊天：保持原有行为，不采集 Step 事件。
@@ -419,8 +423,14 @@ async def run_ticket_agent(
                 if kind == "on_tool_start":
                     if tool_id in active_tools:
                         raise ToolLifecycleError(f"Tool {tool_id} 重复开始。")
-                    # 工具事务内需要 tool_id 写入终态事件；先登记再持久化。
-                    context.register_tool_run(tool_name, tool_id)
+                    # Tool 事件与工具事务通过单次调用的 tool_call_id 关联：
+                    # ToolNode 已把 tool_call_id 注入到该调用的 config.metadata，
+                    # 并发调用各持一份，不会串线。
+                    tool_call_id = (event.get("metadata") or {}).get(
+                        TOOL_CALL_ID_METADATA_KEY
+                    )
+                    if isinstance(tool_call_id, str) and tool_call_id:
+                        context.register_tool_call(tool_call_id, tool_id)
                     await persist_tool(tool_id, tool_name, RunEventType.TOOL_STARTED)
                     # 开始事件持久化成功后才登记为活动 Tool。
                     active_tools[tool_id] = tool_name

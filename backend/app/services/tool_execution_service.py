@@ -151,6 +151,13 @@ async def execute_once(
         if not await recovery_task_service.assert_fence(db, *fence):
             raise StaleRecoveryLease("恢复任务租约已失效，拒绝写回业务结果。")
 
+    if tool_event is not None:
+        # 先锁 AgentRun，再锁 ToolExecution 与业务行，保证并发工具事务
+        # 与事件流写入使用一致的加锁顺序，避免死锁。
+        await run_event_service.lock_writable_run(
+            db, tool_event.run_id, tool_event.attempt
+        )
+
     row = await db.scalar(
         select(ToolExecution)
         .where(

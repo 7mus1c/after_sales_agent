@@ -38,21 +38,52 @@ class TicketAgentContext:
     # 记录详情或写入工具实际触及的工单，只有唯一 ID 时才写入 Run。
     ticket_ids: set[UUID] = field(default_factory=set, init=False, repr=False)
 
-    # LangGraph 工具运行的 run_id 队列（按工具名 FIFO）。
-    # on_tool_start 时登记，工具事务内取用，用于把 ToolExecution 的终态
-    # 事件与 Tool 生命周期事件写成同一个逻辑事件。
-    tool_run_ids: dict[str, list[UUID]] = field(
+    # 单次 Tool 调用身份映射：tool_call_id → LangGraph tool run_id。
+    # 由事件流在 on_tool_start 时按 metadata.tool_call_id 精确登记，
+    # 工具事务内按自己的 tool_call_id 取用，不依赖工具名或调用顺序。
+    # 该状态挂在每次 Run 独立的 Context 上，不跨 Run / attempt 共享。
+    tool_run_ids: dict[str, UUID] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # 事件流是否正在消费本 Run：只有此时才需要等待 on_tool_start 登记。
+    event_stream_active: bool = field(default=False, init=False, repr=False)
+    _tool_call_ready: dict[str, asyncio.Event] = field(
         default_factory=dict, init=False, repr=False
     )
 
-    def register_tool_run(self, tool_name: str, tool_id: UUID) -> None:
-        self.tool_run_ids.setdefault(tool_name, []).append(tool_id)
+    def register_tool_call(self, tool_call_id: str, tool_id: UUID) -> None:
+        self.tool_run_ids[tool_call_id] = tool_id
+        ready = self._tool_call_ready.get(tool_call_id)
+        if ready is not None:
+            ready.set()
 
-    def claim_tool_run(self, tool_name: str) -> UUID | None:
-        pending = self.tool_run_ids.get(tool_name)
-        if not pending:
+    def claim_tool_call(self, tool_call_id: str | None) -> UUID | None:
+        if not tool_call_id:
             return None
-        return pending.pop(0)
+        return self.tool_run_ids.get(tool_call_id)
+
+    async def wait_tool_call(
+        self, tool_call_id: str | None, timeout: float
+    ) -> UUID | None:
+        """等待事件流按 tool_call_id 登记本次调用的 tool_id。
+
+        并发调用各自等待自己的 tool_call_id，不会因为执行顺序不同而错配；
+        超时返回 None，工具事务退化为不写终态事件（事件流仍会补偿写入）。
+        """
+
+        if not tool_call_id:
+            return None
+        tool_id = self.tool_run_ids.get(tool_call_id)
+        if tool_id is not None:
+            return tool_id
+        ready = self._tool_call_ready.setdefault(tool_call_id, asyncio.Event())
+        try:
+            await asyncio.wait_for(ready.wait(), timeout)
+        except TimeoutError:
+            return None
+        finally:
+            self._tool_call_ready.pop(tool_call_id, None)
+        return self.tool_run_ids.get(tool_call_id)
 
     # 防止多个工具并发使用同一个请求级 AsyncSession。
     db_lock: asyncio.Lock = field(

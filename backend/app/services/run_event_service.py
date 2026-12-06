@@ -245,6 +245,16 @@ async def _lock_writable_run(
     return run
 
 
+async def lock_writable_run(db, run_id, attempt):
+    """业务事务内写事件前先锁定 AgentRun，统一锁顺序避免并发死锁。
+
+    有副作用工具的事务会先拿 AgentRun 行锁，再锁 ToolExecution / 业务行；
+    事件流的独立事件事务同样只锁 AgentRun，因此不会形成环。
+    """
+
+    return await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES)
+
+
 async def record_step_event(
     db: AsyncSession,
     run_id: UUID,
