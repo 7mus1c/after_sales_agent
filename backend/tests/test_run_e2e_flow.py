@@ -55,20 +55,24 @@ async def _detail(client, token, run_id):
 
 
 def _two_tool_call_message():
-    """一次 agent 决策并发调用两个业务工具：创建工单（业务成功）+ 查询不存在工单（业务失败）。"""
+    """一次 agent 决策并发调用两个只读工具：查询不存在工单（业务失败）+ 列表查询（成功）。
+
+    这里刻意使用只读工具，保持第十章的 Step/Tool 事件链路回归；
+    高风险写工具的审批暂停链路由第十一章测试覆盖。
+    """
 
     return AIMessage(
         content="",
         tool_calls=[
             {
-                "id": "e2e-create",
-                "name": "create_ticket_tool",
-                "args": {"title": "联调测试工单", "description": "合成测试输入"},
-            },
-            {
                 "id": "e2e-missing",
                 "name": "get_ticket_tool",
                 "args": {"ticket_id": str(uuid4())},
+            },
+            {
+                "id": "e2e-list",
+                "name": "list_tickets_tool",
+                "args": {},
             },
         ],
     )
@@ -149,7 +153,8 @@ async def test_run_creation_to_terminal_state_with_full_event_chain(client, test
     assert detail["status"] == "completed"
     assert detail["attempt"] == 1
     assert detail["result"] == "工单已创建，另一条查询失败。"
-    assert detail["ticket_id"] is not None
+    # 只读工具不会创建工单，因此没有 ticket_id。
+    assert detail["ticket_id"] is None
 
     events = await _events(run_id)
 
@@ -225,8 +230,8 @@ async def test_run_creation_to_terminal_state_with_full_event_chain(client, test
         RunEventType.TOOL_COMPLETED,
     ]
     assert {event.tool_name for event in tool_events} == {
-        "create_ticket_tool",
         "get_ticket_tool",
+        "list_tickets_tool",
     }
     started_ids = {
         event.tool_id

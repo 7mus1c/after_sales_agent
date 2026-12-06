@@ -8,11 +8,27 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent_run import AgentRun, AgentRunStatus
-from app.services.run_event_service import record_status_event
+from app.models.approval import Approval, ApprovalDecision, ApprovalStatus
+from app.models.recovery_task import RecoveryTask, RecoveryTaskStatus
+from app.models.run_event import RunEventType
+from app.services import recovery_task_service
+from app.services.run_event_service import record_approval_event, record_status_event
 
 RUN_PERMISSION = "ticket:read"
 MAX_ATTEMPTS = 3
 TIMEOUT_ERROR = "Agent Run 执行超时。"
+APPROVAL_TIMEOUT_ERROR = "审批超时，Agent Run 已终止。"
+
+
+def langgraph_thread_id(run: AgentRun) -> str:
+    """返回本次尝试使用的 Checkpoint 线程 ID。
+
+    基础 thread_id 在每个 Run 创建时由数据库生成；拼接 attempt 后，
+    同一次尝试的审批恢复始终回到原线程，而重试产生的新尝试不会读到旧
+    Checkpoint 的中间状态。
+    """
+
+    return f"{run.thread_id}-a{run.attempt}"
 
 
 class RunConflict(ValueError):
@@ -115,14 +131,58 @@ async def cancel_run(
     )
     if run is None or run.status == AgentRunStatus.CANCELLED:
         return run
-    if run.status not in (AgentRunStatus.QUEUED, AgentRunStatus.RUNNING):
-        raise RunConflict("只有排队中或执行中的 Run 可以取消。")
+    if run.status not in (
+        AgentRunStatus.QUEUED,
+        AgentRunStatus.RUNNING,
+        AgentRunStatus.WAITING_APPROVAL,
+    ):
+        raise RunConflict("只有排队中、执行中或等待审批的 Run 可以取消。")
 
-    # 记录取消时间，更新状态为已取消。
-    # 并清除截止时间，因为取消后没有截止时间了。
-    finished_at = await db.scalar(select(func.clock_timestamp()))
+    # 审批等待期间取消：同一事务内把未完成审批与恢复任务一起收尾。
+    # 锁顺序与审批服务保持一致：先 Run，再 Approval / RecoveryTask。
+    now = await db.scalar(select(func.clock_timestamp()))
+    approvals = (
+        await db.scalars(
+            select(Approval)
+            .where(
+                Approval.run_id == run.id,
+                Approval.tenant_id == tenant_id,
+                Approval.status == ApprovalStatus.PENDING,
+            )
+            .with_for_update()
+        )
+    ).all()
+    for approval in approvals:
+        approval.status = ApprovalStatus.CANCELLED
+        approval.decision = ApprovalDecision.CANCELLED
+        approval.decided_at = now
+        await record_approval_event(
+            db,
+            run.id,
+            event_type=RunEventType.APPROVAL_CANCELLED,
+            attempt=approval.attempt,
+            approval_id=approval.id,
+        )
+
+    await db.execute(
+        update(RecoveryTask)
+        .where(
+            RecoveryTask.run_id == run.id,
+            RecoveryTask.status.in_(
+                [RecoveryTaskStatus.PENDING, RecoveryTaskStatus.RUNNING]
+            ),
+        )
+        .values(
+            status=RecoveryTaskStatus.CANCELLED,
+            lease_owner=None,
+            lease_expires_at=None,
+            updated_at=func.clock_timestamp(),
+        )
+    )
+
+    # 记录取消时间，更新状态为已取消，并清除截止时间。
     run.status = AgentRunStatus.CANCELLED
-    run.finished_at = finished_at
+    run.finished_at = now
     run.deadline_at = None
     await record_status_event(
         db, run.id, status=AgentRunStatus.CANCELLED, attempt=run.attempt
@@ -215,17 +275,26 @@ async def is_running(db: AsyncSession, run: AgentRun) -> bool:
 
 
 async def complete_run(
-    db: AsyncSession, run: AgentRun, *, result: str, ticket_id: UUID | None
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    result: str,
+    ticket_id: UUID | None,
+    allowed_status: AgentRunStatus = AgentRunStatus.RUNNING,
 ) -> bool:
     """写入成功结果并返回是否更新到目标行，事务由调用方提交。
 
-    只有同一个尝试仍在执行且未超时时才能完成。调用方可以在同一事务里
-    提交工单写入与 Run 结果。返回 False 时，调用方应回滚本次工单写入。
+    只有同一个尝试仍在执行（或仍在等待审批的恢复执行）时才能完成。
+    返回 False 时调用方应放弃本次写回。
     """
 
     completed_id = await db.scalar(
         update(AgentRun)
-        .where(*_running_attempt(run), AgentRun.deadline_at > func.clock_timestamp())
+        .where(
+            AgentRun.id == run.id,
+            AgentRun.status == allowed_status,
+            AgentRun.attempt == run.attempt,
+        )
         .values(
             status=AgentRunStatus.COMPLETED,
             result=result,
@@ -243,6 +312,61 @@ async def complete_run(
     return completed_id is not None
 
 
+async def pause_run(db: AsyncSession, run: AgentRun) -> bool:
+    """把正在执行的 Run 标记为等待审批，事务由调用方提交。
+
+    清除截止时间、保留 attempt 与 thread_id：清理 deadline 后 Worker 不再
+    占用执行资源，审批超时由独立的过期扫描处理。已经是 WAITING_APPROVAL
+    的同一尝试直接返回 True，不重复写状态事件。
+    """
+
+    if run.status == AgentRunStatus.WAITING_APPROVAL:
+        current_attempt = await db.scalar(
+            select(AgentRun.attempt).where(
+                AgentRun.id == run.id,
+                AgentRun.status == AgentRunStatus.WAITING_APPROVAL,
+            )
+        )
+        return current_attempt == run.attempt
+
+    # 暂停前审批已经被过期/撤销时，没有可等待的审批单：
+    # 直接把 Run 判为失败，避免永久停在 waiting_approval。
+    pending_approvals = await db.scalar(
+        select(func.count())
+        .select_from(Approval)
+        .where(
+            Approval.run_id == run.id,
+            Approval.attempt == run.attempt,
+            Approval.status == ApprovalStatus.PENDING,
+        )
+    )
+    if pending_approvals == 0:
+        await fail_run(db, run, APPROVAL_TIMEOUT_ERROR)
+        return True
+
+    updated_id = await db.scalar(
+        update(AgentRun)
+        .where(
+            AgentRun.id == run.id,
+            AgentRun.status == AgentRunStatus.RUNNING,
+            AgentRun.attempt == run.attempt,
+        )
+        .values(
+            status=AgentRunStatus.WAITING_APPROVAL,
+            deadline_at=None,
+            finished_at=None,
+        )
+        .returning(AgentRun.id)
+    )
+    if updated_id is None:
+        return False
+
+    await record_status_event(
+        db, run.id, status=AgentRunStatus.WAITING_APPROVAL, attempt=run.attempt
+    )
+    return True
+
+
 def _failed_values(error: str) -> dict:
     """生成失败终态所需字段，供执行异常和超时扫描共用。"""
 
@@ -254,12 +378,22 @@ def _failed_values(error: str) -> dict:
     }
 
 
-async def fail_run(db: AsyncSession, run: AgentRun, error: str) -> bool:
+async def fail_run(
+    db: AsyncSession,
+    run: AgentRun,
+    error: str,
+    *,
+    allowed_status: AgentRunStatus = AgentRunStatus.RUNNING,
+) -> bool:
     """记录当前尝试的失败原因，返回是否更新成功，由调用方提交事务。"""
 
     failed_id = await db.scalar(
         update(AgentRun)
-        .where(*_running_attempt(run))
+        .where(
+            AgentRun.id == run.id,
+            AgentRun.status == allowed_status,
+            AgentRun.attempt == run.attempt,
+        )
         .values(**_failed_values(error))
         .returning(AgentRun.id)
     )
@@ -290,6 +424,33 @@ async def expire_runs(db: AsyncSession) -> None:
     ).all()
     for run_id, attempt in expired:
         # 行已被上面的 SELECT FOR UPDATE 锁住，RETURNING 再确认一次更新生效。
+        # 先取消该尝试遗留的待审批单（此时 Run 仍是 RUNNING，可以写审批事件），
+        # 再标记 Run 失败，避免留下永远无人处理的待办。
+        now = await db.scalar(select(func.clock_timestamp()))
+        pending = (
+            await db.scalars(
+                select(Approval)
+                .where(
+                    Approval.run_id == run_id,
+                    Approval.attempt == attempt,
+                    Approval.status == ApprovalStatus.PENDING,
+                )
+                .with_for_update()
+            )
+        ).all()
+        for approval in pending:
+            approval.status = ApprovalStatus.CANCELLED
+            approval.decision = ApprovalDecision.CANCELLED
+            approval.decided_at = now
+            await record_approval_event(
+                db,
+                run_id,
+                event_type=RunEventType.APPROVAL_CANCELLED,
+                attempt=attempt,
+                approval_id=approval.id,
+            )
+        await recovery_task_service.cancel_tasks_for_run(db, run_id)
+
         updated_id = await db.scalar(
             update(AgentRun)
             .where(AgentRun.id == run_id)

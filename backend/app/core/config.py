@@ -25,6 +25,16 @@ class Settings(BaseSettings):
 
     AGENT_RUN_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
 
+    # 人工审批的默认过期时间（秒）。
+    AGENT_APPROVAL_TIMEOUT_SECONDS: int = Field(default=3600, gt=0)
+
+    # 恢复任务的租约时长（秒）与最大恢复次数。
+    AGENT_RECOVERY_LEASE_SECONDS: int = Field(default=60, gt=0)
+    AGENT_RECOVERY_MAX_ATTEMPTS: int = Field(default=3, gt=0)
+
+    # 高风险工具执行前的人工审批开关。
+    AGENT_APPROVAL_ENABLED: bool = True
+
     model_config = SettingsConfigDict(
         # 从项目根目录的 .env 文件读取配置
         env_file="../.env",

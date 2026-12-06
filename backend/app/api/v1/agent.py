@@ -1,6 +1,6 @@
 import re
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.agents.ticket_agent.application import extract_agent_response, run_ticket_agent
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
@@ -53,10 +53,12 @@ async def chat_agent(
     )
 
     # 3.  执行 Agent
+    # 同步聊天没有 Run 记录，用一次性线程 ID 隔离 Checkpoint，避免串状态。
     result = await run_ticket_agent(
         graph=graph,
         message=data.message,
         context=context,
+        thread_id=f"chat-{uuid4()}",
     )
 
     # 4. 提取最终回答

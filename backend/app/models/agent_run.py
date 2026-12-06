@@ -23,6 +23,8 @@ class AgentRunStatus(StrEnum):
 
     QUEUED = "queued"
     RUNNING = "running"
+    # 等待人工审批：不是终态，不占用 Worker，也不保留执行截止时间。
+    WAITING_APPROVAL = "waiting_approval"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -47,12 +49,25 @@ class AgentRun(Base):
         String(128), comment="客户端提交的可选幂等键，用于识别同一用户的重复请求"
     )
     status: Mapped[str] = mapped_column(
-        String(20),
+        String(30),
         server_default="queued",
-        comment="任务状态，可选值为 queued、running、completed、failed、cancelled",
+        comment=(
+            "任务状态，可选值为 queued、running、waiting_approval、"
+            "completed、failed、cancelled"
+        ),
     )
     attempt: Mapped[int] = mapped_column(
         server_default=text("0"), comment="执行尝试编号，首次排队为 0，每次领取加一"
+    )
+    thread_id: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+        unique=True,
+        server_default=text("('run-' || gen_random_uuid())"),
+        comment=(
+            "LangGraph Checkpoint 使用的稳定线程 ID，由服务端生成；"
+            "实际执行线程在 Run ID 基础上拼接 attempt"
+        ),
     )
     ticket_id: Mapped[UUID | None] = mapped_column(
         comment="执行成功时确认的唯一关联工单 ID，无法确定时为空"
@@ -79,9 +94,9 @@ class AgentRun(Base):
             ["users.tenant_id", "users.id"],
             name="fk_agent_runs_user_tenant",
         ),
-        # 状态只能是 queued、running、completed、failed、cancelled。
+        # 状态只能是枚举里的取值。
         CheckConstraint(
-            "status IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+            f"status IN ({', '.join(repr(member.value) for member in AgentRunStatus)})",
             name="ck_agent_runs_status",
         ),
         # 同一租户下同一用户同一幂等键只能提交一次请求。

@@ -7,6 +7,8 @@ from uuid import UUID
 
 from langchain_core.messages import AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphBubbleUp
+from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
@@ -274,6 +276,9 @@ async def run_ticket_agent(
     run_id: UUID | None = None,
     attempt: int | None = None,
     event_session_factory: EventSessionFactory | None = None,
+    thread_id: str | None = None,
+    resume: dict | None = None,
+    continue_from_checkpoint: bool = False,
 ) -> TicketAgentState:
     """用调用方提供的数据库会话和用户身份执行一次工单 Agent 图。
 
@@ -284,6 +289,8 @@ async def run_ticket_agent(
       用 graph.astream_events(version="v2") 采集业务节点 Step 事件，
       每条事件用独立短事务写入 run_events 表；
       函数最终返回根 Graph 的完整 TicketAgentState。
+    - resume 不为 None：审批恢复，用 Command(resume=...) 从原 thread_id
+      继续执行，不重新创建 Run。
     """
 
     initial_state: TicketAgentState = {
@@ -297,6 +304,9 @@ async def run_ticket_agent(
     }
 
     config: RunnableConfig = {"recursion_limit": 20}
+    if thread_id is not None:
+        # Checkpoint 线程由 Worker 按 Run + attempt 生成，不接受用户输入。
+        config["configurable"] = {"thread_id": thread_id}
     if run_id is not None:
         if event_session_factory is None or attempt is None:
             raise ValueError(
@@ -312,6 +322,15 @@ async def run_ticket_agent(
             context=context,
             config=config,
         )
+
+    # 恢复执行使用 Command，从 checkpoint 里的中断位置继续；
+    # continue_from_checkpoint 用于上次恢复在后续节点失败后的重试（输入为 None）。
+    if resume is not None:
+        graph_input = Command(resume=resume)
+    elif continue_from_checkpoint:
+        graph_input = None
+    else:
+        graph_input = initial_state
 
     # 一次节点执行的生命周期：step_id（LangGraph run_id）→ 节点名。
     # 同一个节点重复执行时每次 run_id 独立，不得用节点名称作为唯一标识。
@@ -362,7 +381,7 @@ async def run_ticket_agent(
 
     try:
         async for event in graph.astream_events(
-            initial_state,
+            graph_input,
             version="v2",
             context=context,
             config=config,
@@ -416,11 +435,14 @@ async def run_ticket_agent(
                         success=success,
                     )
                 else:
-                    # on_tool_error：必须立即记录，随后 astream_events 迭代会
-                    # 直接抛出原始异常；错误内容只保留安全的类型名。
-                    error_type = _safe_tool_error_type(
-                        (event.get("data") or {}).get("error")
-                    )
+                    # on_tool_error：审批 interrupt 不是工具失败，不能写成
+                    # TOOL_FAILED；其余真实异常立即记录，随后 astream_events
+                    # 迭代会直接抛出原始异常；错误内容只保留安全的类型名。
+                    raw_error = (event.get("data") or {}).get("error")
+                    if isinstance(raw_error, GraphBubbleUp):
+                        active_tools.pop(tool_id)
+                        continue
+                    error_type = _safe_tool_error_type(raw_error)
                     await persist_tool(
                         tool_id,
                         tool_name,
@@ -460,6 +482,10 @@ async def run_ticket_agent(
         # Tool 同理：不伪造终结事件，只清理活动记录并留下诊断日志。
         _log_incomplete_tools(run_id, active_tools)
         raise
+    except GraphBubbleUp:
+        # 审批 interrupt 也可能以 GraphBubbleUp 的形式冒出事件流：
+        # 它不是执行失败，下面统一用 Checkpoint 状态判断是否暂停。
+        pass
     except Exception:
         # 真正的节点异常：langgraph 1.2.24 不会发出 on_chain_error，
         # 在这里为所有未终结 Step 补写 STEP_FAILED（安全错误信息），
@@ -482,6 +508,27 @@ async def run_ticket_agent(
 
     # 事件流正常结束但仍有活动 Tool：只记录诊断信息，不伪造 TOOL_FAILED。
     _log_incomplete_tools(run_id, active_tools)
+
+    # 审批暂停：interrupt 不会作为异常抛出，也不是业务失败。
+    # 以 Checkpoint 状态为准判断，避免把暂停误判为执行失败。
+    snapshot = None
+    if thread_id is not None and getattr(graph, "checkpointer", None) is not None:
+        snapshot = await graph.aget_state(config)
+
+    if snapshot is not None and snapshot.interrupts:
+        if active_steps:
+            logger.info(
+                "审批暂停，仍有未终结 Step（等待恢复）：run_id=%s steps=%s",
+                run_id,
+                ", ".join(
+                    f"{name}({step_id})" for step_id, name in active_steps.items()
+                ),
+            )
+        output = root_output or snapshot.values or {}
+        output = dict(output)
+        # 与 graph.ainvoke 的暂停结果保持一致，Worker 据此写入 WAITING_APPROVAL。
+        output["__interrupt__"] = snapshot.interrupts
+        return output
 
     if active_steps:
         remaining = ", ".join(

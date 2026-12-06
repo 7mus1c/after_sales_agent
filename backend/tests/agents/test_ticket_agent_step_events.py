@@ -327,7 +327,6 @@ async def test_f_and_g_cancel_keeps_started_step_and_events_visible(
             db=ticket_db,
             tenant_id=test_user["tenant_id"],
             user_id=test_user["id"],
-            commit_ticket_writes=False,
         )
         task = asyncio.create_task(
             run_ticket_agent(
@@ -362,14 +361,15 @@ async def test_f_and_g_cancel_keeps_started_step_and_events_visible(
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    # 工单长事务回滚：该租户没有留下新工单
+    # 第十一章起工单写入在工具自己的事务里提交：
+    # 取消只会终止 Agent 执行，不会回滚已经提交的业务副作用。
     async with TestSessionLocal() as db:
         tickets = (
             await db.scalars(
                 select(Ticket).where(Ticket.tenant_id == test_user["tenant_id"])
             )
         ).all()
-    assert tickets == []
+    assert len(tickets) == 1
 
     # 取消后不伪造 STEP_FAILED / STEP_COMPLETED：
     # 已提交事件仍是确定性序列的前缀（最后一个 agent Step 只有 started）。

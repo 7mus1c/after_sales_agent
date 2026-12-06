@@ -26,6 +26,19 @@ _TOOL_EVENT_TYPES = frozenset({
     RunEventType.TOOL_FAILED,
 })
 
+_APPROVAL_EVENT_TYPES = frozenset({
+    RunEventType.APPROVAL_REQUESTED,
+    RunEventType.APPROVAL_RESOLVED,
+    RunEventType.APPROVAL_EXPIRED,
+    RunEventType.APPROVAL_CANCELLED,
+})
+
+# Step / Tool 事件在正常执行（RUNNING）和审批恢复（WAITING_APPROVAL）期间都允许写入。
+EXECUTING_STATUSES = frozenset({
+    AgentRunStatus.RUNNING,
+    AgentRunStatus.WAITING_APPROVAL,
+})
+
 
 def _validate_event_structure(
     event_type: RunEventType,
@@ -37,6 +50,7 @@ def _validate_event_structure(
     success: bool | None = None,
     error_type: str | None = None,
     error: str | None = None,
+    approval_id: UUID | None = None,
 ) -> None:
     """Python 层事件结构校验；数据库 CHECK 约束是第二层保护。"""
 
@@ -54,6 +68,8 @@ def _validate_event_structure(
             raise ValueError("status_changed 事件不能携带 tool_id/tool_name。")
         if success is not None or error_type is not None:
             raise ValueError("status_changed 事件不能携带 success/error_type。")
+        if approval_id is not None:
+            raise ValueError("status_changed 事件不能携带 approval_id。")
         return
 
     if event_type in _STEP_EVENT_TYPES:
@@ -65,6 +81,8 @@ def _validate_event_structure(
             raise ValueError("Step 事件不能携带 tool_id/tool_name。")
         if success is not None or error_type is not None:
             raise ValueError("Step 事件不能携带 success/error_type。")
+        if approval_id is not None:
+            raise ValueError("Step 事件不能携带 approval_id。")
         return
 
     if event_type in _TOOL_EVENT_TYPES:
@@ -74,6 +92,8 @@ def _validate_event_structure(
             raise ValueError("Tool 事件不能携带 step_id/step_name。")
         if tool_id is None or not tool_name:
             raise ValueError("Tool 事件必须携带 tool_id 和 tool_name。")
+        if approval_id is not None:
+            raise ValueError("Tool 事件不能携带 approval_id。")
         if event_type == RunEventType.TOOL_STARTED:
             if success is not None or error_type is not None or error is not None:
                 raise ValueError("tool_started 事件不能携带 success/error_type/error。")
@@ -85,6 +105,19 @@ def _validate_event_structure(
         # tool_failed：success 必须为空，error_type/error 可选。
         if success is not None:
             raise ValueError("tool_failed 事件不能携带 success。")
+        return
+
+    if event_type in _APPROVAL_EVENT_TYPES:
+        if approval_id is None:
+            raise ValueError("审批事件必须携带 approval_id。")
+        if status is not None:
+            raise ValueError("审批事件不能携带 status。")
+        if step_id is not None or step_name is not None:
+            raise ValueError("审批事件不能携带 step_id/step_name。")
+        if tool_id is not None or tool_name is not None:
+            raise ValueError("审批事件不能携带 tool_id/tool_name。")
+        if success is not None or error_type is not None or error is not None:
+            raise ValueError("审批事件不能携带 success/error_type/error。")
         return
 
     raise ValueError(f"未知的事件类型：{event_type}")
@@ -104,6 +137,7 @@ async def record_event(
     tool_name: str | None = None,
     success: bool | None = None,
     error_type: str | None = None,
+    approval_id: UUID | None = None,
 ) -> RunEvent:
     """统一事件写入入口。
 
@@ -123,6 +157,7 @@ async def record_event(
         success,
         error_type,
         error,
+        approval_id,
     )
 
     last_seq = await db.scalar(
@@ -141,6 +176,7 @@ async def record_event(
         tool_name=tool_name,
         success=success,
         error_type=error_type,
+        approval_id=approval_id,
     )
     db.add(event)
     # 立即执行 INSERT 但不提交：约束错误在这里暴露，事件与业务变更同进同退。
@@ -172,7 +208,12 @@ async def record_status_event(
     )
 
 
-async def _lock_writable_run(db: AsyncSession, run_id: UUID, attempt: int):
+async def _lock_writable_run(
+    db: AsyncSession,
+    run_id: UUID,
+    attempt: int,
+    allowed_statuses: frozenset[str] = frozenset({AgentRunStatus.RUNNING}),
+):
     """锁住 AgentRun 父行并校验本次写入是否仍然有效。
 
     锁顺序：先对 AgentRun 执行 SELECT FOR UPDATE（与取消、重试的写回
@@ -183,7 +224,7 @@ async def _lock_writable_run(db: AsyncSession, run_id: UUID, attempt: int):
     普通查询不会刷新它，会读到过期的 RUNNING 状态导致过期写入。
     一次 FOR UPDATE 查询同时完成加锁与强制刷新。
 
-    - Run 不存在或不在 RUNNING 状态（已取消/已完成等）→ 返回 None；
+    - Run 不存在、不在 allowed_statuses 中（已取消/已完成等）→ 返回 None；
     - attempt 与 Run 当前尝试不匹配（旧 Worker 的过期写入）→ 返回 None；
     - 校验通过时返回已加锁的 Run。
     """
@@ -196,7 +237,7 @@ async def _lock_writable_run(db: AsyncSession, run_id: UUID, attempt: int):
     )
     if run is None:
         return None
-    if run.status != AgentRunStatus.RUNNING:
+    if run.status not in allowed_statuses:
         return None
     if run.attempt != attempt:
         return None
@@ -225,7 +266,7 @@ async def record_step_event(
             f"收到：{event_type}"
         )
 
-    if await _lock_writable_run(db, run_id, attempt) is None:
+    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
         return None
 
     return await record_event(
@@ -263,7 +304,7 @@ async def record_tool_event(
             f"收到：{event_type}"
         )
 
-    if await _lock_writable_run(db, run_id, attempt) is None:
+    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
         return None
 
     return await record_event(
@@ -276,6 +317,38 @@ async def record_tool_event(
         tool_name=tool_name,
         success=success,
         error_type=error_type,
+    )
+
+
+async def record_approval_event(
+    db: AsyncSession,
+    run_id: UUID,
+    *,
+    event_type: RunEventType,
+    attempt: int,
+    approval_id: UUID,
+) -> RunEvent | None:
+    """写入一条审批事件，事务由调用方控制，不 commit。
+
+    审批事件在 RUNNING（申请）或 WAITING_APPROVAL（决策/过期/撤销）期间写入；
+    同样先锁 AgentRun 父行，保证与状态变更、Step/Tool 事件共用一条 seq 序列。
+    """
+
+    if event_type not in _APPROVAL_EVENT_TYPES:
+        raise ValueError(
+            "record_approval_event 只允许 APPROVAL_* 事件，"
+            f"收到：{event_type}"
+        )
+
+    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+        return None
+
+    return await record_event(
+        db,
+        run_id,
+        event_type=event_type,
+        attempt=attempt,
+        approval_id=approval_id,
     )
 
 

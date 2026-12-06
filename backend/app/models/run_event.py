@@ -23,7 +23,8 @@ class RunEventType(StrEnum):
 
     status_changed：Run 生命周期状态变更；
     step_*：一次节点执行（LangGraph 节点 run）的生命周期事件；
-    tool_*：一次业务工具调用（LangChain Tool Runnable run）的生命周期事件。
+    tool_*：一次业务工具调用（LangChain Tool Runnable run）的生命周期事件；
+    approval_*：人工审批单的生命周期事件。
     """
 
     STATUS_CHANGED = "status_changed"
@@ -33,6 +34,10 @@ class RunEventType(StrEnum):
     TOOL_STARTED = "tool_started"
     TOOL_COMPLETED = "tool_completed"
     TOOL_FAILED = "tool_failed"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_RESOLVED = "approval_resolved"
+    APPROVAL_EXPIRED = "approval_expired"
+    APPROVAL_CANCELLED = "approval_cancelled"
 
 
 def _sql_in(enum: type[StrEnum]) -> str:
@@ -93,6 +98,11 @@ class RunEvent(Base):
         nullable=True,
         comment="工具异常类型；仅 tool_failed 事件有值",
     )
+    approval_id: Mapped[UUID | None] = mapped_column(
+        Uuid(),
+        nullable=True,
+        comment="关联的审批单 ID；仅 approval_* 事件有值",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.clock_timestamp(),
@@ -116,32 +126,43 @@ class RunEvent(Base):
             f"status IN ({_sql_in(AgentRunStatus)})", name="ck_run_events_status"
         ),
         # 事件结构：每类事件只允许携带自己专属的字段，其余必须为 NULL。
-        # - status_changed：必带 status，不得携带 step/tool 字段；
-        # - step_*：必带 step_id/step_name，status 与 tool 字段必须为 NULL；
+        # - status_changed：必带 status，不得携带 step/tool/approval 字段；
+        # - step_*：必带 step_id/step_name，status 与 tool/approval 字段必须为 NULL；
         # - tool_started：必带 tool_id/tool_name，无 success/error/error_type；
         # - tool_completed：必带 tool_id/tool_name，success 可为 true/false/NULL；
-        # - tool_failed：必带 tool_id/tool_name，可带 error_type 与 error。
+        # - tool_failed：必带 tool_id/tool_name，可带 error_type 与 error；
+        # - approval_*：必带 approval_id，status 与 step/tool 字段必须为 NULL。
         CheckConstraint(
             "(event_type = 'status_changed' AND status IS NOT NULL "
             "AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NULL AND tool_name IS NULL "
-            "AND success IS NULL AND error_type IS NULL) "
+            "AND success IS NULL AND error_type IS NULL "
+            "AND approval_id IS NULL) "
             "OR (event_type IN ('step_started', 'step_completed', 'step_failed') "
             "AND status IS NULL AND step_id IS NOT NULL AND step_name IS NOT NULL "
             "AND tool_id IS NULL AND tool_name IS NULL "
-            "AND success IS NULL AND error_type IS NULL) "
+            "AND success IS NULL AND error_type IS NULL "
+            "AND approval_id IS NULL) "
             "OR (event_type = 'tool_started' "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
-            "AND success IS NULL AND error_type IS NULL AND error IS NULL) "
+            "AND success IS NULL AND error_type IS NULL AND error IS NULL "
+            "AND approval_id IS NULL) "
             "OR (event_type = 'tool_completed' "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
-            "AND error_type IS NULL AND error IS NULL) "
+            "AND error_type IS NULL AND error IS NULL "
+            "AND approval_id IS NULL) "
             "OR (event_type = 'tool_failed' "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
-            "AND success IS NULL)",
+            "AND success IS NULL AND approval_id IS NULL) "
+            "OR (event_type IN ('approval_requested', 'approval_resolved', "
+            "'approval_expired', 'approval_cancelled') "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NULL AND tool_name IS NULL "
+            "AND success IS NULL AND error_type IS NULL AND error IS NULL "
+            "AND approval_id IS NOT NULL)",
             name="ck_run_events_event_structure",
         ),
         {"comment": "Run 事件表，按序号保存状态变更历史"},

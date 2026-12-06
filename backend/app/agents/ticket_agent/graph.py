@@ -25,8 +25,12 @@ def route_after_agent(state: TicketAgentState):
     return tools_condition(state)
 
 
-def build_ticket_agent_graph(model):
-    """构建售后工单 Agent 执行图。"""
+def build_ticket_agent_graph(model, checkpointer=None):
+    """构建售后工单 Agent 执行图。
+
+    checkpointer 由调用方注入：生产环境的 API 与 Worker 共用 PostgreSQL
+    Checkpointer，普通单测可以不传，保持无状态执行。
+    """
 
     # LangChain：绑定工具
     model_with_tools = model.bind_tools(TICKET_TOOLS)
@@ -78,4 +82,4 @@ def build_ticket_agent_graph(model):
     # 正常完成后结束
     graph.add_edge("complete", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

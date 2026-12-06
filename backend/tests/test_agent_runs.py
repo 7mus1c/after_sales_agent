@@ -15,8 +15,14 @@ from app.models import (
     UserRole,
 )
 from app.models.agent_run import AgentRunStatus
+from app.models.approval import Approval, ApprovalStatus
+from app.models.recovery_task import RecoveryTask, RecoveryTaskStatus
 from app.models.run_event import RunEventType
-from app.services import agent_run_service, run_event_service
+from app.services import (
+    agent_run_service,
+    recovery_task_service,
+    run_event_service,
+)
 from app.workers import agent_runs
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
@@ -27,6 +33,8 @@ from tests.fixtures.auth import create_test_user
 from tests.fixtures.database import TestSessionLocal
 
 RUNS_URL = "/api/v1/agent/runs"
+APPROVALS_URL = "/api/v1/agent/approvals"
+LEASE_OWNER = "test-worker"
 
 
 def _auth(token):
@@ -108,6 +116,7 @@ def use_test_database(monkeypatch):
 
     monkeypatch.setattr(agent_runs, "AsyncSessionLocal", TestSessionLocal)
     monkeypatch.setattr(agent_runs, "POLL_INTERVAL", 0.02)
+    monkeypatch.setattr(agent_runs, "LEASE_OWNER", LEASE_OWNER)
 
 
 async def test_concurrent_submission_and_claim(client, test_token):
@@ -199,73 +208,166 @@ async def test_run_visibility_and_queued_cancellation(
     assert [row["run_id"] for row in listed.json()] == [str(run_id)]
 
 
-async def test_failure_rolls_back_ticket_and_retry_commits_once(
-    client, test_token, test_tenant
+async def _approval_for_run(run_id):
+    async with TestSessionLocal() as db:
+        return await db.scalar(select(Approval).where(Approval.run_id == run_id))
+
+
+async def _claim_recovery():
+    async with TestSessionLocal.begin() as db:
+        task = await recovery_task_service.claim_next_task(
+            db, lease_owner=LEASE_OWNER, lease_seconds=60
+        )
+    assert task is not None
+    return task
+
+
+async def test_pause_then_reject_never_executes_tool(
+    client, test_token, test_agent, test_tenant, postgres_checkpointer
 ):
-    """模拟工单写入后模型失败，验证回滚、并发重试和成功后的重复执行。"""
+    """审批暂停时不产生副作用；拒绝后 Graph 走拒绝分支且不执行原工具。"""
+
+    run_id = await _submit(client, test_token, "创建工单")
+    run = await _claim()
+    model = FakeChatModel(
+        [_create_ticket_call(), AIMessage(content="审批未通过，未创建工单。")]
+    )
+    graph = build_ticket_agent_graph(model, checkpointer=postgres_checkpointer)
+
+    await agent_runs.execute_run(graph, run, 30)
+
+    detail = await _detail(client, test_token, run_id)
+    assert detail["status"] == AgentRunStatus.WAITING_APPROVAL
+    # 审批之前不执行任何业务副作用。
+    assert await _tickets(test_tenant["id"]) == []
+
+    approval = await _approval_for_run(run_id)
+    assert approval is not None and approval.status == ApprovalStatus.PENDING
+
+    response = await client.post(
+        f"{APPROVALS_URL}/{approval.id}/reject",
+        headers=_auth(_token_for(test_agent)),
+        json={"reason": "测试拒绝"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == ApprovalStatus.REJECTED
+
+    await agent_runs.recover_task(graph, await _claim_recovery(), 30)
+
+    detail = await _detail(client, test_token, run_id)
+    assert detail["status"] == AgentRunStatus.COMPLETED
+    assert detail["result"] == "审批未通过，未创建工单。"
+    assert await _tickets(test_tenant["id"]) == []
+
+
+async def test_approve_executes_tool_once_and_retry_does_not_duplicate(
+    client, test_token, test_agent, test_tenant, postgres_checkpointer, monkeypatch
+):
+    """批准后工具只执行一次；恢复失败后重试不会重复创建工单。"""
+
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "AGENT_RECOVERY_MAX_ATTEMPTS", 1)
 
     run_id = await _submit(client, test_token, "创建工单")
     run = await _claim()
     failing = FakeChatModel(
         [_create_ticket_call(), RuntimeError("synthetic model failure")]
     )
-    await agent_runs.execute_run(build_ticket_agent_graph(failing), run, 30)
-    failed = await _detail(client, test_token, run_id)
-    assert failed["status"] == "failed" and failed["error"] and failed["result"] is None
-    assert await _tickets(test_tenant["id"]) == []
-
-    retry_url = f"{RUNS_URL}/{run_id}/retry"
-    first, duplicate = await asyncio.gather(
-        *[
-            client.post(retry_url, headers=_auth(test_token), json={"attempt": 1})
-            for _ in range(2)
-        ]
+    graph = build_ticket_agent_graph(failing, checkpointer=postgres_checkpointer)
+    await agent_runs.execute_run(graph, run, 30)
+    assert (await _detail(client, test_token, run_id))["status"] == (
+        AgentRunStatus.WAITING_APPROVAL
     )
-    assert sorted([first.status_code, duplicate.status_code]) == [202, 409]
+
+    approval = await _approval_for_run(run_id)
+    response = await client.post(
+        f"{APPROVALS_URL}/{approval.id}/approve", headers=_auth(_token_for(test_agent))
+    )
+    assert response.status_code == 200, response.text
+
+    await agent_runs.recover_task(graph, await _claim_recovery(), 30)
+
+    detail = await _detail(client, test_token, run_id)
+    assert detail["status"] == AgentRunStatus.FAILED
+    tickets = await _tickets(test_tenant["id"])
+    assert len(tickets) == 1
+
+    # 重试是新的 attempt：不重复产生工单副作用。
+    retry_response = await client.post(
+        f"{RUNS_URL}/{run_id}/retry",
+        headers=_auth(test_token),
+        json={"attempt": 1},
+    )
+    assert retry_response.status_code == 202, retry_response.text
     retry = await _claim()
-    assert retry.id == run.id and retry.attempt == 2
+    assert retry.attempt == 2
     async with TestSessionLocal.begin() as db:
         assert not await agent_run_service.complete_run(
             db, run, result="过期结果", ticket_id=None
         )
 
-    for _ in range(2):
-        model = FakeChatModel([_create_ticket_call(), AIMessage(content="已创建")])
-        await agent_runs.execute_run(build_ticket_agent_graph(model), retry, 30)
-    completed = await _detail(client, test_token, run_id)
-    tickets = await _tickets(test_tenant["id"])
-    assert completed["status"] == "completed" and completed["result"] == "已创建"
-    assert completed["attempt"] == 2 and completed["error"] is None
-    assert [str(ticket.id) for ticket in tickets] == [completed["ticket_id"]]
-    assert (
-        await client.post(retry_url, headers=_auth(test_token), json={"attempt": 2})
-    ).status_code == 409
+    completed_model = FakeChatModel([AIMessage(content="已处理")])
+    await agent_runs.execute_run(
+        build_ticket_agent_graph(completed_model), retry, 30
+    )
+    detail = await _detail(client, test_token, run_id)
+    assert detail["status"] == AgentRunStatus.COMPLETED
+    assert detail["result"] == "已处理"
+    assert detail["attempt"] == 2
+    assert len(await _tickets(test_tenant["id"])) == 1
+
+
+class BlockingFirstCall(FakeChatModel):
+    """第一次模型调用就阻塞，用于制造执行超时。"""
+
+    def __init__(self, reached):
+        super().__init__([])
+        self.reached = reached
+
+    def bind_tools(self, tools):
+        async def invoke(prompt):
+            self.reached.set()
+            await asyncio.Future()
+
+        return RunnableLambda(invoke)
 
 
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "timeout"])
-async def test_interrupt_after_ticket_write_rolls_back(
-    client, test_token, test_tenant, cancel
+async def test_pause_cancel_and_timeout_leave_no_side_effect(
+    client, test_token, test_tenant, postgres_checkpointer, cancel
 ):
-    """在工单写入后中断执行，验证取消和超时都会回滚工单。"""
+    """等待审批时取消、执行中超时，都不会留下业务副作用。"""
 
     run_id = await _submit(client, test_token, "创建工单")
-    timeout = 30 if cancel else 1
-    run = await _claim(timeout)
-    reached = asyncio.Event()
-    graph = build_ticket_agent_graph(BlockingAfterTicketWrite(reached))
-    async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(agent_runs.execute_run(graph, run, timeout))
-        await asyncio.wait_for(reached.wait(), timeout=3)
-        assert (await _detail(client, test_token, run_id))["status"] == "running"
-        assert await _tickets(test_tenant["id"]) == []
-        if cancel:
-            response = await client.post(
-                f"{RUNS_URL}/{run_id}/cancel", headers=_auth(test_token)
-            )
-            assert response.status_code == 200
-    detail = await _detail(client, test_token, run_id)
-    assert detail["status"] == ("cancelled" if cancel else "failed")
-    assert detail["error"] == (None if cancel else agent_run_service.TIMEOUT_ERROR)
+
+    if cancel:
+        run = await _claim()
+        graph = build_ticket_agent_graph(
+            FakeChatModel([_create_ticket_call()]), checkpointer=postgres_checkpointer
+        )
+        await agent_runs.execute_run(graph, run, 30)
+        assert (await _detail(client, test_token, run_id))["status"] == (
+            AgentRunStatus.WAITING_APPROVAL
+        )
+        response = await client.post(
+            f"{RUNS_URL}/{run_id}/cancel", headers=_auth(test_token)
+        )
+        assert response.status_code == 200, response.text
+        approval = await _approval_for_run(run_id)
+        assert approval.status == ApprovalStatus.CANCELLED
+        detail = await _detail(client, test_token, run_id)
+        assert detail["status"] == AgentRunStatus.CANCELLED
+        assert detail["error"] is None
+    else:
+        run = await _claim(1)
+        reached = asyncio.Event()
+        graph = build_ticket_agent_graph(BlockingFirstCall(reached))
+        await agent_runs.execute_run(graph, run, 1)
+        detail = await _detail(client, test_token, run_id)
+        assert detail["status"] == AgentRunStatus.FAILED
+        assert detail["error"] == agent_run_service.TIMEOUT_ERROR
+
     assert await _tickets(test_tenant["id"]) == []
 
 

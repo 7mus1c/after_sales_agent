@@ -20,6 +20,7 @@ TICKET_PERMISSIONS = [
     ("工单创建", "ticket:create"),
     ("工单更新", "ticket:update"),
     ("工单删除", "ticket:delete"),
+    ("Agent 审批", "agent:approve"),
 ]
 
 
@@ -82,12 +83,13 @@ async def test_tenant():
                 )
             )
 
-        # 客服拥有全部工单权限
+        # 客服拥有全部工单权限和独立审批权限
         for code in [
             "ticket:read",
             "ticket:create",
             "ticket:update",
             "ticket:delete",
+            "agent:approve",
         ]:
             db.add(
                 RolePermission(

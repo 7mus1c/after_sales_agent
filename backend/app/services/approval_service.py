@@ -1,0 +1,466 @@
+"""人工审批的创建、查询、批准、拒绝、撤销与过期处理。
+
+并发安全依赖数据库行锁：审批、取消、过期扫描都按
+AgentRun → Approval 的固定顺序加锁，PENDING 只能成功流转一次。
+"""
+
+from datetime import timedelta
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.models.agent_run import AgentRun, AgentRunStatus
+from app.models.approval import Approval, ApprovalDecision, ApprovalStatus
+from app.models.run_event import RunEventType
+from app.services import recovery_task_service
+from app.services.agent_run_service import APPROVAL_TIMEOUT_ERROR
+from app.services.run_event_service import record_approval_event, record_status_event
+
+
+class ApprovalNotFound(LookupError):
+    """审批单不存在，或不在当前租户内。"""
+
+
+# 独立的审批权限，与工单权限分离，便于职责分工。
+APPROVAL_PERMISSION = "agent:approve"
+
+
+class ApprovalConflict(ValueError):
+    """审批单当前状态与操作冲突。"""
+
+
+class ApprovalForbidden(PermissionError):
+    """审批人没有执行该操作的资格。"""
+
+
+async def get_approval(
+    db: AsyncSession, tenant_id: UUID, approval_id: UUID, *, for_update: bool = False
+) -> Approval:
+    """按租户读取审批单，跨租户访问一律视为不存在。"""
+
+    statement = select(Approval).where(
+        Approval.id == approval_id, Approval.tenant_id == tenant_id
+    )
+    if for_update:
+        # populate_existing 强制刷新身份映射里的旧对象：
+        # 并发审批时不能读到本会话缓存中已经过期的 PENDING。
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
+    approval = await db.scalar(statement)
+    if approval is None:
+        raise ApprovalNotFound("审批单不存在")
+    return approval
+
+
+async def list_approvals(
+    db: AsyncSession,
+    tenant_id: UUID,
+    *,
+    page: int,
+    page_size: int,
+    status: str | None = None,
+    run_id: UUID | None = None,
+) -> list[Approval]:
+    """分页列出当前租户的审批单，按创建时间倒序。"""
+
+    statement = select(Approval).where(Approval.tenant_id == tenant_id)
+    if status is not None:
+        statement = statement.where(Approval.status == status)
+    if run_id is not None:
+        statement = statement.where(Approval.run_id == run_id)
+    approvals = await db.scalars(
+        statement.order_by(Approval.created_at.desc(), Approval.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    return list(approvals)
+
+
+async def create_pending_approval(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    run_id: UUID,
+    attempt: int,
+    tool_call_id: str,
+    tool_name: str,
+    title: str,
+    description: str | None,
+    payload_snapshot: dict,
+    requested_by: UUID,
+    approval_type: str = "tool_call",
+) -> Approval:
+    """在工具执行前创建审批单，事务由调用方控制。
+
+    同一个 (run_id, attempt, tool_call_id) 只会有一条审批：
+    唯一约束命中时返回已有记录，恢复执行不会重复创建审批。
+    """
+
+    # 与取消、过期扫描保持相同锁顺序：先锁 AgentRun。
+    run = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == run_id, AgentRun.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if run is None or run.attempt != attempt:
+        raise ApprovalConflict("Run 的当前尝试与审批请求不一致。")
+    if run.status not in (AgentRunStatus.RUNNING, AgentRunStatus.WAITING_APPROVAL):
+        raise ApprovalConflict("Run 当前状态不允许创建审批。")
+
+    expires_at = await db.scalar(
+        select(func.clock_timestamp())
+    ) + timedelta(seconds=settings.AGENT_APPROVAL_TIMEOUT_SECONDS)
+
+    statement = (
+        insert(Approval)
+        .values(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            attempt=attempt,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            status=ApprovalStatus.PENDING,
+            approval_type=approval_type,
+            title=title,
+            description=description,
+            payload_snapshot=payload_snapshot,
+            requested_by=requested_by,
+            expires_at=expires_at,
+        )
+        .on_conflict_do_nothing(constraint="uq_approvals_run_attempt_tool_call")
+        .returning(Approval)
+    )
+    approval = await db.scalar(statement)
+    if approval is not None:
+        await record_approval_event(
+            db,
+            run_id,
+            event_type=RunEventType.APPROVAL_REQUESTED,
+            attempt=attempt,
+            approval_id=approval.id,
+        )
+        return approval
+
+    return await db.scalar(
+        select(Approval).where(
+            Approval.run_id == run_id,
+            Approval.attempt == attempt,
+            Approval.tool_call_id == tool_call_id,
+        )
+    )
+
+
+async def get_approval_for_tool_call(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    run_id: UUID,
+    attempt: int,
+    tool_call_id: str,
+) -> Approval | None:
+    """读取某次工具调用对应的审批单，供恢复执行前重新验证。"""
+
+    return await db.scalar(
+        select(Approval).where(
+            Approval.tenant_id == tenant_id,
+            Approval.run_id == run_id,
+            Approval.attempt == attempt,
+            Approval.tool_call_id == tool_call_id,
+        )
+    )
+
+
+async def _lock_run_and_approval(
+    db: AsyncSession, tenant_id: UUID, approval_id: UUID
+) -> tuple[AgentRun | None, Approval]:
+    """按 Run → Approval 的固定顺序加锁，避免与取消/过期扫描互相死锁。"""
+
+    preview = await get_approval(db, tenant_id, approval_id)
+    run = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == preview.run_id, AgentRun.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    approval = await get_approval(db, tenant_id, approval_id, for_update=True)
+    if approval.run_id != preview.run_id:
+        raise ApprovalConflict("审批单关联的 Run 不一致。")
+    return run, approval
+
+
+def _ensure_can_decide(
+    run: AgentRun | None, approval: Approval, approver_id: UUID
+) -> None:
+    """审批人与 Run 状态校验；申请人不允许审批自己的请求。"""
+
+    if approval.requested_by == approver_id:
+        raise ApprovalForbidden("申请人不能审批自己发起的请求。")
+    if run is None:
+        raise ApprovalConflict("审批单关联的 Run 不存在。")
+    if run.status not in (
+        AgentRunStatus.WAITING_APPROVAL,
+        AgentRunStatus.RUNNING,
+    ):
+        raise ApprovalConflict("Run 当前状态不允许审批。")
+    if run.attempt != approval.attempt:
+        raise ApprovalConflict("审批单的执行尝试与 Run 不一致。")
+
+
+async def _create_recovery_task(db: AsyncSession, approval: Approval) -> None:
+    """审批决策后创建唯一恢复任务，与审批更新在同一事务提交。"""
+
+    await recovery_task_service.enqueue_recovery_task(
+        db,
+        tenant_id=approval.tenant_id,
+        run_id=approval.run_id,
+        approval_id=approval.id,
+        attempt=approval.attempt,
+    )
+
+
+async def approve(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    approver_id: UUID,
+    approval_id: UUID,
+) -> Approval:
+    """批准审批单：更新状态、创建恢复任务、写事件，然后统一提交。
+
+    重复批准同一审批单是幂等的；已拒绝/过期/撤销时返回 409。
+    """
+
+    run, approval = await _lock_run_and_approval(db, tenant_id, approval_id)
+
+    if approval.status == ApprovalStatus.APPROVED:
+        return approval
+    if approval.status != ApprovalStatus.PENDING:
+        raise ApprovalConflict("只有待审批的审批单可以批准。")
+
+    _ensure_can_decide(run, approval, approver_id)
+
+    now = await db.scalar(select(func.clock_timestamp()))
+    approval.status = ApprovalStatus.APPROVED
+    approval.decision = ApprovalDecision.APPROVED
+    approval.decided_by = approver_id
+    approval.decided_at = now
+    approval.rejection_reason = None
+
+    await _create_recovery_task(db, approval)
+    await record_approval_event(
+        db,
+        approval.run_id,
+        event_type=RunEventType.APPROVAL_RESOLVED,
+        attempt=approval.attempt,
+        approval_id=approval.id,
+    )
+    await db.commit()
+    await db.refresh(approval)
+    return approval
+
+
+async def reject(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    approver_id: UUID,
+    approval_id: UUID,
+    reason: str | None,
+) -> Approval:
+    """拒绝审批单。拒绝同样会创建恢复任务，让 Graph 走拒绝分支后正常收尾。"""
+
+    run, approval = await _lock_run_and_approval(db, tenant_id, approval_id)
+
+    if approval.status == ApprovalStatus.REJECTED:
+        return approval
+    if approval.status != ApprovalStatus.PENDING:
+        raise ApprovalConflict("只有待审批的审批单可以拒绝。")
+
+    _ensure_can_decide(run, approval, approver_id)
+
+    now = await db.scalar(select(func.clock_timestamp()))
+    approval.status = ApprovalStatus.REJECTED
+    approval.decision = ApprovalDecision.REJECTED
+    approval.decided_by = approver_id
+    approval.decided_at = now
+    approval.rejection_reason = reason
+
+    await _create_recovery_task(db, approval)
+    await record_approval_event(
+        db,
+        approval.run_id,
+        event_type=RunEventType.APPROVAL_RESOLVED,
+        attempt=approval.attempt,
+        approval_id=approval.id,
+    )
+    await db.commit()
+    await db.refresh(approval)
+    return approval
+
+
+async def cancel(
+    db: AsyncSession, *, tenant_id: UUID, actor_id: UUID, approval_id: UUID
+) -> Approval:
+    """撤销待审批的审批单，并同时取消等待中的 Run。
+
+    撤销后不会创建恢复任务；同一个事务里把该 Run 剩余的审批与恢复任务
+    一并收尾，避免留下悬空记录。
+    """
+
+    run, approval = await _lock_run_and_approval(db, tenant_id, approval_id)
+
+    if approval.status == ApprovalStatus.CANCELLED:
+        return approval
+    if approval.status != ApprovalStatus.PENDING:
+        raise ApprovalConflict("只有待审批的审批单可以撤销。")
+
+    now = await db.scalar(select(func.clock_timestamp()))
+    approval.status = ApprovalStatus.CANCELLED
+    approval.decision = ApprovalDecision.CANCELLED
+    approval.decided_at = now
+    await record_approval_event(
+        db,
+        approval.run_id,
+        event_type=RunEventType.APPROVAL_CANCELLED,
+        attempt=approval.attempt,
+        approval_id=approval.id,
+    )
+
+    await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
+
+    if run is not None and run.status in (
+        AgentRunStatus.RUNNING,
+        AgentRunStatus.WAITING_APPROVAL,
+    ):
+        # 该 Run 还有其他待审批单：一并撤销，避免 Run 被取消后仍显示待办。
+        others = (
+            await db.scalars(
+                select(Approval)
+                .where(
+                    Approval.run_id == run.id,
+                    Approval.status == ApprovalStatus.PENDING,
+                    Approval.id != approval.id,
+                )
+                .with_for_update()
+            )
+        ).all()
+        for other in others:
+            other.status = ApprovalStatus.CANCELLED
+            other.decision = ApprovalDecision.CANCELLED
+            other.decided_at = now
+            await record_approval_event(
+                db,
+                run.id,
+                event_type=RunEventType.APPROVAL_CANCELLED,
+                attempt=other.attempt,
+                approval_id=other.id,
+            )
+        await recovery_task_service.cancel_tasks_for_run(db, run.id)
+        run.status = AgentRunStatus.CANCELLED
+        run.finished_at = now
+        run.deadline_at = None
+        await record_status_event(
+            db, run.id, status=AgentRunStatus.CANCELLED, attempt=run.attempt
+        )
+
+    await db.commit()
+    await db.refresh(approval)
+    return approval
+
+
+async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
+    """把超过 expires_at 的待审批单标记为过期，并终止等待中的 Run。
+
+    由 Worker 周期调用，事务由调用方提交。返回本轮处理的数量。
+    """
+
+    candidate_ids = (
+        await db.scalars(
+            select(Approval.id)
+            .where(
+                Approval.status == ApprovalStatus.PENDING,
+                Approval.expires_at <= func.clock_timestamp(),
+            )
+            .order_by(Approval.expires_at)
+            .limit(limit)
+        )
+    ).all()
+
+    expired_count = 0
+    for approval_id in candidate_ids:
+        run_id = await db.scalar(
+            select(Approval.run_id).where(Approval.id == approval_id)
+        )
+        if run_id is None:
+            continue
+        run = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == run_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        approval = await db.scalar(
+            select(Approval)
+            .where(Approval.id == approval_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if approval is None or approval.status != ApprovalStatus.PENDING:
+            continue
+
+        now = await db.scalar(select(func.clock_timestamp()))
+        if approval.expires_at > now:
+            continue
+
+        approval.status = ApprovalStatus.EXPIRED
+        approval.decision = ApprovalDecision.EXPIRED
+        approval.decided_at = now
+        await record_approval_event(
+            db,
+            approval.run_id,
+            event_type=RunEventType.APPROVAL_EXPIRED,
+            attempt=approval.attempt,
+            approval_id=approval.id,
+        )
+        await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
+
+        if (
+            run is not None
+            and run.status == AgentRunStatus.WAITING_APPROVAL
+            and run.attempt == approval.attempt
+        ):
+            run.status = AgentRunStatus.FAILED
+            run.error = APPROVAL_TIMEOUT_ERROR
+            run.finished_at = now
+            run.deadline_at = None
+            await record_status_event(
+                db,
+                run.id,
+                status=AgentRunStatus.FAILED,
+                attempt=run.attempt,
+                error=APPROVAL_TIMEOUT_ERROR,
+            )
+
+        expired_count += 1
+
+    return expired_count
+
+
+__all__ = [
+    "ApprovalConflict",
+    "ApprovalForbidden",
+    "ApprovalNotFound",
+    "approve",
+    "cancel",
+    "create_pending_approval",
+    "expire_approvals",
+    "get_approval",
+    "get_approval_for_tool_call",
+    "list_approvals",
+    "reject",
+]

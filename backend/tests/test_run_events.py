@@ -1143,6 +1143,7 @@ async def test_history_api_serializes_legacy_events_without_tool_fields(
             "tool_name",
             "success",
             "error_type",
+            "approval_id",
             "created_at",
         }
     assert payload[2]["tool_id"] is None

@@ -79,4 +79,7 @@ class RunEventResponse(BaseModel):
         description="工具的业务执行结果；仅 tool_completed 事件可能为 true/false"
     )
     error_type: str | None = Field(description="工具异常类型；仅 tool_failed 事件有值")
+    approval_id: UUID | None = Field(
+        description="关联的审批单 ID；仅 approval_* 事件有值"
+    )
     created_at: datetime

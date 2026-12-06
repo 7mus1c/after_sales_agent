@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from app.agents.checkpointer import create_checkpointer
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.agents.ticket_agent.model import create_ticket_agent_model
 from app.api.deps import DBSession
@@ -18,19 +19,21 @@ load_dotenv()
 async def lifespan(app: FastAPI):
     """管理应用级 Agent 资源的生命周期。"""
 
-    # 1. 初始化 DeepSeek Chat Model
+    # 1. 初始化 PostgreSQL Checkpointer（API 与 Worker 进程各自持有一份连接池）
+    checkpointer = await create_checkpointer()
+
+    # 2. 初始化 DeepSeek Chat Model 并构建带 Checkpointer 的 Graph
     model = create_ticket_agent_model()
+    graph = build_ticket_agent_graph(model, checkpointer=checkpointer.saver)
 
-    # 2. 构建 Agent Graph
-    graph = build_ticket_agent_graph(model)
-
-    # 3. 保存到应用状态，供请求复用
+    # 3. 保存到应用状态，供请求复用；关闭时一起释放连接池
     app.state.ticket_agent_graph = graph
+    app.state.ticket_agent_checkpointer = checkpointer
 
-    yield
-
-    # 应用关闭后的资源清理逻辑，
-    # 后续如有需要释放的客户端资源，再统一补充。
+    try:
+        yield
+    finally:
+        await checkpointer.aclose()
 
 
 app = FastAPI(

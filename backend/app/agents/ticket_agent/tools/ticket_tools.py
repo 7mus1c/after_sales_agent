@@ -1,9 +1,11 @@
+from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import UUID
 
 from langchain.tools import ToolRuntime, tool
 from pydantic import BaseModel, Field
 
+from app.agents.ticket_agent.approval_gate import run_side_effect_tool
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.schemas.ticket import TicketCreate, TicketUpdate
 from app.services import ticket_service
@@ -105,14 +107,40 @@ class ChangeTicketStatusInput(BaseModel):
     ] = Field(description="目标工单状态")
 
 
+@asynccontextmanager
+async def _tool_session(context: TicketAgentContext):
+    """读取类工具使用的 Session：后台 Run 用短事务，同步聊天用请求会话。"""
+
+    if context.run_id is not None:
+        if context.session_factory is None:
+            raise RuntimeError("后台 Run 的工具调用缺少 session_factory。")
+        async with context.session_factory() as db:
+            yield db
+    else:
+        if context.db is None:
+            raise RuntimeError("同步聊天缺少请求级 Session。")
+        yield context.db
+
+
 async def _require_ticket_permission(
     context: TicketAgentContext,
     permission_code: str,
 ) -> None:
     """检查当前用户是否拥有指定工单权限。"""
 
+    async with _tool_session(context) as db:
+        await _require_ticket_permission_on(db, context, permission_code)
+
+
+async def _require_ticket_permission_on(
+    db,
+    context: TicketAgentContext,
+    permission_code: str,
+) -> None:
+    """在指定 Session 上检查权限：有副作用的工具在独立短事务里执行。"""
+
     permissions = await get_user_permissions(
-        db=context.db,
+        db=db,
         user_id=context.user_id,
         tenant_id=context.tenant_id,
     )
@@ -151,11 +179,11 @@ async def get_ticket_tool(
     context = runtime.context
 
     try:
-        async with context.db_lock:
-            await _require_ticket_permission(context, "ticket:read")
+        async with context.db_lock, _tool_session(context) as db:
+            await _require_ticket_permission_on(db, context, "ticket:read")
 
             ticket = await ticket_service.get_ticket(
-                db=context.db,
+                db=db,
                 tenant_id=context.tenant_id,
                 ticket_id=ticket_id,
                 requester_id=context.user_id,
@@ -197,11 +225,11 @@ async def list_tickets_tool(
     context = runtime.context
 
     try:
-        async with context.db_lock:
-            await _require_ticket_permission(context, "ticket:read")
+        async with context.db_lock, _tool_session(context) as db:
+            await _require_ticket_permission_on(db, context, "ticket:read")
 
             tickets, total = await ticket_service.list_tickets(
-                db=context.db,
+                db=db,
                 tenant_id=context.tenant_id,
                 requester_id=context.user_id,
                 page=page,
@@ -245,40 +273,44 @@ async def create_ticket_tool(
 
     context = runtime.context
 
-    try:
-        async with context.db_lock:
-            await _require_ticket_permission(context, "ticket:create")
+    async def action(db, arguments: dict, commit: bool) -> dict:
+        await _require_ticket_permission_on(db, context, "ticket:create")
 
-            ticket_data = TicketCreate(
-                title=title,
-                description=description,
-                priority=priority,
-            )
+        data = CreateTicketInput(**arguments)
+        ticket = await ticket_service.create_ticket(
+            db=db,
+            tenant_id=context.tenant_id,
+            customer_id=context.user_id,
+            data=TicketCreate(
+                title=data.title,
+                description=data.description,
+                priority=data.priority,
+            ),
+            commit=commit,
+        )
 
-            ticket = await ticket_service.create_ticket(
-                db=context.db,
-                tenant_id=context.tenant_id,
-                customer_id=context.user_id,
-                data=ticket_data,
-                commit=context.commit_ticket_writes,
-            )
-            context.ticket_ids.add(ticket.id)
+        return {
+            "success": True,
+            "ticket": {
+                "id": str(ticket.id),
+                "title": ticket.title,
+                "status": ticket.status,
+                "priority": ticket.priority,
+            },
+        }
 
-            return {
-                "success": True,
-                "ticket": {
-                    "id": str(ticket.id),
-                    "title": ticket.title,
-                    "status": ticket.status,
-                    "priority": ticket.priority,
-                },
-            }
-
-    except PermissionError:
-        return _permission_denied()
-
-    except ValueError as exc:
-        return _business_error(exc)
+    async with context.db_lock:
+        return await run_side_effect_tool(
+            context,
+            tool_name="create_ticket_tool",
+            tool_call_id=runtime.tool_call_id,
+            arguments={
+                "title": title,
+                "description": description,
+                "priority": priority,
+            },
+            action=action,
+        )
 
 
 @tool(args_schema=UpdateTicketInput)
@@ -294,40 +326,46 @@ async def update_ticket_tool(
 
     context = runtime.context
 
-    try:
-        async with context.db_lock:
-            await _require_ticket_permission(context, "ticket:update")
+    async def action(db, arguments: dict, commit: bool) -> dict:
+        await _require_ticket_permission_on(db, context, "ticket:update")
 
-            update_data = TicketUpdate(
-                title=title,
-                description=description,
-                priority=priority,
-            )
+        data = UpdateTicketInput(**arguments)
+        ticket = await ticket_service.update_ticket(
+            db=db,
+            tenant_id=context.tenant_id,
+            ticket_id=data.ticket_id,
+            data=TicketUpdate(
+                title=data.title,
+                description=data.description,
+                priority=data.priority,
+            ),
+            requester_id=context.user_id,
+            commit=commit,
+        )
 
-            ticket = await ticket_service.update_ticket(
-                db=context.db,
-                tenant_id=context.tenant_id,
-                ticket_id=ticket_id,
-                data=update_data,
-                requester_id=context.user_id,
-                commit=context.commit_ticket_writes,
-            )
-            context.ticket_ids.add(ticket.id)
+        return {
+            "success": True,
+            "ticket": {
+                "id": str(ticket.id),
+                "title": ticket.title,
+                "status": ticket.status,
+                "priority": ticket.priority,
+            },
+        }
 
-            return {
-                "success": True,
-                "ticket": {
-                    "id": str(ticket.id),
-                    "title": ticket.title,
-                    "status": ticket.status,
-                    "priority": ticket.priority,
-                },
-            }
-
-    except PermissionError:
-        return _permission_denied()
-    except ValueError as exc:
-        return _business_error(exc)
+    async with context.db_lock:
+        return await run_side_effect_tool(
+            context,
+            tool_name="update_ticket_tool",
+            tool_call_id=runtime.tool_call_id,
+            arguments={
+                "ticket_id": str(ticket_id),
+                "title": title,
+                "description": description,
+                "priority": priority,
+            },
+            action=action,
+        )
 
 
 @tool(args_schema=ChangeTicketStatusInput)
@@ -346,34 +384,40 @@ async def change_ticket_status_tool(
 
     context = runtime.context
 
-    try:
-        async with context.db_lock:
-            await _require_ticket_permission(context, "ticket:update")
+    async def action(db, arguments: dict, commit: bool) -> dict:
+        await _require_ticket_permission_on(db, context, "ticket:update")
 
-            ticket = await ticket_service.change_ticket_status(
-                db=context.db,
-                tenant_id=context.tenant_id,
-                ticket_id=ticket_id,
-                new_status=new_status,
-                requester_id=context.user_id,
-                commit=context.commit_ticket_writes,
-            )
-            context.ticket_ids.add(ticket.id)
+        data = ChangeTicketStatusInput(**arguments)
+        ticket = await ticket_service.change_ticket_status(
+            db=db,
+            tenant_id=context.tenant_id,
+            ticket_id=data.ticket_id,
+            new_status=data.new_status,
+            requester_id=context.user_id,
+            commit=commit,
+        )
 
-            return {
-                "success": True,
-                "ticket": {
-                    "id": str(ticket.id),
-                    "title": ticket.title,
-                    "status": ticket.status,
-                    "priority": ticket.priority,
-                },
-            }
+        return {
+            "success": True,
+            "ticket": {
+                "id": str(ticket.id),
+                "title": ticket.title,
+                "status": ticket.status,
+                "priority": ticket.priority,
+            },
+        }
 
-    except PermissionError:
-        return _permission_denied()
-    except ValueError as exc:
-        return _business_error(exc)
+    async with context.db_lock:
+        return await run_side_effect_tool(
+            context,
+            tool_name="change_ticket_status_tool",
+            tool_call_id=runtime.tool_call_id,
+            arguments={
+                "ticket_id": str(ticket_id),
+                "new_status": new_status,
+            },
+            action=action,
+        )
 
 
 TICKET_TOOLS = [
