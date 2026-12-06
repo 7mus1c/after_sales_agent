@@ -17,6 +17,10 @@ export function WorkspaceLayout() {
       <Brand />
       <nav aria-label="工作台导航">
         <NavLink to="/tickets">工单管理</NavLink>
+        <NavLink to="/orders">订单管理</NavLink>
+        <NavLink to="/refunds">退款管理</NavLink>
+        <NavLink to="/exchanges">换货管理</NavLink>
+        <NavLink to="/complaints">投诉管理</NavLink>
         <NavLink to="/agent">Agent 助手</NavLink>
         <NavLink to="/approvals">审批中心</NavLink>
       </nav>

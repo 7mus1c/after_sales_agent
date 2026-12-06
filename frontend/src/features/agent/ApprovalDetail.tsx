@@ -1,9 +1,13 @@
+import { Link } from 'react-router'
 import type { ApprovalResponse } from './api'
 import {
   APPROVAL_STATUS_LABEL,
+  businessDetailPath,
+  businessTypeLabel,
   canDecide,
   formatApprovalTime,
   formatPayloadSnapshot,
+  isAgentRunApproval,
 } from './approvalView'
 
 export type ApprovalAction = 'approve' | 'reject' | 'cancel'
@@ -46,6 +50,8 @@ export function ApprovalDetail({
 }: ApprovalDetailProps) {
   const decidable = canDecide(approval.status)
   const busy = activeAction !== null
+  const agentApproval = isAgentRunApproval(approval)
+  const businessPath = businessDetailPath(approval)
 
   return (
     <article className="panel approval-detail" data-testid="approval-detail">
@@ -57,17 +63,56 @@ export function ApprovalDetail({
       </header>
 
       <dl className="approval-meta">
-        <div><dt>工具名称</dt><dd>{approval.tool_name}</dd></div>
         <div><dt>审批类型</dt><dd>{approval.approval_type}</dd></div>
-        <div><dt>Run ID</dt><dd className="approval-mono">{approval.run_id}</dd></div>
-        <div><dt>执行尝试</dt><dd>第 {approval.attempt} 次</dd></div>
+        {/* 只有 Agent Run 审批才展示 Run/attempt/Tool；业务审批这些字段为 null。 */}
+        {agentApproval ? (
+          <>
+            <div><dt>工具名称</dt><dd>{approval.tool_name}</dd></div>
+            <div><dt>Run ID</dt><dd className="approval-mono">{approval.run_id ?? '—'}</dd></div>
+            <div>
+              <dt>执行尝试</dt>
+              <dd>{approval.attempt !== null ? `第 ${approval.attempt} 次` : '—'}</dd>
+            </div>
+            <div><dt>Tool Call ID</dt><dd className="approval-mono">{approval.tool_call_id ?? '—'}</dd></div>
+          </>
+        ) : (
+          <>
+            <div>
+              <dt>业务类型</dt>
+              <dd data-testid="approval-business-type">{businessTypeLabel(approval.business_type)}</dd>
+            </div>
+            <div>
+              <dt>业务 ID</dt>
+              <dd className="approval-mono" data-testid="approval-business-id">
+                {approval.business_id ?? '—'}
+              </dd>
+            </div>
+          </>
+        )}
         <div><dt>申请人</dt><dd className="approval-mono">{approval.requested_by}</dd></div>
         <div><dt>申请时间</dt><dd>{formatApprovalTime(approval.created_at)}</dd></div>
         <div><dt>过期时间</dt><dd>{formatApprovalTime(approval.expires_at)}</dd></div>
         <div><dt>决策人</dt><dd className="approval-mono">{approval.decided_by ?? '—'}</dd></div>
         <div><dt>决策时间</dt><dd>{formatApprovalTime(approval.decided_at)}</dd></div>
-        <div><dt>Tool Call ID</dt><dd className="approval-mono">{approval.tool_call_id}</dd></div>
       </dl>
+
+      {!agentApproval && (
+        <p className="muted" data-testid="approval-business-note">
+          该审批单直接关联售后业务单据，不涉及 Agent Run，因此没有 Run 事件时间线。
+        </p>
+      )}
+
+      {businessPath && (
+        <p>
+          <Link
+            className="button"
+            data-testid="approval-business-link"
+            to={businessPath}
+          >
+            查看{businessTypeLabel(approval.business_type)}详情
+          </Link>
+        </p>
+      )}
 
       <section className="approval-block">
         <h3>说明</h3>

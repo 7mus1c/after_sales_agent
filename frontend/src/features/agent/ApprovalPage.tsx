@@ -16,7 +16,9 @@ import {
   APPROVAL_STATUS_FILTERS,
   APPROVAL_STATUS_LABEL,
   approvalErrorKind,
+  businessTypeLabel,
   formatApprovalTime,
+  isAgentRunApproval,
   parseApprovalStatusFilter,
 } from './approvalView'
 import './approval.css'
@@ -190,7 +192,7 @@ export function ApprovalPage() {
       <header className="page-heading">
         <div>
           <h1>审批中心</h1>
-          <p className="muted">处理 Agent 在产生副作用前提交的人工审批。</p>
+          <p className="muted">处理 Agent 工具调用与退款、换货等售后业务提交的人工审批。</p>
         </div>
         <button className="refresh" onClick={reload}>刷新</button>
       </header>
@@ -247,13 +249,23 @@ export function ApprovalPage() {
                             {APPROVAL_STATUS_LABEL[item.status]}
                           </span>
                         </span>
-                        <span className="approval-item-meta">
-                          <span>工具 {item.tool_name}</span>
-                          <span>第 {item.attempt} 次尝试</span>
-                        </span>
-                        <span className="approval-item-meta">
-                          <span className="approval-mono">Run {item.run_id}</span>
-                        </span>
+                        {/* 业务审批没有 Run：只展示业务类型与业务 ID，不能拼接 null。 */}
+                        {isAgentRunApproval(item) ? (
+                          <>
+                            <span className="approval-item-meta">
+                              <span>工具 {item.tool_name}</span>
+                              {item.attempt !== null && <span>第 {item.attempt} 次尝试</span>}
+                            </span>
+                            <span className="approval-item-meta">
+                              <span className="approval-mono">Run {item.run_id}</span>
+                            </span>
+                          </>
+                        ) : (
+                          <span className="approval-item-meta" data-testid={`approval-business-${item.approval_id}`}>
+                            <span>业务审批 · {businessTypeLabel(item.business_type)}</span>
+                            <span className="approval-mono">{item.business_id ?? '—'}</span>
+                          </span>
+                        )}
                         <span className="approval-item-meta">
                           <span>申请 {formatApprovalTime(item.created_at)}</span>
                           <span>过期 {formatApprovalTime(item.expires_at)}</span>

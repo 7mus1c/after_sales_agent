@@ -1,5 +1,5 @@
 import { ApiError } from '../../shared/http'
-import type { ApprovalStatus } from './api'
+import type { ApprovalResponse, ApprovalStatus } from './api'
 
 /** 审批单状态文案，与后端 ApprovalStatus 一一对应。 */
 export const APPROVAL_STATUS_LABEL: Record<ApprovalStatus, string> = {
@@ -66,4 +66,37 @@ export function approvalErrorKind(error: unknown): ApprovalErrorKind {
     if (error.status === 404) return 'notfound'
   }
   return 'other'
+}
+
+/** 业务类型文案；后端当前只支持 refund、exchange。 */
+export const BUSINESS_TYPE_LABEL: Record<string, string> = {
+  refund: '退款',
+  exchange: '换货',
+}
+
+export function businessTypeLabel(value: string | null): string {
+  if (!value) return '未知业务'
+  return BUSINESS_TYPE_LABEL[value] ?? value
+}
+
+/**
+ * 是否属于 Agent Run 工具审批。
+ * 判断依据是 run_id：业务审批的 run_id 恒为 null，不能把业务审批当成 Run 审批展示。
+ */
+export function isAgentRunApproval(approval: Pick<ApprovalResponse, 'run_id'>): boolean {
+  return approval.run_id !== null
+}
+
+/** 业务审批对应的业务详情入口；工具审批或不支持的业务类型返回 null。 */
+export function businessDetailPath(
+  approval: Pick<ApprovalResponse, 'business_type' | 'business_id'>,
+): string | null {
+  if (!approval.business_id) return null
+  if (approval.business_type === 'refund') {
+    return `/refunds/${encodeURIComponent(approval.business_id)}`
+  }
+  if (approval.business_type === 'exchange') {
+    return `/exchanges/${encodeURIComponent(approval.business_id)}`
+  }
+  return null
 }

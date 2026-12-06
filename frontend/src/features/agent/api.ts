@@ -108,13 +108,24 @@ export function cancelAgentRun(
 /** 审批单状态，对应后端 ApprovalStatus。 */
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
 
-/** 审批单详情，对应后端 ApprovalResponse（列表与决策接口共用）。 */
+/**
+ * 审批单详情，对应后端 ApprovalResponse（列表与决策接口共用）。
+ *
+ * 后端同时支持两类审批：
+ * 1. Agent Run 工具审批：run_id / attempt / tool_call_id 有值；
+ * 2. 独立业务审批：三者均为 null，用 business_type + business_id 关联原业务单据。
+ * 因此这里必须允许为 null，不能假设每条审批都挂在某个 Run 上。
+ */
 export interface ApprovalResponse {
   approval_id: string
-  run_id: string
-  attempt: number
-  tool_call_id: string
+  run_id: string | null
+  attempt: number | null
+  tool_call_id: string | null
   tool_name: string
+  /** 业务审批关联的业务类型：refund、exchange；工具审批为 null。 */
+  business_type: string | null
+  /** 业务审批关联的业务单据 ID；工具审批为 null。 */
+  business_id: string | null
   status: ApprovalStatus
   approval_type: string
   title: string

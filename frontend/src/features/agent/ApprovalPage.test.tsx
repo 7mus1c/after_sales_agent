@@ -42,6 +42,8 @@ function approvalOf(overrides: Partial<ApprovalResponse> = {}): ApprovalResponse
     attempt: 1,
     tool_call_id: 'tc-1',
     tool_name: 'create_ticket_tool',
+    business_type: null,
+    business_id: null,
     status: 'pending',
     approval_type: 'tool_call',
     title: '创建工单',
@@ -339,5 +341,77 @@ describe('ApprovalPage 状态冲突', () => {
     expect((await screen.findByTestId('approval-action-error')).textContent).toContain(
       '审批不存在或无权访问',
     )
+  })
+})
+
+/** 独立业务审批：run_id / attempt / tool_call_id 全部为 null。 */
+function businessApprovalOf(overrides: Partial<ApprovalResponse> = {}): ApprovalResponse {
+  return approvalOf({
+    approval_id: 'biz-1',
+    run_id: null,
+    attempt: null,
+    tool_call_id: null,
+    tool_name: 'business_approval',
+    approval_type: 'business',
+    title: '退款审批',
+    business_type: 'refund',
+    business_id: 'refund-1',
+    ...overrides,
+  })
+}
+
+describe('ApprovalPage 独立业务审批', () => {
+  it('列表展示业务类型与业务 ID，不展示 Run 或工具信息', async () => {
+    mocks.listApprovals.mockResolvedValue([businessApprovalOf()])
+    renderPage()
+    const row = await screen.findByTestId('approval-row-biz-1')
+    expect(row.textContent).toContain('业务审批 · 退款')
+    expect(row.textContent).toContain('refund-1')
+    expect(row.textContent).not.toContain('Run ')
+    expect(row.textContent).not.toContain('null')
+    expect(row.textContent).not.toContain('第 null 次')
+  })
+
+  it('详情展示业务字段并给出业务详情入口，不伪造 Run 信息', async () => {
+    mocks.getApproval.mockResolvedValue(businessApprovalOf())
+    renderPage('/approvals?approval_id=biz-1')
+    expect(await screen.findByTestId('approval-detail')).toBeDefined()
+    expect(screen.getByTestId('approval-business-type').textContent).toBe('退款')
+    expect(screen.getByTestId('approval-business-id').textContent).toBe('refund-1')
+    expect(screen.getByTestId('approval-business-note').textContent).toContain('不涉及 Agent Run')
+    const link = screen.getByTestId('approval-business-link').closest('a')
+    expect(link?.getAttribute('href')).toBe('/refunds/refund-1')
+    const detail = screen.getByTestId('approval-detail')
+    expect(detail.textContent).not.toContain('Run ID')
+    expect(detail.textContent).not.toContain('Tool Call ID')
+    expect(detail.textContent).not.toContain('null')
+  })
+
+  it('换货业务审批跳转换货详情', async () => {
+    mocks.getApproval.mockResolvedValue(
+      businessApprovalOf({ business_type: 'exchange', business_id: 'ex-9' }),
+    )
+    renderPage('/approvals?approval_id=biz-1')
+    await screen.findByTestId('approval-detail')
+    const link = screen.getByTestId('approval-business-link').closest('a')
+    expect(link?.getAttribute('href')).toBe('/exchanges/ex-9')
+  })
+
+  it('业务 ID 缺失时展示占位，不渲染详情入口', async () => {
+    mocks.getApproval.mockResolvedValue(businessApprovalOf({ business_id: null }))
+    renderPage('/approvals?approval_id=biz-1')
+    expect(await screen.findByTestId('approval-business-id')).toBeDefined()
+    expect(screen.getByTestId('approval-business-id').textContent).toBe('—')
+    expect(screen.queryByTestId('approval-business-link')).toBeNull()
+  })
+
+  it('Agent Run 审批仍然展示 Run、尝试与 Tool 信息', async () => {
+    mocks.getApproval.mockResolvedValue(approvalOf())
+    renderPage('/approvals?approval_id=a-1')
+    const detail = await screen.findByTestId('approval-detail')
+    expect(detail.textContent).toContain('create_ticket_tool')
+    expect(detail.textContent).toContain('run-1')
+    expect(detail.textContent).toContain('第 1 次')
+    expect(screen.queryByTestId('approval-business-note')).toBeNull()
   })
 })
