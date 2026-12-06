@@ -1,13 +1,12 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-
 from app.api.deps import DBSession
 from app.core.security import decode_access_token
 from app.models.user import User
 from app.services.user_service import get_active_user
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 # HTTPBearer: 负责提取 Bearer Token。
 bearer_scheme = HTTPBearer()

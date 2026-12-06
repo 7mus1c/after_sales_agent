@@ -451,6 +451,9 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
 
   function send(message: string) {
     if (!mountedRef.current || !token) return false
+    // 创建请求在途期间的同步守卫：creating.current 在 startRun 里同步自增，
+    // 因此连点不会产生第二个 ChatEntry、第二个幂等键或第二个创建请求。
+    if (creating.current > 0) return false
     const id = nextId.current++
     const key = crypto.randomUUID()
     const controller = new AbortController()

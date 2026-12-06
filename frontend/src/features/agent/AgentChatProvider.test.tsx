@@ -1389,3 +1389,67 @@ describe('AgentChatProvider Tool/Step 事件', () => {
     expect(screen.getByTestId('seq-0').textContent).toBe('2')
   })
 })
+
+const sendResults: boolean[] = []
+
+/** 探针：把 send() 的返回值暴露出来，验证同步守卫的返回语义。 */
+function SendProbe() {
+  const { send } = useAgentChat()
+  return (
+    <button
+      onClick={() => {
+        sendResults.push(send('查询我的工单'))
+      }}
+    >
+      probe-send
+    </button>
+  )
+}
+
+describe('AgentChatProvider 创建重复提交保护', () => {
+  it('创建请求在途时重复 send 被同步拒绝，完成后可再次创建', async () => {
+    sendResults.length = 0
+    let resolveCreate: ((value: { run_id: string; status: 'queued' }) => void) | undefined
+    mocks.createAgentRun.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCreate = resolve }),
+    )
+    render(
+      <AgentChatProvider>
+        <Harness />
+        <SendProbe />
+      </AgentChatProvider>,
+    )
+
+    // 同一时刻连续两次 send：第二次必须被同步守卫拦下
+    await act(async () => {
+      const button = screen.getByText('probe-send')
+      button.click()
+      button.click()
+    })
+
+    expect(sendResults).toEqual([true, false])
+    expect(screen.getByTestId('count').textContent).toBe('1')
+    expect(mocks.createAgentRun).toHaveBeenCalledTimes(1)
+    // 只有一个幂等键被生成（crypto.randomUUID 只调用一次）
+    expect(uuidCounter).toBe(1)
+    expect(mocks.createAgentRun.mock.calls[0][2]).toBe('key-1')
+    expect(screen.getByTestId('busy').textContent).toBe('true')
+
+    // 首个创建请求完成后，允许再次提交，并生成新的 entry 与幂等键
+    await act(async () => {
+      resolveCreate?.({ run_id: RUN_ID, status: 'queued' })
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe('false'))
+
+    await act(async () => {
+      screen.getByText('probe-send').click()
+    })
+    await waitFor(() => expect(mocks.createAgentRun).toHaveBeenCalledTimes(2))
+
+    expect(sendResults).toEqual([true, false, true])
+    expect(screen.getByTestId('count').textContent).toBe('2')
+    expect(uuidCounter).toBe(2)
+    expect(mocks.createAgentRun.mock.calls[1][2]).toBe('key-2')
+  })
+})
