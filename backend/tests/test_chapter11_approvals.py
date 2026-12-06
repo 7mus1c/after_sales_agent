@@ -20,7 +20,7 @@ from app.models import (
     UserRole,
 )
 from app.models.agent_run import AgentRunStatus
-from app.models.approval import ApprovalStatus
+from app.models.approval import ApprovalDecision, ApprovalStatus
 from app.models.recovery_task import RecoveryTaskStatus
 from app.models.run_event import RunEventType
 from app.services import approval_service
@@ -412,6 +412,139 @@ async def test_cancel_pending_approval_cancels_run(test_user):
         assert any(
             event.event_type == RunEventType.APPROVAL_CANCELLED for event in events
         )
+
+
+async def _expired_event_count(run_id) -> int:
+    async with TestSessionLocal() as db:
+        events = await list_run_events(db, run_id)
+    return len(
+        [event for event in events if event.event_type == RunEventType.APPROVAL_EXPIRED]
+    )
+
+
+async def _approval_state(approval_id):
+    async with TestSessionLocal() as db:
+        approval = await db.get(Approval, approval_id)
+        tasks = await db.scalar(
+            select(func.count())
+            .select_from(RecoveryTask)
+            .where(RecoveryTask.approval_id == approval_id)
+        )
+        run = await db.get(AgentRun, approval.run_id)
+    return approval, tasks, run
+
+
+def _assert_expired(approval, tasks, run):
+    assert approval.status == ApprovalStatus.EXPIRED
+    assert approval.decision == ApprovalDecision.EXPIRED
+    assert approval.decided_at is not None
+    assert tasks == 0
+    # 等待中的 Run 不能因为审批过期而永久停留在 waiting_approval。
+    assert run.status == AgentRunStatus.FAILED
+
+
+async def test_expired_approval_cannot_be_approved_before_worker_scan(
+    client, test_agent
+):
+    """已过期但 Worker 尚未扫描时，批准必须返回 409 并原子转为 EXPIRED。"""
+
+    customer = await _make_customer(test_agent["tenant_id"])
+    run_id, approval_id = await _setup_run_and_approval(customer, expired=True)
+
+    response = await client.post(
+        f"{APPROVALS_URL}/{approval_id}/approve",
+        headers=_auth(_token_for(test_agent)),
+    )
+    assert response.status_code == 409
+
+    approval, tasks, run = await _approval_state(approval_id)
+    _assert_expired(approval, tasks, run)
+    assert await _expired_event_count(run_id) == 1
+
+    # 后台扫描随后运行，不得重复写 approval_expired。
+    async with TestSessionLocal.begin() as db:
+        await approval_service.expire_approvals(db)
+    approval, tasks, run = await _approval_state(approval_id)
+    _assert_expired(approval, tasks, run)
+    assert await _expired_event_count(run_id) == 1
+
+
+async def test_expired_approval_cannot_be_rejected_before_worker_scan(
+    client, test_agent
+):
+    """已过期但 Worker 尚未扫描时，拒绝必须返回 409 并原子转为 EXPIRED。"""
+
+    customer = await _make_customer(test_agent["tenant_id"])
+    run_id, approval_id = await _setup_run_and_approval(customer, expired=True)
+
+    response = await client.post(
+        f"{APPROVALS_URL}/{approval_id}/reject",
+        headers=_auth(_token_for(test_agent)),
+        json={"reason": "迟到的拒绝"},
+    )
+    assert response.status_code == 409
+
+    approval, tasks, run = await _approval_state(approval_id)
+    _assert_expired(approval, tasks, run)
+    assert approval.rejection_reason is None
+    assert await _expired_event_count(run_id) == 1
+
+
+async def test_expired_approve_concurrent_with_expire_scanner_writes_one_event(
+    test_agent,
+):
+    """决策过期检查与后台过期扫描并发：状态转换原子且事件只写一次。"""
+
+    customer = await _make_customer(test_agent["tenant_id"])
+    run_id, approval_id = await _setup_run_and_approval(customer, expired=True)
+
+    async def decide():
+        async with TestSessionLocal() as db:
+            try:
+                await approval_service.approve(
+                    db,
+                    tenant_id=test_agent["tenant_id"],
+                    approver_id=test_agent["id"],
+                    approval_id=approval_id,
+                )
+                return "approved"
+            except approval_service.ApprovalConflict:
+                return "conflict"
+
+    async def scan():
+        async with TestSessionLocal.begin() as db:
+            return await approval_service.expire_approvals(db)
+
+    results = await asyncio.gather(decide(), scan())
+
+    approval, tasks, run = await _approval_state(approval_id)
+    assert "conflict" in results
+    _assert_expired(approval, tasks, run)
+    assert await _expired_event_count(run_id) == 1
+
+
+async def test_approved_and_rejected_before_expiry_are_unaffected(client, test_agent):
+    """未过期审批的正常批准/拒绝不受过期检查影响。"""
+
+    customer = await _make_customer(test_agent["tenant_id"])
+    _, approval_id = await _setup_run_and_approval(customer)
+    response = await client.post(
+        f"{APPROVALS_URL}/{approval_id}/approve",
+        headers=_auth(_token_for(test_agent)),
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == ApprovalStatus.APPROVED
+
+    _, second_id = await _setup_run_and_approval(
+        customer, tool_call_id="tc-second"
+    )
+    response = await client.post(
+        f"{APPROVALS_URL}/{second_id}/reject",
+        headers=_auth(_token_for(test_agent)),
+        json={"reason": "正常拒绝"},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == ApprovalStatus.REJECTED
 
 
 async def test_approval_with_wrong_attempt_is_rejected(test_agent):

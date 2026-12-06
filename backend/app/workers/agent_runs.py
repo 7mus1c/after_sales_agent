@@ -15,6 +15,7 @@ import socket
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.checkpointer import create_checkpointer
@@ -27,6 +28,7 @@ from app.db.session import AsyncSessionLocal, engine
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalStatus
 from app.models.recovery_task import RecoveryTask, RecoveryTaskStatus
+from app.models.tool_execution import ToolExecution, ToolExecutionStatus
 from app.services import (
     agent_run_service,
     approval_service,
@@ -210,6 +212,47 @@ async def _fail_recovery(
             logger.info("Recovery task %s permanently failed", task.id)
 
 
+async def _ticket_id_from_executions(run_id: UUID, attempt: int) -> UUID | None:
+    """从已成功的 ToolExecution 输出中恢复唯一工单 ID。
+
+    Checkpoint 收尾时不会再执行工具，ticket_id 只能从持久化的工具输出里取。
+    只有一个唯一 ID 时才写回 Run；多个不同 ID 说明本次执行触及了多张工单，
+    保持既有语义（ticket_id 为空）并记录告警，不能随意取第一条。
+    """
+
+    async with AsyncSessionLocal() as db:
+        outputs = (
+            await db.scalars(
+                select(ToolExecution.output_snapshot).where(
+                    ToolExecution.run_id == run_id,
+                    ToolExecution.attempt == attempt,
+                    ToolExecution.status == ToolExecutionStatus.SUCCEEDED,
+                )
+            )
+        ).all()
+
+    ticket_ids: set[UUID] = set()
+    for output in outputs:
+        ticket = output.get("ticket") if isinstance(output, dict) else None
+        if not isinstance(ticket, dict) or not ticket.get("id"):
+            continue
+        try:
+            ticket_ids.add(UUID(str(ticket["id"])))
+        except (TypeError, ValueError):
+            continue
+
+    if len(ticket_ids) == 1:
+        return next(iter(ticket_ids))
+    if len(ticket_ids) > 1:
+        logger.warning(
+            "Run %s attempt %s 关联多个工单，ticket_id 保持为空：%s",
+            run_id,
+            attempt,
+            sorted(str(ticket_id) for ticket_id in ticket_ids),
+        )
+    return None
+
+
 async def _finalize_from_checkpoint(
     task: RecoveryTask, run: AgentRun, values: dict, *, fencing_token: int
 ) -> None:
@@ -228,6 +271,9 @@ async def _finalize_from_checkpoint(
         )
         return
 
+    # 不重新执行 Graph / Tool：从已提交的成功执行记录中恢复工单 ID。
+    ticket_id = await _ticket_id_from_executions(run.id, run.attempt)
+
     async with AsyncSessionLocal.begin() as db:
         if not await recovery_task_service.assert_fence(
             db, task.id, fencing_token, LEASE_OWNER
@@ -237,7 +283,7 @@ async def _finalize_from_checkpoint(
             db,
             run,
             result=result,
-            ticket_id=run.ticket_id,
+            ticket_id=ticket_id,
             allowed_status=AgentRunStatus.WAITING_APPROVAL,
         )
         await recovery_task_service.complete_task(

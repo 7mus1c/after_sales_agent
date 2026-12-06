@@ -223,6 +223,58 @@ async def _create_recovery_task(db: AsyncSession, approval: Approval) -> None:
     )
 
 
+async def _is_expired(db: AsyncSession, approval: Approval) -> bool:
+    """用数据库时间判断审批是否已过期，避免应用进程本地时钟偏差。"""
+
+    now = await db.scalar(select(func.clock_timestamp()))
+    return approval.expires_at <= now
+
+
+async def _expire_locked_approval(
+    db: AsyncSession, approval: Approval, run: AgentRun | None
+) -> None:
+    """在已锁定的审批单上完成过期流转，事务由调用方提交。
+
+    与后台 expire_approvals() 使用同一套行锁与状态判断：谁先拿到锁谁完成
+    流转，另一个事务随后看到 EXPIRED，不会再写第二条 approval_expired 事件。
+    等待中的 Run 同步判为失败，避免留下无人处理的 waiting_approval。
+    """
+
+    now = await db.scalar(select(func.clock_timestamp()))
+    approval.status = ApprovalStatus.EXPIRED
+    approval.decision = ApprovalDecision.EXPIRED
+    approval.decided_by = None
+    approval.decided_at = now
+    approval.rejection_reason = None
+
+    await record_approval_event(
+        db,
+        approval.run_id,
+        event_type=RunEventType.APPROVAL_EXPIRED,
+        attempt=approval.attempt,
+        approval_id=approval.id,
+    )
+    # 过期审批不会产生恢复任务；若此前误建了任务，一并取消。
+    await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
+
+    if (
+        run is not None
+        and run.status == AgentRunStatus.WAITING_APPROVAL
+        and run.attempt == approval.attempt
+    ):
+        run.status = AgentRunStatus.FAILED
+        run.error = APPROVAL_TIMEOUT_ERROR
+        run.finished_at = now
+        run.deadline_at = None
+        await record_status_event(
+            db,
+            run.id,
+            status=AgentRunStatus.FAILED,
+            attempt=run.attempt,
+            error=APPROVAL_TIMEOUT_ERROR,
+        )
+
+
 async def approve(
     db: AsyncSession,
     *,
@@ -241,6 +293,13 @@ async def approve(
         return approval
     if approval.status != ApprovalStatus.PENDING:
         raise ApprovalConflict("只有待审批的审批单可以批准。")
+
+    # 审批过期后即使后台扫描还没跑到，也不能再被批准：
+    # 在同一个事务里完成 EXPIRED 流转并写事件，然后返回 409。
+    if await _is_expired(db, approval):
+        await _expire_locked_approval(db, approval, run)
+        await db.commit()
+        raise ApprovalConflict("审批单已过期，不能批准。")
 
     _ensure_can_decide(run, approval, approver_id)
 
@@ -280,6 +339,12 @@ async def reject(
         return approval
     if approval.status != ApprovalStatus.PENDING:
         raise ApprovalConflict("只有待审批的审批单可以拒绝。")
+
+    # 过期与批准一样在决策时校验，避免过期单被拒绝成功。
+    if await _is_expired(db, approval):
+        await _expire_locked_approval(db, approval, run)
+        await db.commit()
+        raise ApprovalConflict("审批单已过期，不能拒绝。")
 
     _ensure_can_decide(run, approval, approver_id)
 
@@ -417,35 +482,7 @@ async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
         if approval.expires_at > now:
             continue
 
-        approval.status = ApprovalStatus.EXPIRED
-        approval.decision = ApprovalDecision.EXPIRED
-        approval.decided_at = now
-        await record_approval_event(
-            db,
-            approval.run_id,
-            event_type=RunEventType.APPROVAL_EXPIRED,
-            attempt=approval.attempt,
-            approval_id=approval.id,
-        )
-        await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
-
-        if (
-            run is not None
-            and run.status == AgentRunStatus.WAITING_APPROVAL
-            and run.attempt == approval.attempt
-        ):
-            run.status = AgentRunStatus.FAILED
-            run.error = APPROVAL_TIMEOUT_ERROR
-            run.finished_at = now
-            run.deadline_at = None
-            await record_status_event(
-                db,
-                run.id,
-                status=AgentRunStatus.FAILED,
-                attempt=run.attempt,
-                error=APPROVAL_TIMEOUT_ERROR,
-            )
-
+        await _expire_locked_approval(db, approval, run)
         expired_count += 1
 
     return expired_count
