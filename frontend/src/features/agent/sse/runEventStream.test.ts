@@ -656,3 +656,180 @@ describe('RunEvent 事件类型与专属字段', () => {
     expect(events[1].error_type).toBe('RuntimeError')
   })
 })
+
+const APPROVAL_ID = '44444444-4444-4444-4444-444444444444'
+
+const APPROVAL_TYPES = [
+  'approval_requested',
+  'approval_resolved',
+  'approval_expired',
+  'approval_cancelled',
+] as const
+
+/** 构造一条审批事件帧：默认字段全部合法，overrides 用于制造非法数据。 */
+function approvalFrame(seq: number, overrides: Record<string, unknown> = {}) {
+  return rawFrame(seq, {
+    event_type: 'approval_requested',
+    status: null,
+    approval_id: APPROVAL_ID,
+    ...overrides,
+  })
+}
+
+describe('审批事件协议校验', () => {
+  it('四种审批事件全部交付，approval_id 保留且订阅不中断', async () => {
+    const { impl, calls } = fetchStub([
+      sseResponse([
+        ...APPROVAL_TYPES.map((eventType, index) =>
+          approvalFrame(index + 1, { event_type: eventType }),
+        ),
+        eventFrame(5, 'completed'),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: (event) => { events.push(event) },
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => events.length === 5)
+    expect(errors).toEqual([])
+    expect(calls).toHaveLength(1)
+    expect(events.map((event) => event.event_type)).toEqual([
+      ...APPROVAL_TYPES,
+      'status_changed',
+    ])
+    expect(events.slice(0, 4).map((event) => event.approval_id)).toEqual(
+      Array(4).fill(APPROVAL_ID),
+    )
+    // 审批事件只携带 approval_id，其余专属字段必须为空。
+    for (const event of events.slice(0, 4)) {
+      expect(event.status).toBeNull()
+      expect(event.step_id).toBeNull()
+      expect(event.step_name).toBeNull()
+      expect(event.tool_id).toBeNull()
+      expect(event.tool_name).toBeNull()
+      expect(event.success).toBeNull()
+      expect(event.error_type).toBeNull()
+      expect(event.error).toBeNull()
+    }
+    // 追加的终态事件正常交付，且没有 approval_id。
+    expect(events[4].status).toBe('completed')
+    expect(events[4].approval_id).toBeNull()
+  })
+
+  const ILLEGAL_APPROVAL_EVENTS: [string, Record<string, unknown>][] = [
+    ['缺少 approval_id', { approval_id: undefined }],
+    ['approval_id 不是字符串', { approval_id: 123 }],
+    ['携带 tool_id', { tool_id: TOOL_ID }],
+    ['携带 tool_name', { tool_name: 'get_ticket_tool' }],
+    ['携带 step_id', { step_id: '33333333-3333-3333-3333-333333333333' }],
+    ['携带 step_name', { step_name: 'agent' }],
+    ['携带非 null 的 status', { status: 'running' }],
+    ['携带 success', { success: true }],
+    ['携带 error', { error: '不应该有错误信息' }],
+    ['携带 error_type', { error_type: 'RuntimeError' }],
+  ]
+
+  it.each(ILLEGAL_APPROVAL_EVENTS)(
+    '审批事件%s时按协议错误拒绝且不重连',
+    async (_label, overrides) => {
+      const { impl, calls } = fetchStub([
+        sseResponse([approvalFrame(1, overrides)]),
+        sseResponse([eventFrame(2, 'completed')]),
+      ])
+      const events: RunEventPayload[] = []
+      const errors: SseErrorCode[] = []
+      subscribe({
+        fetchImpl: impl,
+        onEvent: (event) => { events.push(event) },
+        onError: (error) => errors.push(error.code),
+      })
+
+      await waitFor(() => errors.length === 1)
+      expect(errors[0]).toBe('parse')
+      expect(events).toEqual([])
+      // parse 错误不可重试：只发起过一次连接。
+      expect(calls).toHaveLength(1)
+    },
+  )
+
+  it('非审批事件携带非 null approval_id 时拒绝', async () => {
+    const illegalEvents: Record<string, unknown>[] = [
+      { event_type: 'status_changed', status: 'running', approval_id: APPROVAL_ID },
+      {
+        event_type: 'tool_started',
+        status: null,
+        tool_id: TOOL_ID,
+        tool_name: 'get_ticket_tool',
+        approval_id: APPROVAL_ID,
+      },
+      {
+        event_type: 'step_started',
+        status: null,
+        step_id: '33333333-3333-3333-3333-333333333333',
+        step_name: 'agent',
+        approval_id: APPROVAL_ID,
+      },
+    ]
+
+    for (const [index, payload] of illegalEvents.entries()) {
+      const { impl, calls } = fetchStub([
+        sseResponse([rawFrame(index + 1, payload)]),
+        sseResponse([eventFrame(index + 2, 'completed')]),
+      ])
+      const events: RunEventPayload[] = []
+      const errors: SseErrorCode[] = []
+      subscribe({
+        fetchImpl: impl,
+        onEvent: (event) => { events.push(event) },
+        onError: (error) => errors.push(error.code),
+      })
+
+      await waitFor(() => errors.length === 1)
+      expect(errors[0]).toBe('parse')
+      expect(events).toEqual([])
+      expect(calls).toHaveLength(1)
+    }
+  })
+
+  it('旧的非审批事件缺少 approval_id 字段时按 null 兼容', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'step_started',
+          status: null,
+          step_id: '33333333-3333-3333-3333-333333333333',
+          step_name: 'agent',
+        }),
+        rawFrame(2, {
+          event_type: 'tool_started',
+          status: null,
+          tool_id: TOOL_ID,
+          tool_name: 'get_ticket_tool',
+        }),
+        rawFrame(3, { event_type: 'status_changed', status: 'running' }),
+        eventFrame(4, 'completed'),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: (event) => { events.push(event) },
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => events.length === 4)
+    expect(errors).toEqual([])
+    expect(events.map((event) => event.approval_id)).toEqual([null, null, null, null])
+    expect(events.map((event) => event.event_type)).toEqual([
+      'step_started',
+      'tool_started',
+      'status_changed',
+      'status_changed',
+    ])
+  })
+})
