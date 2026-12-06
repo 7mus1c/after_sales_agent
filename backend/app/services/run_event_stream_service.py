@@ -68,6 +68,11 @@ def format_event(event: RunEvent) -> str:
         "success": event.success,
         "error_type": event.error_type,
         "approval_id": str(event.approval_id) if event.approval_id else None,
+        # 知识检索事件的专属字段；其他事件为 null。
+        "knowledge_search_id": (
+            str(event.knowledge_search_id) if event.knowledge_search_id else None
+        ),
+        "hit_count": event.hit_count,
         "created_at": event.created_at.isoformat(),
     }
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

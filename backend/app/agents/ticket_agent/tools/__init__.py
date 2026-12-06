@@ -5,9 +5,16 @@
 """
 
 from app.agents.ticket_agent.tools.after_sales_tools import AFTER_SALES_TOOLS
+from app.agents.ticket_agent.tools.knowledge_tools import KNOWLEDGE_TOOLS
 from app.agents.ticket_agent.tools.order_tools import ORDER_TOOLS
 from app.agents.ticket_agent.tools.ticket_tools import TICKET_TOOLS
 
-ALL_TOOLS = [*TICKET_TOOLS, *ORDER_TOOLS, *AFTER_SALES_TOOLS]
+ALL_TOOLS = [*TICKET_TOOLS, *ORDER_TOOLS, *AFTER_SALES_TOOLS, *KNOWLEDGE_TOOLS]
 
-__all__ = ["AFTER_SALES_TOOLS", "ALL_TOOLS", "ORDER_TOOLS", "TICKET_TOOLS"]
+__all__ = [
+    "AFTER_SALES_TOOLS",
+    "ALL_TOOLS",
+    "KNOWLEDGE_TOOLS",
+    "ORDER_TOOLS",
+    "TICKET_TOOLS",
+]

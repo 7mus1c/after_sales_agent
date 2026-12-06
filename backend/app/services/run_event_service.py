@@ -34,6 +34,12 @@ _APPROVAL_EVENT_TYPES = frozenset({
     RunEventType.APPROVAL_CANCELLED,
 })
 
+_KNOWLEDGE_EVENT_TYPES = frozenset({
+    RunEventType.KNOWLEDGE_SEARCH_STARTED,
+    RunEventType.KNOWLEDGE_SEARCH_COMPLETED,
+    RunEventType.KNOWLEDGE_SEARCH_FAILED,
+})
+
 # Step / Tool 事件在正常执行（RUNNING）和审批恢复（WAITING_APPROVAL）期间都允许写入。
 EXECUTING_STATUSES = frozenset({
     AgentRunStatus.RUNNING,
@@ -52,6 +58,8 @@ def _validate_event_structure(
     error_type: str | None = None,
     error: str | None = None,
     approval_id: UUID | None = None,
+    knowledge_search_id: UUID | None = None,
+    hit_count: int | None = None,
 ) -> None:
     """Python 层事件结构校验；数据库 CHECK 约束是第二层保护。"""
 
@@ -59,6 +67,8 @@ def _validate_event_structure(
     # 否则 1/0 会被当作布尔值写入，非法类型也不能在 Python 层及时暴露。
     if success is not None and type(success) is not bool:
         raise ValueError("success 只允许 True/False/None。")
+    if hit_count is not None and (type(hit_count) is not int or hit_count < 0):
+        raise ValueError("hit_count 只允许非负整数。")
 
     if event_type == RunEventType.STATUS_CHANGED:
         if status is None:
@@ -71,6 +81,8 @@ def _validate_event_structure(
             raise ValueError("status_changed 事件不能携带 success/error_type。")
         if approval_id is not None:
             raise ValueError("status_changed 事件不能携带 approval_id。")
+        if knowledge_search_id is not None or hit_count is not None:
+            raise ValueError("status_changed 事件不能携带知识检索字段。")
         return
 
     if event_type in _STEP_EVENT_TYPES:
@@ -84,6 +96,8 @@ def _validate_event_structure(
             raise ValueError("Step 事件不能携带 success/error_type。")
         if approval_id is not None:
             raise ValueError("Step 事件不能携带 approval_id。")
+        if knowledge_search_id is not None or hit_count is not None:
+            raise ValueError("Step 事件不能携带知识检索字段。")
         return
 
     if event_type in _TOOL_EVENT_TYPES:
@@ -95,6 +109,8 @@ def _validate_event_structure(
             raise ValueError("Tool 事件必须携带 tool_id 和 tool_name。")
         if approval_id is not None:
             raise ValueError("Tool 事件不能携带 approval_id。")
+        if knowledge_search_id is not None or hit_count is not None:
+            raise ValueError("Tool 事件不能携带知识检索字段。")
         if event_type == RunEventType.TOOL_STARTED:
             if success is not None or error_type is not None or error is not None:
                 raise ValueError("tool_started 事件不能携带 success/error_type/error。")
@@ -119,6 +135,35 @@ def _validate_event_structure(
             raise ValueError("审批事件不能携带 tool_id/tool_name。")
         if success is not None or error_type is not None or error is not None:
             raise ValueError("审批事件不能携带 success/error_type/error。")
+        if knowledge_search_id is not None or hit_count is not None:
+            raise ValueError("审批事件不能携带知识检索字段。")
+        return
+
+    if event_type in _KNOWLEDGE_EVENT_TYPES:
+        if knowledge_search_id is None:
+            raise ValueError("知识检索事件必须携带 knowledge_search_id。")
+        # 知识事件不与状态、Step、Tool、审批字段混用。
+        if status is not None or step_id is not None or step_name is not None:
+            raise ValueError("知识检索事件不能携带状态/Step 字段。")
+        if tool_id is not None or tool_name is not None:
+            raise ValueError("知识检索事件不能携带 Tool 字段。")
+        if success is not None or error_type is not None or approval_id is not None:
+            raise ValueError("知识检索事件不能携带 success/error_type/approval_id。")
+        if event_type == RunEventType.KNOWLEDGE_SEARCH_STARTED:
+            if error is not None or hit_count is not None:
+                raise ValueError("knowledge_search_started 不能携带 error/hit_count。")
+            return
+        if event_type == RunEventType.KNOWLEDGE_SEARCH_COMPLETED:
+            if hit_count is None:
+                raise ValueError("knowledge_search_completed 必须携带 hit_count。")
+            if error is not None:
+                raise ValueError("knowledge_search_completed 不能携带 error。")
+            return
+        # KNOWLEDGE_SEARCH_FAILED：只允许安全错误摘要。
+        if hit_count is not None:
+            raise ValueError("knowledge_search_failed 不能携带 hit_count。")
+        if not error:
+            raise ValueError("knowledge_search_failed 必须携带安全 error。")
         return
 
     raise ValueError(f"未知的事件类型：{event_type}")
@@ -139,6 +184,8 @@ async def record_event(
     success: bool | None = None,
     error_type: str | None = None,
     approval_id: UUID | None = None,
+    knowledge_search_id: UUID | None = None,
+    hit_count: int | None = None,
 ) -> RunEvent:
     """统一事件写入入口。
 
@@ -159,6 +206,8 @@ async def record_event(
         error_type,
         error,
         approval_id,
+        knowledge_search_id,
+        hit_count,
     )
 
     last_seq = await db.scalar(
@@ -178,6 +227,8 @@ async def record_event(
         success=success,
         error_type=error_type,
         approval_id=approval_id,
+        knowledge_search_id=knowledge_search_id,
+        hit_count=hit_count,
     )
     db.add(event)
     # 立即执行 INSERT 但不提交：约束错误在这里暴露，事件与业务变更同进同退。
@@ -363,6 +414,42 @@ async def record_approval_event(
     )
 
 
+async def record_knowledge_event(
+    db: AsyncSession,
+    run_id: UUID,
+    *,
+    event_type: RunEventType,
+    attempt: int,
+    knowledge_search_id: UUID,
+    hit_count: int | None = None,
+    error: str | None = None,
+) -> RunEvent | None:
+    """写入一条知识检索事件，事务由调用方控制。
+
+    与 Step/Tool/审批事件共用同一行锁与 seq 序列；失败时只保存安全的
+    错误摘要（调用方负责裁剪），不会把检索原文或异常堆栈写入事件表。
+    """
+
+    if event_type not in _KNOWLEDGE_EVENT_TYPES:
+        raise ValueError(
+            "record_knowledge_event 只允许 KNOWLEDGE_SEARCH_* 事件，"
+            f"收到：{event_type}"
+        )
+
+    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+        return None
+
+    return await record_event(
+        db,
+        run_id,
+        event_type=event_type,
+        attempt=attempt,
+        error=error,
+        knowledge_search_id=knowledge_search_id,
+        hit_count=hit_count,
+    )
+
+
 async def list_run_events(
     db: AsyncSession, run_id: UUID, after_seq: int = 0, limit: int | None = None
 ) -> list[RunEvent]:
@@ -398,6 +485,8 @@ async def record_logical_event(
     success: bool | None = None,
     error_type: str | None = None,
     approval_id: UUID | None = None,
+    knowledge_search_id: UUID | None = None,
+    hit_count: int | None = None,
 ) -> RunEvent | None:
     """写入一条带逻辑身份的事件；重复投递命中唯一约束时直接忽略。
 
@@ -416,6 +505,8 @@ async def record_logical_event(
         error_type,
         error,
         approval_id,
+        knowledge_search_id,
+        hit_count,
     )
 
     if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
@@ -440,6 +531,8 @@ async def record_logical_event(
             success=success,
             error_type=error_type,
             approval_id=approval_id,
+            knowledge_search_id=knowledge_search_id,
+            hit_count=hit_count,
             logical_event_key=logical_event_key,
         )
         .on_conflict_do_nothing(constraint="uq_run_events_run_logical_key")

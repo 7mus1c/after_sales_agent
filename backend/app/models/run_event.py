@@ -25,7 +25,8 @@ class RunEventType(StrEnum):
     status_changed：Run 生命周期状态变更；
     step_*：一次节点执行（LangGraph 节点 run）的生命周期事件；
     tool_*：一次业务工具调用（LangChain Tool Runnable run）的生命周期事件；
-    approval_*：人工审批单的生命周期事件。
+    approval_*：人工审批单的生命周期事件；
+    knowledge_search_*：一次知识库检索的生命周期事件。
     """
 
     STATUS_CHANGED = "status_changed"
@@ -39,6 +40,11 @@ class RunEventType(StrEnum):
     APPROVAL_RESOLVED = "approval_resolved"
     APPROVAL_EXPIRED = "approval_expired"
     APPROVAL_CANCELLED = "approval_cancelled"
+    # 知识库检索的生命周期事件：与工具事件分离，前端 Timeline 可单独展示
+    # 「开始检索 / 完成（命中 N 条）/ 失败」，但不暴露检索原文。
+    KNOWLEDGE_SEARCH_STARTED = "knowledge_search_started"
+    KNOWLEDGE_SEARCH_COMPLETED = "knowledge_search_completed"
+    KNOWLEDGE_SEARCH_FAILED = "knowledge_search_failed"
 
 
 def _sql_in(enum: type[StrEnum]) -> str:
@@ -104,6 +110,15 @@ class RunEvent(Base):
         nullable=True,
         comment="关联的审批单 ID；仅 approval_* 事件有值",
     )
+    knowledge_search_id: Mapped[UUID | None] = mapped_column(
+        Uuid(),
+        nullable=True,
+        comment="一次知识库检索的稳定 ID；仅 knowledge_search_* 事件有值",
+    )
+    hit_count: Mapped[int | None] = mapped_column(
+        nullable=True,
+        comment="检索命中的切片数量；仅 knowledge_search_completed 事件有值",
+    )
     logical_event_key: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,
@@ -136,43 +151,71 @@ class RunEvent(Base):
             f"status IN ({_sql_in(AgentRunStatus)})", name="ck_run_events_status"
         ),
         # 事件结构：每类事件只允许携带自己专属的字段，其余必须为 NULL。
-        # - status_changed：必带 status，不得携带 step/tool/approval 字段；
-        # - step_*：必带 step_id/step_name，status 与 tool/approval 字段必须为 NULL；
+        # - status_changed：必带 status，不得携带 step/tool/approval/knowledge 字段；
+        # - step_*：必带 step_id/step_name，status 与 tool/approval/knowledge 字段必须为 NULL；
         # - tool_started：必带 tool_id/tool_name，无 success/error/error_type；
         # - tool_completed：必带 tool_id/tool_name，success 可为 true/false/NULL；
         # - tool_failed：必带 tool_id/tool_name，可带 error_type 与 error；
-        # - approval_*：必带 approval_id，status 与 step/tool 字段必须为 NULL。
+        # - approval_*：必带 approval_id，status 与 step/tool/knowledge 字段必须为 NULL；
+        # - knowledge_search_started：必带 knowledge_search_id，其余专属字段为空；
+        # - knowledge_search_completed：必带 knowledge_search_id 与 hit_count；
+        # - knowledge_search_failed：必带 knowledge_search_id 与安全 error。
         CheckConstraint(
             "(event_type = 'status_changed' AND status IS NOT NULL "
             "AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NULL AND tool_name IS NULL "
             "AND success IS NULL AND error_type IS NULL "
-            "AND approval_id IS NULL) "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NULL AND hit_count IS NULL) "
             "OR (event_type IN ('step_started', 'step_completed', 'step_failed') "
             "AND status IS NULL AND step_id IS NOT NULL AND step_name IS NOT NULL "
             "AND tool_id IS NULL AND tool_name IS NULL "
             "AND success IS NULL AND error_type IS NULL "
-            "AND approval_id IS NULL) "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NULL AND hit_count IS NULL) "
             "OR (event_type = 'tool_started' "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
             "AND success IS NULL AND error_type IS NULL AND error IS NULL "
-            "AND approval_id IS NULL) "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NULL AND hit_count IS NULL) "
             "OR (event_type = 'tool_completed' "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
             "AND error_type IS NULL AND error IS NULL "
-            "AND approval_id IS NULL) "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NULL AND hit_count IS NULL) "
             "OR (event_type = 'tool_failed' "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NOT NULL AND tool_name IS NOT NULL "
-            "AND success IS NULL AND approval_id IS NULL) "
+            "AND success IS NULL AND approval_id IS NULL "
+            "AND knowledge_search_id IS NULL AND hit_count IS NULL) "
             "OR (event_type IN ('approval_requested', 'approval_resolved', "
             "'approval_expired', 'approval_cancelled') "
             "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
             "AND tool_id IS NULL AND tool_name IS NULL "
             "AND success IS NULL AND error_type IS NULL AND error IS NULL "
-            "AND approval_id IS NOT NULL)",
+            "AND approval_id IS NOT NULL "
+            "AND knowledge_search_id IS NULL AND hit_count IS NULL) "
+            "OR (event_type = 'knowledge_search_started' "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NULL AND tool_name IS NULL "
+            "AND success IS NULL AND error_type IS NULL AND error IS NULL "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NOT NULL AND hit_count IS NULL) "
+            "OR (event_type = 'knowledge_search_completed' "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NULL AND tool_name IS NULL "
+            "AND success IS NULL AND error_type IS NULL AND error IS NULL "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NOT NULL AND hit_count IS NOT NULL "
+            "AND hit_count >= 0) "
+            "OR (event_type = 'knowledge_search_failed' "
+            "AND status IS NULL AND step_id IS NULL AND step_name IS NULL "
+            "AND tool_id IS NULL AND tool_name IS NULL "
+            "AND success IS NULL AND error_type IS NULL AND error IS NOT NULL "
+            "AND approval_id IS NULL "
+            "AND knowledge_search_id IS NOT NULL AND hit_count IS NULL)",
             name="ck_run_events_event_structure",
         ),
         {"comment": "Run 事件表，按序号保存状态变更历史"},

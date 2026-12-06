@@ -449,3 +449,64 @@ describe('AgentPage Run 历史事件时间线', () => {
     expect(screen.getAllByRole('listitem')[0].textContent).toContain('排队中')
   })
 })
+
+describe('AgentPage 知识库引用', () => {
+  function renderPage() {
+    return render(
+      <AgentChatProvider>
+        <AgentPage />
+      </AgentChatProvider>,
+    )
+  }
+
+  it('completed Run 展示后端生成的真实引用', async () => {
+    mocks.getAgentRun.mockResolvedValue({
+      run_id: RUN_ID,
+      status: 'completed',
+      result: '签收后 7 天内可以申请退货。',
+      citations: [
+        {
+          citation_id: 'cit-chunk-1',
+          document_id: 'doc-1',
+          document_version_id: 'v1',
+          chunk_id: 'chunk-1',
+          document_title: '退款政策',
+          page_number: 1,
+          section_title: '退款时效',
+          excerpt: '退款将在审核通过后 3 个工作日内原路退回。',
+        },
+      ],
+      message: '',
+      attempt: 1,
+      created_at: '',
+      started_at: null,
+      finished_at: null,
+      ticket_id: null,
+      error: null,
+    })
+    renderPage()
+    await send()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'completed'))
+    await waitFor(() => expect(screen.getByTestId('agent-citations')).toBeTruthy())
+
+    expect(screen.getByText('知识库来源（1）')).toBeTruthy()
+    expect(screen.getByText('退款政策')).toBeTruthy()
+    expect(screen.getByText(/退款时效/)).toBeTruthy()
+  })
+
+  it('failed Run 的残留引用不渲染', async () => {
+    mocks.getAgentRun.mockResolvedValue({
+      run_id: RUN_ID, status: 'failed', result: null, citations: [],
+      message: '', attempt: 1, created_at: '', started_at: null,
+      finished_at: null, ticket_id: null, error: '模型不可用',
+    })
+    renderPage()
+    await send()
+    await waitFor(() => expect(subscribeCalls.length).toBe(1))
+    await emit(eventFrame(1, 'failed', { error: '模型不可用' }))
+
+    await waitFor(() => expect(screen.getAllByText('模型不可用').length).toBeGreaterThan(0))
+    expect(screen.queryByTestId('agent-citations')).toBeNull()
+  })
+})

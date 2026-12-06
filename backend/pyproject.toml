@@ -17,11 +17,16 @@ dependencies = [
     "langgraph>=1.2.24",
     "langgraph-checkpoint-postgres>=2.0.0",
     "langsmith>=0.16.3",
+    "pgvector>=0.5.1",
     "pwdlib[argon2]>=0.4.2",
     "pydantic-settings>=2.16.3",
     "pyjwt[crypto]>=2.15.1",
+    "pypdf>=7.3.0",
+    "python-docx>=1.2.0",
+    "python-multipart>=0.0.34",
     "sqlalchemy[asyncio]>=2.1.9",
     "uvicorn[standard]>=0.54.0",
+    "volcengine-python-sdk>=5.0.62",
 ]
 
 [build-system]

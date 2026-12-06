@@ -208,6 +208,9 @@ describe('mergeTimelineEvents', () => {
       success: null,
       errorType: null,
       approvalId: null,
+      // 第十三章扩展：历史事件没有知识检索字段时归一化为 null。
+      knowledgeSearchId: null,
+      hitCount: null,
       createdAt: '2026-12-05T10:00:00.123456Z',
       source: 'history',
     })

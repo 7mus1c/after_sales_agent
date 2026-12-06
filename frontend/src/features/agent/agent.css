@@ -86,3 +86,21 @@
   font-size: .74rem; overflow-wrap: anywhere;
 }
 .timeline-approval-link { font-size: .76rem; text-underline-offset: 3px; }
+
+/* —— 知识检索事件（第十三章）：只展示检索阶段与命中数，不展示检索原文 —— */
+.timeline-item.timeline-knowledge-search-started,
+.timeline-item.timeline-knowledge-search-completed,
+.timeline-item.timeline-knowledge-search-failed {
+  border-left: 3px solid #9ec5b2;
+  background: #f7fbf8;
+}
+.timeline-item.timeline-knowledge-search-failed {
+  border-left-color: #e3b4ae;
+  background: #fffafa;
+}
+.timeline-knowledge-badge {
+  padding: 1px 8px; border-radius: 999px; font-weight: 650;
+  background: var(--pale); color: var(--green);
+}
+.timeline-knowledge-state { font-weight: 650; color: var(--green); }
+.timeline-item.timeline-knowledge-search-failed .timeline-knowledge-state { color: #842424; }

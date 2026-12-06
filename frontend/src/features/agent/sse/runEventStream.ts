@@ -30,7 +30,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 对 JSON 解析结果做运行时校验，并确认 run_id 与当前订阅一致。
  * 按 event_type 分别校验专属字段：status_changed 只带 status；
  * step_* 只带 step_id/step_name；tool_* 只带 tool_* 与 success/error_type；
- * approval_* 只带 approval_id。
+ * approval_* 只带 approval_id；knowledge_search_* 只带 knowledge_search_id/hit_count。
  */
 function validateRunEvent(value: unknown, runId: string): RunEventPayload | null {
   if (!isRecord(value)) return null
@@ -82,16 +82,29 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
   const errorType = readOptionalString(value.error_type)
   // 旧数据可能没有该字段：缺失按 null 处理；approval_* 事件必须携带。
   const approvalId = readOptionalString(value.approval_id)
+  // 知识检索事件字段同样兼容旧后端（缺失按 null）。
+  const knowledgeSearchId = readOptionalString(value.knowledge_search_id)
   if (
     !stepId.ok ||
     !stepName.ok ||
     !toolId.ok ||
     !toolName.ok ||
     !errorType.ok ||
-    !approvalId.ok
+    !approvalId.ok ||
+    !knowledgeSearchId.ok
   ) {
     return null
   }
+  if (
+    value.hit_count !== null &&
+    value.hit_count !== undefined &&
+    (typeof value.hit_count !== 'number' ||
+      !Number.isInteger(value.hit_count) ||
+      value.hit_count < 0)
+  ) {
+    return null
+  }
+  const hitCount = typeof value.hit_count === 'number' ? value.hit_count : null
   if (value.success !== null && value.success !== undefined && typeof value.success !== 'boolean') {
     return null
   }
@@ -102,24 +115,34 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
   if (eventType === 'status_changed') {
     if (stepId.value || stepName.value || toolId.value || toolName.value) return null
     if (success !== null || errorType.value || approvalId.value) return null
+    if (knowledgeSearchId.value || hitCount !== null) return null
   } else if (eventType.startsWith('step_')) {
     if (!stepId.value || !stepName.value) return null
     if (toolId.value || toolName.value || success !== null || errorType.value) return null
-    if (approvalId.value) return null
+    if (approvalId.value || knowledgeSearchId.value || hitCount !== null) return null
   } else if (eventType.startsWith('tool_')) {
     if (!toolId.value || !toolName.value) return null
     if (stepId.value || stepName.value) return null
-    if (approvalId.value) return null
+    if (approvalId.value || knowledgeSearchId.value || hitCount !== null) return null
     if (eventType === 'tool_completed' && errorType.value) return null
     if (eventType !== 'tool_completed' && success !== null) return null
     if (eventType !== 'tool_failed' && errorType.value) return null
     // 与后端 CHECK 一致：只有 tool_failed 允许携带 error。
     if (eventType !== 'tool_failed' && error !== null) return null
+  } else if (eventType.startsWith('knowledge_search_')) {
+    // 知识检索：必须带 knowledge_search_id，不得与 step/tool/审批字段混用。
+    if (!knowledgeSearchId.value) return null
+    if (stepId.value || stepName.value || toolId.value || toolName.value) return null
+    if (success !== null || errorType.value || approvalId.value) return null
+    if (eventType === 'knowledge_search_started' && (hitCount !== null || error !== null)) return null
+    if (eventType === 'knowledge_search_completed' && (hitCount === null || error !== null)) return null
+    if (eventType === 'knowledge_search_failed' && (hitCount !== null || !error)) return null
   } else {
     // approval_*：必须携带 approval_id，不得携带 step/tool/success/error 字段。
     if (!approvalId.value) return null
     if (stepId.value || stepName.value || toolId.value || toolName.value) return null
     if (success !== null || errorType.value || error !== null) return null
+    if (knowledgeSearchId.value || hitCount !== null) return null
   }
 
   return {
@@ -136,6 +159,8 @@ function validateRunEvent(value: unknown, runId: string): RunEventPayload | null
     success,
     error_type: errorType.value,
     approval_id: approvalId.value,
+    knowledge_search_id: knowledgeSearchId.value,
+    hit_count: hitCount,
     created_at: value.created_at,
   }
 }

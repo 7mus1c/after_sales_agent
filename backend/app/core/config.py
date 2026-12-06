@@ -35,6 +35,47 @@ class Settings(BaseSettings):
     # 高风险工具执行前的人工审批开关。
     AGENT_APPROVAL_ENABLED: bool = True
 
+    # ------------------------------------------------------------------
+    # RAG 知识库 / 火山引擎 Ark Embedding
+    # ------------------------------------------------------------------
+    # Ark API Key 与推理接入点 ID。缺失时 Embedding Provider 会显式报错，
+    # 绝不静默回退到 Fake Provider。
+    ARK_API_KEY: str | None = None
+    ARK_EMBEDDING_ENDPOINT_ID: str | None = None
+    # Ark 多模态 Embedding 服务地址与模型标识。
+    ARK_EMBEDDING_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
+    ARK_EMBEDDING_MODEL: str = "doubao-embedding-vision-250615"
+    # 向量维度：已用真实 Endpoint 做 Smoke Test 确认 doubao-embedding-vision
+    # 返回 2048 维 dense embedding（2026-12-07）。该值同时用于 pgvector 列定义，
+    # 更换 Endpoint / 模型时必须重新确认维度并新建索引空间。
+    ARK_EMBEDDING_DIMENSION: int = Field(default=2048, gt=0)
+    # 单次请求超时（秒）与可恢复错误的最大重试次数。
+    ARK_EMBEDDING_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
+    ARK_EMBEDDING_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    # 文档批量 Embedding 时的并发请求数：多模态接口一次只接受一条输入，
+    # 批量能力由这里的受控并发实现。
+    ARK_EMBEDDING_CONCURRENCY: int = Field(default=4, ge=1, le=16)
+
+    # 本地文件存储根目录（相对 backend 工作目录或绝对路径）。
+    KNOWLEDGE_STORAGE_ROOT: str = "storage/knowledge"
+    # 上传文件大小上限（MB）。
+    KNOWLEDGE_MAX_FILE_SIZE_MB: int = Field(default=20, gt=0, le=200)
+    # 切片参数：目标字符数与相邻切片重叠字符数。
+    KNOWLEDGE_CHUNK_SIZE: int = Field(default=800, ge=100, le=4000)
+    KNOWLEDGE_CHUNK_OVERLAP: int = Field(default=120, ge=0, le=1000)
+    # 检索默认 Top-K、允许的最大 Top-K 与余弦相似度阈值。
+    # 0.35 来自首期真实 Ark 基线：相关问句得分约 0.42-0.73，
+    # 无关问句约 0.30-0.32。语料变化后应通过评估脚本重新校准。
+    KNOWLEDGE_TOP_K_DEFAULT: int = Field(default=5, ge=1, le=20)
+    KNOWLEDGE_TOP_K_MAX: int = Field(default=10, ge=1, le=50)
+    KNOWLEDGE_SCORE_THRESHOLD: float = Field(default=0.35, ge=-1.0, le=1.0)
+    # 摄取任务租约时长、最大尝试次数与重试退避（秒）。
+    KNOWLEDGE_INGESTION_LEASE_SECONDS: int = Field(default=120, gt=0)
+    KNOWLEDGE_INGESTION_MAX_ATTEMPTS: int = Field(default=3, gt=0)
+    KNOWLEDGE_INGESTION_RETRY_DELAY_SECONDS: int = Field(default=30, ge=0)
+    # 单批送给 Provider 的文本数量（Provider 内部再按并发数拆分请求）。
+    KNOWLEDGE_EMBEDDING_BATCH_SIZE: int = Field(default=8, ge=1, le=64)
+
     model_config = SettingsConfigDict(
         # 从项目根目录的 .env 文件读取配置
         env_file="../.env",

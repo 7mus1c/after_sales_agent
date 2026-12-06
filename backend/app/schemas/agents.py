@@ -1,10 +1,11 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.agent_run import AgentRunStatus
 from app.models.run_event import RunEventType
+from app.schemas.knowledge import Citation
 
 
 class AgentChatRequest(BaseModel):
@@ -18,6 +19,10 @@ class AgentChatRequest(BaseModel):
 class AgentChatResponse(BaseModel):
     response: str = Field(description="Agent 回复用户的消息")
     task_status: str = Field(description="当前任务状态")
+    citations: list[Citation] = Field(
+        default_factory=list,
+        description="本次回答引用的知识片段；没有检索证据时为空",
+    )
 
 
 class AgentRunAccepted(BaseModel):
@@ -47,6 +52,16 @@ class AgentRunResponse(AgentRunSummary):
     ticket_id: UUID | None
     result: str | None
     error: str | None
+    citations: list[Citation] = Field(
+        default_factory=list,
+        description="后端根据真实检索结果写入的引用；历史 Run 为空数组",
+    )
+
+    @field_validator("citations", mode="before")
+    @classmethod
+    def _empty_citations(cls, value):
+        # 历史 Run 的 citations 列是 NULL；对外统一归一化为空数组。
+        return value or []
 
 
 class AgentRunRetryRequest(BaseModel):
@@ -81,5 +96,13 @@ class RunEventResponse(BaseModel):
     error_type: str | None = Field(description="工具异常类型；仅 tool_failed 事件有值")
     approval_id: UUID | None = Field(
         description="关联的审批单 ID；仅 approval_* 事件有值"
+    )
+    knowledge_search_id: UUID | None = Field(
+        default=None,
+        description="一次知识库检索的稳定 ID；仅 knowledge_search_* 事件有值",
+    )
+    hit_count: int | None = Field(
+        default=None,
+        description="命中切片数；仅 knowledge_search_completed 事件有值",
     )
     created_at: datetime

@@ -462,7 +462,7 @@ async def test_step_events_record_lifecycle_and_share_seq(client, test_token):
     """
 
     run_id = await _submit(client, test_token)
-    run = await _claim()  # queued(1) + running(2)，attempt=1
+    await _claim()  # queued(1) + running(2)，attempt=1
     step_id = uuid4()
 
     async with TestSessionLocal.begin() as db:
@@ -556,7 +556,7 @@ async def test_step_event_rejected_for_attempt_mismatch(client, test_token):
     """G：attempt 与 Run 当前尝试不匹配时不写入，返回 None。"""
 
     run_id = await _submit(client, test_token)
-    run = await _claim()  # attempt=1
+    await _claim()  # attempt=1
 
     async with TestSessionLocal.begin() as db:
         result = await run_event_service.record_step_event(
@@ -580,7 +580,7 @@ async def test_step_event_database_constraints_reject_bad_structure(client, test
     """H：数据库事件结构 CHECK 是第二层保护。"""
 
     run_id = await _submit(client, test_token)
-    run = await _claim()  # seq 已用到 2
+    await _claim()  # seq 已用到 2
     run_uuid = UUID(run_id)
 
     # status_changed 缺少 status → 结构 CHECK 拒绝
@@ -645,7 +645,7 @@ async def test_step_event_rejected_when_session_has_stale_run_state(client, test
     """
 
     run_id = await _submit(client, test_token)
-    run = await _claim()  # running，attempt=1
+    await _claim()  # running，attempt=1
 
     session_a = TestSessionLocal()
     try:
@@ -708,7 +708,7 @@ async def test_record_event_python_validation(client, test_token):
     """record_event 的 Python 层结构校验先于数据库约束。"""
 
     run_id = await _submit(client, test_token)
-    run = await _claim()
+    await _claim()
     run_uuid = UUID(run_id)
 
     async with TestSessionLocal.begin() as db:
@@ -1144,12 +1144,17 @@ async def test_history_api_serializes_legacy_events_without_tool_fields(
             "success",
             "error_type",
             "approval_id",
+            # RAG 扩展：知识检索事件字段对历史事件统一返回 null。
+            "knowledge_search_id",
+            "hit_count",
             "created_at",
         }
     assert payload[2]["tool_id"] is None
     assert payload[2]["tool_name"] is None
     assert payload[2]["success"] is None
     assert payload[2]["error_type"] is None
+    assert payload[2]["knowledge_search_id"] is None
+    assert payload[2]["hit_count"] is None
     assert payload[2]["step_id"] == str(step_id)
 
 

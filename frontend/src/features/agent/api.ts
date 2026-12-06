@@ -1,4 +1,5 @@
 import type { AuthenticatedRequest } from '../../shared/http'
+import type { Citation } from '../knowledge/types'
 import type { RunEventStatus, RunEventType } from './sse/types'
 
 /** POST /api/v1/agent/runs 的响应结构，对应后端 AgentRunAccepted。 */
@@ -19,10 +20,15 @@ export interface AgentRunDetail {
   ticket_id: string | null
   result: string | null
   error: string | null
+  /** 后端根据真实检索写入的引用；历史 Run 可能没有该字段。 */
+  citations?: Citation[]
 }
 
 export function sendAgentMessage(api: AuthenticatedRequest, message: string) {
-  return api<{ response: string; task_status: string }>('/agent/chat', { method: 'POST', body: { message } })
+  return api<{ response: string; task_status: string; citations?: Citation[] }>(
+    '/agent/chat',
+    { method: 'POST', body: { message } },
+  )
 }
 
 export function createAgentRun(
@@ -65,6 +71,10 @@ export interface RunEventHistoryItem {
   error_type: string | null
   /** 仅 approval_* 事件有值，其余事件为 null。 */
   approval_id: string | null
+  /** 仅 knowledge_search_* 事件有值。 */
+  knowledge_search_id?: string | null
+  /** 仅 knowledge_search_completed 事件有值。 */
+  hit_count?: number | null
   created_at: string
 }
 

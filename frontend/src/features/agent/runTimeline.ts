@@ -17,6 +17,10 @@ export interface RunTimelineEvent {
   errorType: string | null
   /** 仅 approval_* 事件有值；参与内容一致性比较，避免不同审批被误判为同一事件。 */
   approvalId: string | null
+  /** 知识检索事件：一次检索的稳定 ID；非知识事件为 null。 */
+  knowledgeSearchId?: string | null
+  /** 知识检索完成时的命中数量。 */
+  hitCount?: number | null
   createdAt: string
   source: 'history' | 'sse'
 }
@@ -73,6 +77,8 @@ export function toTimelineEventFromHistory(item: RunEventHistoryItem, runId: str
     success: item.success,
     errorType: item.error_type,
     approvalId: item.approval_id ?? null,
+    knowledgeSearchId: item.knowledge_search_id ?? null,
+    hitCount: item.hit_count ?? null,
     createdAt: item.created_at,
     source: 'history',
   }
@@ -94,6 +100,8 @@ export function toTimelineEventFromSse(event: RunEventPayload): RunTimelineEvent
     success: event.success,
     errorType: event.error_type,
     approvalId: event.approval_id ?? null,
+    knowledgeSearchId: event.knowledge_search_id ?? null,
+    hitCount: event.hit_count ?? null,
     createdAt: event.created_at,
     source: 'sse',
   }
@@ -178,6 +186,8 @@ function sameContent(a: RunTimelineEvent, b: RunTimelineEvent): boolean {
     a.success === b.success &&
     a.errorType === b.errorType &&
     a.approvalId === b.approvalId &&
+    (a.knowledgeSearchId ?? null) === (b.knowledgeSearchId ?? null) &&
+    (a.hitCount ?? null) === (b.hitCount ?? null) &&
     sameCreatedAt(a.createdAt, b.createdAt)
   )
 }

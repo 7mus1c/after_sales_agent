@@ -113,7 +113,7 @@ async def test_customer_cannot_change_ticket_status_through_agent(
     4. 权限拒绝
     5. 数据库中的状态保持 open
     """
-    fake_model = FakeChatModel(
+    _fake_model = FakeChatModel(
         responses=[
             # 第一次：创建工单
             AIMessage(
@@ -153,10 +153,7 @@ async def test_customer_cannot_change_ticket_status_through_agent(
         ]
     )
 
-    graph = build_ticket_agent_graph(fake_model)
-
     # 注意：
-    # 这里使用工具执行时返回的真实工单 ID。
     # 为避免依赖固定 ID，实际测试中应从创建工具结果
     # 或数据库查询中取得该 ID，再构造后续工具调用。
     #

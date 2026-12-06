@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react'
+import type { Citation } from '../knowledge/types'
 import type { TimelineState, RunTimelineEvent } from './runTimeline'
 import type { RunEventStatus } from './sse/types'
 
@@ -31,6 +32,8 @@ export interface ChatEntry {
   /** 展示用高水位；去重权威在 Provider 的 ref Map 中。 */
   lastSeq: number
   result?: string
+  /** 知识库引用：只展示后端依据真实检索结果生成的来源。 */
+  citations?: Citation[]
   /** RunEvent.failed 携带的业务错误。 */
   error?: string
   /** completed 后详情读取失败的连接层错误，与业务 error 分开。 */

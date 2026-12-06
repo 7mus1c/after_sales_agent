@@ -22,6 +22,8 @@ async def main():
     )
 
     async with engine.begin() as connection:
+        # 知识库切片使用 pgvector；测试库同样必须先启用扩展。
+        await connection.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
         # begin() 开启事务并自动提交；run_sync 在同步上下文中执行 DDL
         # create_all 按 Base.metadata 中注册的所有模型建表（已存在则跳过）
         await connection.run_sync(Base.metadata.create_all)

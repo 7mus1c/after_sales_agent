@@ -1,0 +1,234 @@
+/* 知识库页面样式：复用全局的 panel/table/pagination/button。 */
+
+.knowledge-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  padding: 16px;
+}
+
+.knowledge-toolbar label {
+  display: grid;
+  gap: 5px;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.knowledge-toolbar input,
+.knowledge-toolbar select {
+  min-width: 140px;
+}
+
+.knowledge-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.knowledge-head h2 {
+  margin: 0;
+}
+
+.knowledge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.knowledge-title-cell {
+  display: grid;
+  gap: 3px;
+}
+
+.knowledge-title-cell a {
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.knowledge-title-cell small {
+  color: var(--muted);
+}
+
+.knowledge-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 16px;
+}
+
+.knowledge-meta dt {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.knowledge-meta dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+}
+
+.knowledge-section {
+  margin-top: 18px;
+}
+
+.knowledge-section > header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.knowledge-section h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.knowledge-hint {
+  padding: 12px 16px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.knowledge-error {
+  margin: 12px 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  color: #842424;
+  background: #fdf0ef;
+}
+
+.knowledge-upload {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+  max-width: 760px;
+}
+
+.knowledge-upload label {
+  display: grid;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.knowledge-upload input[type='file'] {
+  padding: 10px;
+  border: 1px dashed #b9c7ba;
+  border-radius: 8px;
+  background: #fbfdfb;
+}
+
+.knowledge-upload textarea {
+  min-height: 90px;
+  resize: vertical;
+}
+
+.knowledge-file-name {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.knowledge-chunks {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+.knowledge-chunk {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #fbfdfb;
+  scroll-margin-top: 90px;
+}
+
+.knowledge-chunk:target {
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px #20594022;
+}
+
+.knowledge-chunk header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.knowledge-chunk p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.knowledge-empty {
+  padding: 34px 20px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.knowledge-busy {
+  color: #78500c;
+  background: #fbf0d8;
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+/* Agent 回答下方的引用列表。 */
+.citation-panel {
+  margin-top: 10px;
+  border-top: 1px dashed var(--line);
+  padding-top: 8px;
+}
+
+.citation-panel > strong {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.citation-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.citation-list a {
+  display: block;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  text-decoration: none;
+  color: var(--ink);
+  background: #fbfdfb;
+}
+
+.citation-list a:hover {
+  border-color: var(--green);
+}
+
+.citation-list small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+
+.citation-list .citation-excerpt {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.86rem;
+  color: var(--muted);
+}

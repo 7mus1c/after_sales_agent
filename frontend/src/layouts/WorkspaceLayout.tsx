@@ -21,6 +21,7 @@ export function WorkspaceLayout() {
         <NavLink to="/refunds">退款管理</NavLink>
         <NavLink to="/exchanges">换货管理</NavLink>
         <NavLink to="/complaints">投诉管理</NavLink>
+        <NavLink to="/knowledge">知识库</NavLink>
         <NavLink to="/agent">Agent 助手</NavLink>
         <NavLink to="/approvals">审批中心</NavLink>
       </nav>

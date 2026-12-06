@@ -11,6 +11,9 @@ import { NewComplaintPage } from '../features/complaints/NewComplaintPage'
 import { ExchangeDetailPage } from '../features/exchanges/ExchangeDetailPage'
 import { ExchangeHubPage } from '../features/exchanges/ExchangeHubPage'
 import { NewExchangePage } from '../features/exchanges/NewExchangePage'
+import { KnowledgeDetailPage } from '../features/knowledge/KnowledgeDetailPage'
+import { KnowledgeListPage } from '../features/knowledge/KnowledgeListPage'
+import { KnowledgeUploadPage } from '../features/knowledge/KnowledgeUploadPage'
 import { OrderDetailPage } from '../features/orders/OrderDetailPage'
 import { OrderListPage } from '../features/orders/OrderListPage'
 import { NewRefundPage } from '../features/refunds/NewRefundPage'
@@ -80,6 +83,14 @@ const routes: RouteObject[] = [
             { index: true, element: <ComplaintListPage /> },
             { path: 'new', element: <NewComplaintPage /> },
             { path: ':complaintId', element: <ComplaintDetailPage /> },
+          ],
+        },
+        {
+          path: 'knowledge',
+          children: [
+            { index: true, element: <KnowledgeListPage /> },
+            { path: 'upload', element: <KnowledgeUploadPage /> },
+            { path: ':documentId', element: <KnowledgeDetailPage /> },
           ],
         },
         { path: 'agent', element: <AgentPage /> },

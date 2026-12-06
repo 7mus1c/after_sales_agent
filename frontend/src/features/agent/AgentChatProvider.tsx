@@ -191,6 +191,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
               ...entry,
               result: detail.result ?? '',
               reply: detail.result || '已完成（无回复内容）',
+              citations: detail.citations ?? [],
               failed: false,
               detailError: undefined,
             }))
@@ -599,6 +600,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           error: undefined,
           detailError: undefined,
           result: undefined,
+          citations: undefined,
           connection: 'connecting',
           reply: accepted.status === 'queued' ? '排队中…' : '执行中…',
         }))
@@ -688,6 +690,8 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
           error: detail.status === 'failed' ? detail.error ?? undefined : undefined,
           result:
             detail.status === 'completed' ? detail.result ?? undefined : entry.result,
+          // 只有 completed 才展示引用；失败/取消的残留引用不渲染。
+          citations: detail.status === 'completed' ? detail.citations ?? [] : entry.citations,
           failed: detail.status === 'failed',
           reply:
             detail.status === 'completed'
@@ -756,6 +760,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
             ...prev,
             runStatus: detail.status,
             failed: detail.status === 'failed',
+            citations: detail.status === 'completed' ? detail.citations ?? [] : prev.citations,
             reply:
               detail.status === 'cancelled'
                 ? '任务已取消'

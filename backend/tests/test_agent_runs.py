@@ -16,7 +16,6 @@ from app.models import (
 )
 from app.models.agent_run import AgentRunStatus
 from app.models.approval import Approval, ApprovalStatus
-from app.models.recovery_task import RecoveryTask, RecoveryTaskStatus
 from app.models.run_event import RunEventType
 from app.services import (
     agent_run_service,

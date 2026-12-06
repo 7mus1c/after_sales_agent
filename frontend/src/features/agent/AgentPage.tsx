@@ -1,5 +1,6 @@
 import type { FormEvent } from 'react'
 import { Link } from 'react-router'
+import { CitationList } from '../knowledge/CitationList'
 import { useAgentChat } from './chat'
 import { RunEventTimeline } from './RunEventTimeline'
 import {
@@ -81,6 +82,9 @@ export function AgentPage() {
                 </span>
               )}
             </div>
+            {!entry.failed && entry.citations && entry.citations.length > 0 && (
+              <CitationList citations={entry.citations} />
+            )}
             <RunEventTimeline
               timeline={entry.timeline}
               state={entry.timelineState}

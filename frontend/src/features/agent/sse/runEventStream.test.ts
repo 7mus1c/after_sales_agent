@@ -833,3 +833,86 @@ describe('审批事件协议校验', () => {
     ])
   })
 })
+
+describe('knowledge_search 事件', () => {
+  it('交付开始/完成事件并保留 knowledge_search_id 与 hit_count', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'knowledge_search_started',
+          status: null,
+          knowledge_search_id: 'search-1',
+        }),
+        rawFrame(2, {
+          event_type: 'knowledge_search_completed',
+          status: null,
+          knowledge_search_id: 'search-1',
+          hit_count: 3,
+        }),
+        eventFrame(3, 'completed'),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    subscribe({ fetchImpl: impl, onEvent: (event) => { events.push(event) } })
+
+    await waitFor(() => events.length === 3)
+    expect(events[0]).toMatchObject({
+      event_type: 'knowledge_search_started',
+      knowledge_search_id: 'search-1',
+      hit_count: null,
+    })
+    expect(events[1]).toMatchObject({
+      event_type: 'knowledge_search_completed',
+      knowledge_search_id: 'search-1',
+      hit_count: 3,
+    })
+  })
+
+  it('完成事件缺少 hit_count 时按协议错误停止，不交付该帧', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'knowledge_search_completed',
+          status: null,
+          knowledge_search_id: 'search-1',
+        }),
+        eventFrame(2, 'completed'),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    const errors: SseErrorCode[] = []
+    subscribe({
+      fetchImpl: impl,
+      onEvent: (event) => { events.push(event) },
+      onError: (error) => errors.push(error.code),
+    })
+
+    await waitFor(() => errors.length === 1)
+    expect(errors[0]).toBe('parse')
+    expect(events).toEqual([])
+  })
+
+  it('失败事件必须携带安全 error，不能携带 hit_count', async () => {
+    const { impl } = fetchStub([
+      sseResponse([
+        rawFrame(1, {
+          event_type: 'knowledge_search_failed',
+          status: null,
+          knowledge_search_id: 'search-1',
+          error: '知识库检索失败。',
+        }),
+        eventFrame(2, 'completed'),
+      ]),
+    ])
+    const events: RunEventPayload[] = []
+    subscribe({ fetchImpl: impl, onEvent: (event) => { events.push(event) } })
+
+    await waitFor(() => events.length === 2)
+    expect(events[0]).toMatchObject({
+      event_type: 'knowledge_search_failed',
+      knowledge_search_id: 'search-1',
+      hit_count: null,
+      error: '知识库检索失败。',
+    })
+  })
+})

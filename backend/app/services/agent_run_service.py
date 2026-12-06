@@ -222,6 +222,38 @@ async def retry_run(
     return run
 
 
+async def merge_citations(
+    db: AsyncSession,
+    run_id: UUID,
+    tenant_id: UUID,
+    citations: list[dict],
+) -> None:
+    """把知识检索引用合并进 Run 结果，按 citation_id 去重。
+
+    引用在检索发生时即写入 Run（与知识事件同一事务），因此：
+    - 审批恢复/Worker 崩溃后仍能读到已完成检索的引用；
+    - 模型无法伪造 citation_id，前端也不依赖模型输出拼装来源。
+    """
+
+    if not citations:
+        return
+    run = await db.scalar(
+        select(AgentRun).where(
+            AgentRun.id == run_id, AgentRun.tenant_id == tenant_id
+        )
+    )
+    if run is None:
+        return
+    merged: dict[str, dict] = {}
+    for item in run.citations or []:
+        if isinstance(item, dict) and item.get("citation_id"):
+            merged[item["citation_id"]] = item
+    for item in citations:
+        if isinstance(item, dict) and item.get("citation_id"):
+            merged[item["citation_id"]] = item
+    run.citations = list(merged.values())
+
+
 async def claim_next_run(db: AsyncSession, timeout_seconds: int) -> AgentRun | None:
     """领取最早的一条可用 Run，记录开始时间、截止时间和尝试编号。
 

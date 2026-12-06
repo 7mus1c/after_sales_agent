@@ -5,7 +5,6 @@ Step 事件通过独立短事务写入，不依赖工单长事务的提交。
 """
 
 import asyncio
-import json
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 

@@ -26,6 +26,15 @@ const APPROVAL_LABEL: Record<string, string> = {
   approval_cancelled: '审批已撤销',
 }
 
+/** 知识检索事件文案：只展示命中数量，不展示检索原文或内部异常。 */
+function knowledgeStateLabel(event: RunTimelineEvent): string {
+  if (event.eventType === 'knowledge_search_started') return '正在检索知识库'
+  if (event.eventType === 'knowledge_search_completed') {
+    return `检索完成，命中 ${event.hitCount ?? 0} 条`
+  }
+  return '检索失败，本次回答不引用知识库'
+}
+
 /**
  * Tool 事件的状态文案：明确区分「执行异常」与「执行完成但业务结果」三种情况。
  * TOOL_COMPLETED + success=null 表示业务结果未知，不等同于失败。
@@ -110,6 +119,7 @@ export function RunEventTimeline({
               data-tool-id={event.toolId ?? undefined}
               data-step-id={event.stepId ?? undefined}
               data-approval-id={event.approvalId ?? undefined}
+              data-knowledge-search-id={event.knowledgeSearchId ?? undefined}
             >
               {event.eventType === 'status_changed' && (
                 <span className={`timeline-status-badge status-${event.status}`}>
@@ -153,6 +163,14 @@ export function RunEventTimeline({
                       </a>
                     </>
                   )}
+                </>
+              )}
+              {event.eventType.startsWith('knowledge_search_') && (
+                <>
+                  <span className="timeline-knowledge-badge">知识库</span>
+                  <span className={`timeline-knowledge-state ${event.eventType}`}>
+                    {knowledgeStateLabel(event)}
+                  </span>
                 </>
               )}
               <span className="timeline-seq">#{event.seq}</span>

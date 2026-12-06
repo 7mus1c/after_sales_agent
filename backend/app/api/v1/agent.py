@@ -64,9 +64,11 @@ async def chat_agent(
     # 4. 提取最终回答
     Response = extract_agent_response(result["messages"])
 
+    # 5. 引用由后端在检索时写入可信 Context，前端只展示真实 Chunk。
     return AgentChatResponse(
         response=Response,
         task_status=result["task_status"],
+        citations=list(context.knowledge_citations.values()),
     )
 
 

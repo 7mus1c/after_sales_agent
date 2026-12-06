@@ -11,6 +11,12 @@ from app.models.complaint import Complaint, ComplaintAction
 from app.models.exchange import Exchange
 from app.models.external_operation import ExternalOperation, OutboxEvent
 from app.models.inventory import InventoryReservation, InventoryStock
+from app.models.knowledge import (
+    Document,
+    DocumentChunk,
+    DocumentVersion,
+    KnowledgeIngestionTask,
+)
 from app.models.order import Order, OrderItem
 from app.models.permission import Permission
 from app.models.recovery_task import RecoveryTask
@@ -31,10 +37,14 @@ __all__ = [
     "Approval",
     "Complaint",
     "ComplaintAction",
+    "Document",
+    "DocumentChunk",
+    "DocumentVersion",
     "Exchange",
     "ExternalOperation",
     "InventoryReservation",
     "InventoryStock",
+    "KnowledgeIngestionTask",
     "Order",
     "OrderItem",
     "OutboxEvent",

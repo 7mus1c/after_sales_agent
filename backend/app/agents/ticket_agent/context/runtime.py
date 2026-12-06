@@ -38,6 +38,13 @@ class TicketAgentContext:
     # 记录详情或写入工具实际触及的工单，只有唯一 ID 时才写入 Run。
     ticket_ids: set[UUID] = field(default_factory=set, init=False, repr=False)
 
+    # 本次运行中知识库检索命中的引用：citation_id → 结构化引用。
+    # 由 Knowledge Tool 在校验真实 Chunk 后写入；同步聊天直接从 Context 返回，
+    # 后台 Run 同时在检索发生时持久化到 AgentRun.citations。
+    knowledge_citations: dict[str, dict] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
     # 单次 Tool 调用身份映射：tool_call_id → LangGraph tool run_id。
     # 由事件流在 on_tool_start 时按 metadata.tool_call_id 精确登记，
     # 工具事务内按自己的 tool_call_id 取用，不依赖工具名或调用顺序。

@@ -11,6 +11,7 @@ from app.models.complaint import Complaint, ComplaintAction
 from app.models.exchange import Exchange
 from app.models.external_operation import ExternalOperation, OutboxEvent
 from app.models.inventory import InventoryReservation, InventoryStock
+from app.models.knowledge import Document
 from app.models.order import Order, OrderItem
 from app.models.permission import Permission
 from app.models.refund import Refund
@@ -37,6 +38,8 @@ TICKET_PERMISSIONS = [
     ("投诉读取", "complaint:read"),
     ("投诉创建", "complaint:create"),
     ("投诉处理", "complaint:update"),
+    ("知识库读取", "knowledge:read"),
+    ("知识库管理", "knowledge:manage"),
 ]
 
 CUSTOMER_PERMISSIONS = [
@@ -49,6 +52,7 @@ CUSTOMER_PERMISSIONS = [
     "exchange:create",
     "complaint:read",
     "complaint:create",
+    "knowledge:read",
 ]
 
 AGENT_PERMISSIONS = [
@@ -65,6 +69,8 @@ AGENT_PERMISSIONS = [
     "complaint:read",
     "complaint:create",
     "complaint:update",
+    "knowledge:read",
+    "knowledge:manage",
 ]
 
 
@@ -183,6 +189,9 @@ async def test_tenant():
         )
         await db.execute(delete(OrderItem).where(OrderItem.tenant_id == tenant_id))
         await db.execute(delete(Order).where(Order.tenant_id == tenant_id))
+
+        # 知识库：删除文档会级联清理版本、切片与摄取任务。
+        await db.execute(delete(Document).where(Document.tenant_id == tenant_id))
 
         # 1. 工单
         await db.execute(delete(Ticket).where(Ticket.tenant_id == tenant_id))
