@@ -415,3 +415,47 @@ describe('ApprovalPage 独立业务审批', () => {
     expect(screen.queryByTestId('approval-business-note')).toBeNull()
   })
 })
+
+describe('ApprovalPage 决策提示按审批种类区分', () => {
+  it.each([
+    ['approval-approve', 'Run 恢复由后台异步执行'],
+    ['approval-reject', 'Run 将走拒绝分支'],
+    ['approval-cancel', '等待中的 Run 由后端取消流程同步更新'],
+  ] as const)('Agent Run 审批保留 Run 语义：%s', async (testId, expected) => {
+    renderPage('/approvals?approval_id=a-1')
+    await screen.findByTestId('approval-detail')
+    await click(testId)
+    const notice = await screen.findByTestId('approval-notice')
+    expect(notice.textContent).toContain(expected)
+  })
+
+  it.each([
+    ['refund', 'approval-approve', '业务审批已批准', 'Run 恢复'],
+    ['refund', 'approval-reject', '业务审批已拒绝', '拒绝分支'],
+    ['refund', 'approval-cancel', '业务审批已撤销', 'Run'],
+    ['exchange', 'approval-approve', '业务审批已批准', 'Run 恢复'],
+    ['exchange', 'approval-reject', '业务审批已拒绝', '拒绝分支'],
+    ['exchange', 'approval-cancel', '业务审批已撤销', 'Run'],
+  ] as const)(
+    '%s 业务审批决策提示使用业务语义：%s',
+    async (businessType, testId, expected, forbidden) => {
+      mocks.getApproval.mockResolvedValue(businessApprovalOf({ business_type: businessType }))
+      mocks.approveApproval.mockResolvedValue(
+        businessApprovalOf({ business_type: businessType, status: 'approved' }),
+      )
+      mocks.rejectApproval.mockResolvedValue(
+        businessApprovalOf({ business_type: businessType, status: 'rejected' }),
+      )
+      mocks.cancelApproval.mockResolvedValue(
+        businessApprovalOf({ business_type: businessType, status: 'cancelled' }),
+      )
+      renderPage('/approvals?approval_id=biz-1')
+      await screen.findByTestId('approval-detail')
+      await click(testId)
+      const notice = await screen.findByTestId('approval-notice')
+      expect(notice.textContent).toContain(expected)
+      expect(notice.textContent).not.toContain(forbidden)
+      expect(notice.textContent).not.toContain('Run')
+    },
+  )
+})

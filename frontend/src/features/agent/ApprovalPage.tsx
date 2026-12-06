@@ -25,10 +25,18 @@ import './approval.css'
 
 const PAGE_SIZE = 20
 
-const DECISION_NOTICE: Record<ApprovalAction, string> = {
+/** Agent Run 工具审批的决策提示：Run 恢复由后台异步执行。 */
+const AGENT_DECISION_NOTICE: Record<ApprovalAction, string> = {
   approve: '已批准该审批单。Run 恢复由后台异步执行，最终状态以 Run 事件或详情为准。',
   reject: '已拒绝该审批单。Run 将走拒绝分支，最终状态以 Run 事件或详情为准。',
   cancel: '已撤销该审批单，等待中的 Run 由后端取消流程同步更新。',
+}
+
+/** 独立业务审批的决策提示：不涉及 Run，状态以关联业务单据为准。 */
+const BUSINESS_DECISION_NOTICE: Record<ApprovalAction, string> = {
+  approve: '业务审批已批准，后续处理状态以退款/换货详情为准。',
+  reject: '业务审批已拒绝，请查看关联业务单据。',
+  cancel: '业务审批已撤销，业务单据状态以服务端为准。',
 }
 
 /** 列表结果与请求键绑定：键不一致即视为加载中，避免在 effect 内同步 setState。 */
@@ -163,7 +171,11 @@ export function ApprovalPage() {
       // 只采用服务端返回的审批单，绝不据此推断 Run 的最终状态。
       if (detailKey !== null) setDetailResult({ key: detailKey, approval: updated })
       setReason('')
-      setNotice(DECISION_NOTICE[action])
+      // 提示语义按审批种类区分：业务审批没有 Run，不能展示 Run 恢复/拒绝分支文案。
+      const decisionNotice = isAgentRunApproval(target)
+        ? AGENT_DECISION_NOTICE
+        : BUSINESS_DECISION_NOTICE
+      setNotice(decisionNotice[action])
       setListRevision((value) => value + 1)
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
