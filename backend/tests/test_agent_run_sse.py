@@ -14,6 +14,7 @@ from app.services import agent_run_service, run_event_service
 from app.services import run_event_stream_service as stream_service
 from app.workers import agent_runs
 from sqlalchemy import delete, func, select, update
+
 from tests.fixtures.auth import create_test_user
 from tests.fixtures.database import TestSessionLocal
 
@@ -240,9 +241,7 @@ async def test_sse_permission_and_ownership(
     run_id = await _submit(client, test_token)
 
     async with TestSessionLocal.begin() as db:
-        await db.execute(
-            delete(AgentRun).where(AgentRun.id == UUID(run_id))
-        )
+        await db.execute(delete(AgentRun).where(AgentRun.id == UUID(run_id)))
     missing = await client.get(
         _stream_url(run_id),
         headers=_auth(test_token, **{"Last-Event-ID": "0"}),
@@ -278,9 +277,7 @@ async def test_sse_permission_and_ownership(
         )
         db.add(outsider_tenant)
         await db.flush()
-        role = Role(
-            tenant_id=outsider_tenant.id, name="Customer", code="customer"
-        )
+        role = Role(tenant_id=outsider_tenant.id, name="Customer", code="customer")
         db.add(role)
         await db.flush()
         permission_id = await db.scalar(
@@ -298,15 +295,11 @@ async def test_sse_permission_and_ownership(
             outsider_id, outsider_code, role_id, "outsider", "outsider@example.com"
         )
         assert (
-            await client.get(
-                _stream_url(other_id), headers=_auth(_token_for(outsider))
-            )
+            await client.get(_stream_url(other_id), headers=_auth(_token_for(outsider)))
         ).status_code == 404
     finally:
         async with TestSessionLocal.begin() as db:
-            await db.execute(
-                delete(UserRole).where(UserRole.tenant_id == outsider_id)
-            )
+            await db.execute(delete(UserRole).where(UserRole.tenant_id == outsider_id))
             await db.execute(delete(User).where(User.tenant_id == outsider_id))
             await db.execute(
                 delete(RolePermission).where(RolePermission.role_id == role_id)
@@ -336,7 +329,7 @@ async def test_sse_generator_receives_events_after_start(client, test_token, tes
     )
     first = asyncio.create_task(stream.__anext__())
     await asyncio.wait_for(polled.wait(), timeout=2)
-    assert "seq\":1" in await asyncio.wait_for(first, timeout=2)
+    assert 'seq":1' in await asyncio.wait_for(first, timeout=2)
 
     await _claim(run_id)
     second = await asyncio.wait_for(stream.__anext__(), timeout=2)
@@ -516,9 +509,7 @@ async def test_sse_client_disconnect_stops_generator(client, test_token, test_us
 
     detail = await client.get(f"{RUNS_URL}/{run_id}", headers=_auth(test_token))
     assert detail.json()["status"] == "queued"
-    events = await client.get(
-        f"{RUNS_URL}/{run_id}/events", headers=_auth(test_token)
-    )
+    events = await client.get(f"{RUNS_URL}/{run_id}/events", headers=_auth(test_token))
     assert len(events.json()) == 1
 
 
@@ -599,6 +590,7 @@ async def test_sse_auth_session_closed_before_stream(
     assert tracker.closed
     assert len(tracker.opened) == len(tracker.closed)
 
+
 def test_format_event_includes_step_fields():
     """J：Step 事件 SSE payload 携带 step_id 和 step_name。"""
 
@@ -643,9 +635,7 @@ def test_format_event_status_event_has_null_step_fields():
         created_at=datetime(2026, 12, 6, 0, 0, 0),
     )
 
-    data = json.loads(
-        stream_service.format_event(event).split("data: ", 1)[1].strip()
-    )
+    data = json.loads(stream_service.format_event(event).split("data: ", 1)[1].strip())
     assert data["step_id"] is None
     assert data["step_name"] is None
     assert data["status"] == "queued"
@@ -787,14 +777,17 @@ async def test_sse_pushes_tool_events_in_seq_order(client, test_token):
     assert frames[5]["data"]["error_type"] == "RuntimeError"
     assert frames[5]["data"]["success"] is None
     # 历史 API 与 SSE 字段结构一致
-    history = await client.get(
-        f"{RUNS_URL}/{run_id}/events", headers=_auth(test_token)
-    )
+    history = await client.get(f"{RUNS_URL}/{run_id}/events", headers=_auth(test_token))
     assert [
         (event["seq"], event["event_type"], event["tool_id"], event["success"])
         for event in history.json()
     ] == [
-        (frame["data"]["seq"], frame["data"]["event_type"], frame["data"]["tool_id"], frame["data"]["success"])
+        (
+            frame["data"]["seq"],
+            frame["data"]["event_type"],
+            frame["data"]["tool_id"],
+            frame["data"]["success"],
+        )
         for frame in frames
     ]
 
@@ -809,9 +802,12 @@ async def test_sse_last_event_id_resumes_after_tool_events(client, test_token):
 
     url = _stream_url(run_id)
     headers = _auth(test_token, **{"Last-Event-ID": "4"})
-    frames = [_parse(block) for block in _blocks(
-        (await client.get(f"{url}?after_seq=1", headers=headers)).text
-    )]
+    frames = [
+        _parse(block)
+        for block in _blocks(
+            (await client.get(f"{url}?after_seq=1", headers=headers)).text
+        )
+    ]
     assert [frame["id"] for frame in frames] == [5, 6, 7]
     assert [frame["data"]["event_type"] for frame in frames] == [
         "tool_started",
@@ -820,9 +816,7 @@ async def test_sse_last_event_id_resumes_after_tool_events(client, test_token):
     ]
 
 
-async def test_sse_terminal_drain_includes_tool_events(
-    client, test_token, test_user
-):
+async def test_sse_terminal_drain_includes_tool_events(client, test_token, test_user):
     """L：终态 drain 分多批补齐 Tool 事件，不跳过、不重复。"""
 
     run_id = await _submit(client, test_token)

@@ -5,8 +5,6 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select
-
 from app.core.security import create_access_token, hash_password
 from app.models import (
     AgentRun,
@@ -25,6 +23,7 @@ from app.models.recovery_task import RecoveryTaskStatus
 from app.models.run_event import RunEventType
 from app.services import approval_service
 from app.services.run_event_service import list_run_events
+from sqlalchemy import func, select
 
 from tests.fixtures.database import TestSessionLocal
 
@@ -535,9 +534,7 @@ async def test_approved_and_rejected_before_expiry_are_unaffected(client, test_a
     assert response.status_code == 200
     assert response.json()["status"] == ApprovalStatus.APPROVED
 
-    _, second_id = await _setup_run_and_approval(
-        customer, tool_call_id="tc-second"
-    )
+    _, second_id = await _setup_run_and_approval(customer, tool_call_id="tc-second")
     response = await client.post(
         f"{APPROVALS_URL}/{second_id}/reject",
         headers=_auth(_token_for(test_agent)),

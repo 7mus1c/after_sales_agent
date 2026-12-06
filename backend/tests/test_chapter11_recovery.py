@@ -12,10 +12,19 @@ from app.agents.ticket_agent.application import run_ticket_agent
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.core.config import settings
-from app.models import AgentRun, Approval, RecoveryTask, Role, Tenant, Ticket
+from app.models import (
+    AgentRun,
+    Approval,
+    RecoveryTask,
+    Role,
+    RunEvent,
+    Tenant,
+    Ticket,
+)
 from app.models.agent_run import AgentRunStatus
 from app.models.approval import ApprovalDecision, ApprovalStatus
 from app.models.recovery_task import RecoveryTaskStatus
+from app.models.run_event import RunEventType
 from app.models.tool_execution import ToolExecution
 from app.schemas.ticket import TicketCreate
 from app.services import (
@@ -287,6 +296,25 @@ async def test_worker_crash_after_checkpoint_completion_is_finalized(
             AgentRunStatus.WAITING_APPROVAL
         )
 
+    # 确认走的是 Checkpoint 收尾路径：Graph 已完成，既没有待恢复的中断，
+    # 也没有下一个待执行节点，recover_task 只会调用 _finalize_from_checkpoint。
+    snapshot = await graph.aget_state(
+        {"configurable": {"thread_id": agent_run_service.langgraph_thread_id(run)}}
+    )
+    assert not snapshot.interrupts
+    assert not snapshot.next
+
+    finalized_calls = []
+    original_finalize = agent_runs._finalize_from_checkpoint
+
+    async def spy_finalize(task, run_obj, values, *, fencing_token):
+        finalized_calls.append((run_obj.id, values.get("task_status")))
+        return await original_finalize(
+            task, run_obj, values, fencing_token=fencing_token
+        )
+
+    monkeypatch.setattr(agent_runs, "_finalize_from_checkpoint", spy_finalize)
+
     await agent_runs.recover_task(graph, task, 30)
 
     async with TestSessionLocal() as db:
@@ -296,8 +324,19 @@ async def test_worker_crash_after_checkpoint_completion_is_finalized(
             )
         ).all()
         refreshed = await db.get(AgentRun, run_id)
+        executions = await db.scalar(
+            select(func.count())
+            .select_from(ToolExecution)
+            .where(ToolExecution.run_id == run_id)
+        )
+    # 确实走了 Checkpoint 收尾分支，而不是普通恢复完成分支。
+    assert finalized_calls == [(run_id, "completed")]
     assert len(tickets) == 1
     assert refreshed.status == AgentRunStatus.COMPLETED
+    # 工单 ID 必须从已持久化的工具输出恢复，不能丢失。
+    assert refreshed.ticket_id == tickets[0].id
+    # 收尾没有重新执行工具，成功执行记录只有一条。
+    assert executions == 1
 
 
 async def test_finalize_from_checkpoint_without_ticket_keeps_none(
@@ -570,6 +609,8 @@ async def test_cancel_run_concurrent_with_recovery_stays_consistent(
 async def test_expire_and_approve_concurrently_keep_consistent_state(
     test_user, test_agent
 ):
+    """审批在并发开始前就已过期：过期扫描与批准竞争，结果只能是 EXPIRED。"""
+
     run_id, approval_id, _ = await _setup_task(requester=test_user)
     # 把审批改回 PENDING 并设置成已过期，同时 Run 仍在等待。
     async with TestSessionLocal() as db:
@@ -585,6 +626,13 @@ async def test_expire_and_approve_concurrently_keep_consistent_state(
             RecoveryTask.__table__.delete().where(RecoveryTask.approval_id == approval_id)
         )
         await db.commit()
+
+    # 并发开始前，审批确实已经过期，不存在“恰好未过期”的竞争窗口。
+    async with TestSessionLocal() as db:
+        approval = await db.get(Approval, approval_id)
+        db_now = await db.scalar(select(func.clock_timestamp()))
+        assert approval.expires_at < db_now
+        assert approval.status == ApprovalStatus.PENDING
 
     async def expire():
         async with TestSessionLocal.begin() as db:
@@ -603,7 +651,7 @@ async def test_expire_and_approve_concurrently_keep_consistent_state(
             except approval_service.ApprovalConflict:
                 return "conflict"
 
-    await asyncio.gather(expire(), approve())
+    _, approve_result = await asyncio.gather(expire(), approve())
 
     async with TestSessionLocal() as db:
         approval = await db.get(Approval, approval_id)
@@ -613,9 +661,22 @@ async def test_expire_and_approve_concurrently_keep_consistent_state(
                 select(RecoveryTask).where(RecoveryTask.approval_id == approval_id)
             )
         ).all()
-    assert approval.status in (ApprovalStatus.EXPIRED, ApprovalStatus.APPROVED)
-    if approval.status == ApprovalStatus.EXPIRED:
-        assert run.status == AgentRunStatus.FAILED
-    else:
-        assert run.status == AgentRunStatus.WAITING_APPROVAL
-        assert len(tasks) == 1
+        expired_events = await db.scalar(
+            select(func.count())
+            .select_from(RunEvent)
+            .where(
+                RunEvent.run_id == run_id,
+                RunEvent.event_type == RunEventType.APPROVAL_EXPIRED,
+            )
+        )
+
+    # 无论谁先拿到行锁，已经过期的审批都不允许批准成功。
+    assert approve_result == "conflict"
+    assert approval.status == ApprovalStatus.EXPIRED
+    assert approval.decision == ApprovalDecision.EXPIRED
+    assert approval.decided_at is not None
+    assert run.status == AgentRunStatus.FAILED
+    # 过期审批不产生恢复任务。
+    assert tasks == []
+    # approval_expired 事件只能写一次。
+    assert expired_events == 1

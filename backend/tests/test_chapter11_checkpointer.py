@@ -7,15 +7,14 @@ thread_id，模拟 Worker 进程重启；恢复不会重新创建 Run，也不�
 from uuid import UUID
 
 import pytest
-from langchain_core.messages import AIMessage
-from sqlalchemy import func, select
-
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalStatus
 from app.models.ticket import Ticket
 from app.services import agent_run_service, approval_service, recovery_task_service
 from app.workers import agent_runs
+from langchain_core.messages import AIMessage
+from sqlalchemy import func, select
 
 from tests.agents.ticket_agent.conftest import FakeChatModel
 from tests.fixtures.database import TestSessionLocal
@@ -93,9 +92,7 @@ async def test_interrupt_is_persisted_in_checkpoint(
 ):
     run_id, run = await _pause_run(client, test_token, postgres_checkpointer)
 
-    config = {
-        "configurable": {"thread_id": agent_run_service.langgraph_thread_id(run)}
-    }
+    config = {"configurable": {"thread_id": agent_run_service.langgraph_thread_id(run)}}
     # 新 Graph 实例（模拟另一个进程）也能读到同一个 Checkpoint。
     fresh_graph = build_ticket_agent_graph(
         FakeChatModel([]), checkpointer=postgres_checkpointer
