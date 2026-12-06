@@ -365,7 +365,9 @@ describe('AgentPage Run 时间线与状态展示', () => {
 
 function indicatorHasUnconfirmedRunning() {
   const indicator = screen.getByLabelText('运行阶段指示')
-  const nodes = [...indicator.querySelectorAll('.phase-node')]
+  // 用 Array.from 而不是展开 NodeList：项目 lib 未包含 DOM.Iterable，
+  // 编辑器内置 TS 会把 `[...nodeList]` 报成 ts(2488)，Array.from 两种 TS 版本都通过。
+  const nodes = Array.from(indicator.querySelectorAll('.phase-node'))
   return nodes.some((node) => node.classList.contains('phase-unconfirmed') && node.textContent === '执行中')
 }
 
