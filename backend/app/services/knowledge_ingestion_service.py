@@ -13,10 +13,11 @@
 - lease_expires_at 过期后任务可以被重新领取，覆盖 Worker 崩溃场景。
 """
 
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.knowledge import (
@@ -49,11 +50,18 @@ async def claim_next_task(
     """领取一条可执行任务：普通待处理或租约已过期的处理中任务。"""
 
     now = func.statement_timestamp()
+    # 已归档文档的任务绝不再被领取：归档会主动取消任务，这里是最后一道兜底，
+    # 防止「归档与领取并发」时仍有 Worker 把已归档文档重新处理成 active。
+    archived_documents = select(Document.id).where(
+        Document.tenant_id == KnowledgeIngestionTask.tenant_id,
+        Document.status == DocumentStatus.ARCHIVED,
+    )
     eligible = (
         select(KnowledgeIngestionTask.id)
         .where(
             KnowledgeIngestionTask.attempts
             < KnowledgeIngestionTask.max_attempts,
+            KnowledgeIngestionTask.document_id.not_in(archived_documents),
             or_(
                 and_(
                     KnowledgeIngestionTask.status == IngestionTaskStatus.PENDING,
@@ -297,3 +305,62 @@ async def cancel_tasks_for_version(
             updated_at=func.clock_timestamp(),
         )
     )
+
+
+async def cancel_tasks_for_document(
+    db: AsyncSession, tenant_id: uuid.UUID, document_id: uuid.UUID
+) -> int:
+    """归档文档时取消该文档全部未完成任务，并释放租约。
+
+    重要：这里 **不重置 fencing_token**。fencing_token 只在重新领取时递增，
+    取消任务只改变状态与租约归属。旧 Worker 恢复执行后仍持有原令牌，
+    但由于任务状态已不是 processing，最终写回会被
+    `_write_chunks_and_switch` / `fail_task` 的「状态 + 令牌」双重校验拒绝，
+    因此不可能借取消动作「洗白」旧 Worker 的写回权限。
+
+    调用方必须已经持有文档行锁（归档事务），保证取消与归档原子提交。
+    """
+
+    result = await db.execute(
+        update(KnowledgeIngestionTask)
+        .where(
+            KnowledgeIngestionTask.tenant_id == tenant_id,
+            KnowledgeIngestionTask.document_id == document_id,
+            KnowledgeIngestionTask.status.in_(
+                [
+                    IngestionTaskStatus.PENDING,
+                    IngestionTaskStatus.PROCESSING,
+                ]
+            ),
+        )
+        .values(
+            status=IngestionTaskStatus.CANCELLED,
+            lease_owner=None,
+            lease_expires_at=None,
+            last_error="文档已归档，摄取任务取消。",
+            updated_at=func.clock_timestamp(),
+        )
+    )
+    return int(result.rowcount or 0)
+
+
+async def get_vector_column_dimension(db: AsyncSession) -> int | None:
+    """读取数据库中 embedding 列的真实维度。
+
+    pgvector 的向量维度是建表时写进列类型（typmod）的结构信息，不由运行时
+    配置决定。Worker 启动时用它和 ARK_EMBEDDING_DIMENSION 比对，可以阻止
+    「只改了 .env 就以为数据库列变了维度」这类静默分叉：比对失败直接拒绝启动。
+    """
+
+    type_name = await db.scalar(
+        text(
+            "SELECT format_type(atttypid, atttypmod) "
+            "FROM pg_attribute "
+            "WHERE attrelid = 'knowledge_document_chunks'::regclass "
+            "AND attname = 'embedding' AND NOT attisdropped"
+        )
+    )
+    if not type_name:
+        return None
+    match = re.fullmatch(r"vector\((\d+)\)", str(type_name).strip())
+    return int(match.group(1)) if match else None

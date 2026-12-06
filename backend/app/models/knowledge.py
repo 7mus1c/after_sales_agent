@@ -160,6 +160,22 @@ class Document(Base):
             ["users.tenant_id", "users.id"],
             name="fk_kd_creator_tenant",
         ),
+        # 生效版本必须属于「当前文档」：三元组外键把 (租户, 文档, 版本) 绑死，
+        # 数据库层禁止把别的文档版本设为 active。
+        # - use_alter=True：documents 与 versions 互相引用，建表后单独 ALTER；
+        # - DEFERRABLE：同一事务内可以先插入/切换版本，再更新 active_version_id。
+        ForeignKeyConstraint(
+            ["tenant_id", "id", "active_version_id"],
+            [
+                "knowledge_document_versions.tenant_id",
+                "knowledge_document_versions.document_id",
+                "knowledge_document_versions.id",
+            ],
+            name="fk_kd_active_version",
+            use_alter=True,
+            deferrable=True,
+            initially="DEFERRED",
+        ),
         CheckConstraint(
             f"status IN ({_in(DocumentStatus)})", name="ck_kd_status"
         ),
@@ -255,6 +271,11 @@ class DocumentVersion(Base):
         ),
         # 切片表复合外键需要 (tenant_id, id) 唯一。
         UniqueConstraint("tenant_id", "id", name="uq_kdv_tenant_id"),
+        # 切片/任务用 (tenant_id, document_id, version_id) 三元组外键，
+        # 因此必须提供同形状的唯一键，保证「版本确实属于该文档」。
+        UniqueConstraint(
+            "tenant_id", "document_id", "id", name="uq_kdv_tenant_document_id"
+        ),
         Index("ix_kdv_document", "tenant_id", "document_id", "version_number"),
         {"comment": "知识库文档版本表"},
     )
@@ -335,10 +356,15 @@ class DocumentChunk(Base):
             name="fk_kdc_document_tenant",
             ondelete="CASCADE",
         ),
-        # 切片必须属于同租户版本；版本删除时级联清理。
+        # 切片必须属于「同租户 + 同文档」的版本：三元组外键保证版本不是
+        # 其他文档的，避免出现「文档 A 的切片挂在文档 B 的版本下」的脏数据。
         ForeignKeyConstraint(
-            ["tenant_id", "version_id"],
-            ["knowledge_document_versions.tenant_id", "knowledge_document_versions.id"],
+            ["tenant_id", "document_id", "version_id"],
+            [
+                "knowledge_document_versions.tenant_id",
+                "knowledge_document_versions.document_id",
+                "knowledge_document_versions.id",
+            ],
             name="fk_kdc_version_tenant",
             ondelete="CASCADE",
         ),
@@ -422,9 +448,14 @@ class KnowledgeIngestionTask(Base):
             name="fk_kit_document_tenant",
             ondelete="CASCADE",
         ),
+        # 任务同样使用三元组外键：document_id 与 version_id 必须是同一文档。
         ForeignKeyConstraint(
-            ["tenant_id", "version_id"],
-            ["knowledge_document_versions.tenant_id", "knowledge_document_versions.id"],
+            ["tenant_id", "document_id", "version_id"],
+            [
+                "knowledge_document_versions.tenant_id",
+                "knowledge_document_versions.document_id",
+                "knowledge_document_versions.id",
+            ],
             name="fk_kit_version_tenant",
             ondelete="CASCADE",
         ),

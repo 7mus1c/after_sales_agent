@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     # 向量维度：已用真实 Endpoint 做 Smoke Test 确认 doubao-embedding-vision
     # 返回 2048 维 dense embedding（2026-12-07）。该值同时用于 pgvector 列定义，
     # 更换 Endpoint / 模型时必须重新确认维度并新建索引空间。
+    # 迁移与运行时统一读取 ARK_EMBEDDING_DIMENSION；数据库列维度由迁移固化，
+    # 改这里不会改变已有列，Worker 启动时会与数据库实际维度比对并拒绝分叉。
     ARK_EMBEDDING_DIMENSION: int = Field(default=2048, gt=0)
     # 单次请求超时（秒）与可恢复错误的最大重试次数。
     ARK_EMBEDDING_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)

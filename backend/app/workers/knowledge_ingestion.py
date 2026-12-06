@@ -185,6 +185,27 @@ async def _write_chunks_and_switch(
             .where(KnowledgeIngestionTask.id == task.id)
             .with_for_update()
         )
+        now = datetime.now(timezone.utc)
+
+        # 4. 归档优先：归档事务与本事务都先锁文档行，因此两者只能串行执行。
+        #    文档已归档时绝不写入切片、绝不切换 active_version_id、绝不把状态
+        #    改回 active；并把本 Worker 仍持有的任务落为 cancelled、释放租约。
+        if document.status == DocumentStatus.ARCHIVED:
+            if (
+                locked_task is not None
+                and locked_task.status == IngestionTaskStatus.PROCESSING
+                and locked_task.fencing_token == fencing_token
+            ):
+                locked_task.status = IngestionTaskStatus.CANCELLED
+                locked_task.lease_owner = None
+                locked_task.lease_expires_at = None
+                locked_task.last_error = "文档已归档，摄取结果放弃写入。"
+                locked_task.updated_at = now
+            logger.info(
+                "文档 %s 已归档，放弃写入版本 %s。", document.id, version.id
+            )
+            return False
+
         if (
             locked_task is None
             or locked_task.status != IngestionTaskStatus.PROCESSING
@@ -193,7 +214,7 @@ async def _write_chunks_and_switch(
             logger.warning("摄取任务 %s 的租约已失效，放弃写回。", task.id)
             return False
 
-        # 4. 幂等：先清理该版本可能存在的半成品切片，再整体写入。
+        # 5. 幂等：先清理该版本可能存在的半成品切片，再整体写入。
         await db.execute(
             delete(DocumentChunk).where(
                 DocumentChunk.tenant_id == task.tenant_id,
@@ -216,7 +237,7 @@ async def _write_chunks_and_switch(
         )
         await db.flush()
 
-        # 5. 旧版本保留数据，只标记 superseded；随后原子切换文档生效版本。
+        # 6. 旧版本保留数据，只标记 superseded；随后原子切换文档生效版本。
         if (
             document.active_version_id is not None
             and document.active_version_id != version.id
@@ -232,7 +253,6 @@ async def _write_chunks_and_switch(
                 .values(status=DocumentVersionStatus.SUPERSEDED)
             )
 
-        now = datetime.now(timezone.utc)
         version.status = DocumentVersionStatus.COMPLETED
         version.chunk_count = len(drafts)
         version.embedding_model = model
@@ -271,6 +291,17 @@ async def process_task(task: KnowledgeIngestionTask, provider) -> None:
         return
 
     _, document, version = context
+
+    # 处理前先确认文档没有被归档：归档后无需再花 Embedding 费用，
+    # 直接把本版本仍未完成的任务取消（幂等，重复取消无副作用）。
+    if document.status == DocumentStatus.ARCHIVED:
+        async with AsyncSessionLocal.begin() as db:
+            await knowledge_ingestion_service.cancel_tasks_for_version(
+                db, task.tenant_id, version.id
+            )
+        logger.info("文档 %s 已归档，跳过任务 %s。", document.id, task.id)
+        return
+
     try:
         storage = get_storage()
         data = await storage.read_bytes(version.storage_key)
@@ -325,11 +356,36 @@ async def process_task(task: KnowledgeIngestionTask, provider) -> None:
             logger.error("摄取任务 %s 已达到最大尝试次数。", task.id)
 
 
+async def _assert_index_dimension() -> None:
+    """启动前校验数据库向量列维度与运行时配置一致。
+
+    pgvector 的维度是建表时固化的结构（列类型 typmod），改 .env 不会改变它。
+    如果两者不一致，宁可拒绝启动，也不要写入一批维度不符的向量后才在检索时
+    才暴露问题。需要换维度时必须走「新迁移/重建索引空间」流程。
+    """
+
+    async with AsyncSessionLocal() as db:
+        actual = await knowledge_ingestion_service.get_vector_column_dimension(db)
+    if actual is None:
+        raise RuntimeError(
+            "无法读取 knowledge_document_chunks.embedding 的向量维度，"
+            "请确认已执行 alembic upgrade head。"
+        )
+    if actual != settings.ARK_EMBEDDING_DIMENSION:
+        raise RuntimeError(
+            "Embedding 维度配置与数据库索引空间不一致："
+            f"数据库 vector({actual})，当前 ARK_EMBEDDING_DIMENSION="
+            f"{settings.ARK_EMBEDDING_DIMENSION}。"
+            "修改 .env 不会改变已建列的维度，请新建迁移或重建索引空间。"
+        )
+
+
 async def serve() -> None:
     """Worker 主循环：收尾耗尽任务 → 领取 → 处理。"""
 
     # Provider 在启动时初始化：缺少 ARK 配置会立即显式失败。
     provider = embedding_module.get_embedding_provider()
+    await _assert_index_dimension()
     logger.info("Knowledge Ingestion Worker started (%s)", LEASE_OWNER)
     try:
         while True:

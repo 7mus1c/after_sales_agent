@@ -5,11 +5,20 @@
 - 数据库提交失败时删除刚写入的文件，避免留下孤儿文件；
 - 上传 HTTP 成功只代表「文件已保存、任务已排队」，不代表 Embedding 完成。
 
+权限模型（与产品需求保持一致，不做文档级 ACL）：
+知识库是 **租户内共享** 的资料库，同一租户中拥有 `knowledge:read` 的用户可以
+读取该租户的全部知识文档；`knowledge:manage` 才允许上传、归档与重试。
+因此这里不做「按用户/按文档」的额外授权，所有查询以 tenant_id 为唯一边界，
+检索、引用、下载与 Agent Tool 复用同一套边界（见 knowledge_retrieval_service）。
+如果未来需要文档级授权，必须新增 ACL 表并在 SQL 检索边界过滤，而不是在
+API 层做后置过滤。
+
 检索 Service 与 Agent Tool 不直接操作向量 SQL，权限过滤由它们自己的
 Service 在数据库边界完成。
 """
 
 import hashlib
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,6 +38,9 @@ from app.models.knowledge import (
     IngestionTaskStatus,
     KnowledgeIngestionTask,
 )
+from app.services import knowledge_ingestion_service
+
+logger = logging.getLogger(__name__)
 
 # 与 RBAC 权限表里的 code 保持一致。
 READ_PERMISSION = "knowledge:read"
@@ -439,16 +451,37 @@ async def get_version_for_download(
 async def archive_document(
     db: AsyncSession, tenant_id: uuid.UUID, document_id: uuid.UUID
 ) -> Document | None:
-    """归档文档：立即退出检索，但保留版本、切片与原始文件以便追溯。"""
+    """归档文档：立即退出检索，但保留版本、切片与原始文件以便追溯。
+
+    归档与 Worker 的完成写回存在竞态，这里用「文档行锁 + 同事务取消任务」解决：
+
+    1. 先锁文档行，Worker 的最终写回也先锁同一行，两者只能串行执行；
+    2. 在同一个事务里把该文档 pending/processing 的摄取任务置为 cancelled，
+       并清空租约，Worker 之后的写回会因状态校验失败而放弃；
+    3. 归档事务先提交时，Worker 拿到锁后看到 archived，不会写切片、不会切换
+       active_version_id、也不会把状态改回 active；
+    4. Worker 的写回事务先提交时，文档已经是 active，随后归档再把它置为
+       archived（保留 active_version_id 便于追溯），检索仍会排除它。
+
+    最终结果由数据库行锁与事务提交顺序唯一确定，不存在「归档后复活」。
+    """
 
     document = await _lock_document(db, tenant_id, document_id)
     if document is None:
         return None
-    if document.status == DocumentStatus.ARCHIVED:
-        return document
+
+    # 幂等：即使已经是 archived，也再取消一次可能残留的未完成任务。
+    already_archived = document.status == DocumentStatus.ARCHIVED
     document.status = DocumentStatus.ARCHIVED
     document.updated_at = _now()
+    cancelled = await knowledge_ingestion_service.cancel_tasks_for_document(
+        db, tenant_id=tenant_id, document_id=document_id
+    )
     await db.commit()
+
+    if not already_archived and cancelled:
+        # 只记录数量，不输出任务内容，便于排查「归档时仍有任务在跑」。
+        logger.info("归档文档 %s 时取消了 %s 条摄取任务。", document_id, cancelled)
     return document
 
 
@@ -463,6 +496,9 @@ async def retry_version(
     document = await _lock_document(db, tenant_id, document_id)
     if document is None:
         return None
+    # 已归档文档不能重新排队：否则任务会被重新激活，Worker 还要白跑一次。
+    if document.status == DocumentStatus.ARCHIVED:
+        raise KnowledgeConflict("已归档文档不能重新处理，请先解除归档。")
     version = await db.scalar(
         select(DocumentVersion)
         .where(

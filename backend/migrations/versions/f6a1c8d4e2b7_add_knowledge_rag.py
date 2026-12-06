@@ -17,10 +17,37 @@ down_revision: str | None = "e5c9a2b7d1f3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# 向量维度必须是真实 Endpoint 确认过的固定值。默认 2048 来自对
-# doubao-embedding-vision-250615 的真实 Smoke Test；更换模型/接入点时通过
-# 环境变量指定并新建迁移，不能在同一列里混入其他模型的向量。
-EMBEDDING_DIMENSION = int(os.getenv("KNOWLEDGE_EMBEDDING_DIMENSION", "2048"))
+# 向量维度是 **建表时固化的结构**，不是运行时可随意修改的配置。
+# 这里与运行时读取同一个环境变量 ARK_EMBEDDING_DIMENSION，避免迁移与 ORM
+# 各自读不同变量导致「表 2048 维、代码以为 1024 维」的静默分叉。
+# 默认 2048 来自 doubao-embedding-vision-250615 的真实 Smoke Test；
+# 更换模型/接入点时，必须重新 Smoke Test，并新建迁移重建列或索引空间，
+# 改 .env 不会改变已经建好的 vector 列维度。
+EMBEDDING_DIMENSION = int(os.getenv("ARK_EMBEDDING_DIMENSION", "2048"))
+
+# ---------------- 知识库权限授权 ----------------
+# 迁移只负责「初始授权」，不接管后续 RBAC 管理：
+# - knowledge:read 给所有能读工单的角色（客服与客户都需要查政策）；
+# - knowledge:manage 只给具备内部管理职责的角色，这里以 ticket:delete
+#   （可删除工单）作为代理条件，避免普通工单读取角色自动获得归档/上传能力。
+# 现有系统没有全局内置角色，只能按权限组合推断；上线后仍可用 RBAC 接口调整。
+GRANT_READ_SQL = """
+    INSERT INTO role_permissions (role_id, permission_id)
+    SELECT DISTINCT rp.role_id, p2.id
+    FROM role_permissions rp
+    JOIN permissions p1 ON p1.id = rp.permission_id AND p1.code = 'ticket:read'
+    JOIN permissions p2 ON p2.code = 'knowledge:read'
+    ON CONFLICT DO NOTHING
+"""
+
+GRANT_MANAGE_SQL = """
+    INSERT INTO role_permissions (role_id, permission_id)
+    SELECT DISTINCT rp.role_id, p2.id
+    FROM role_permissions rp
+    JOIN permissions p1 ON p1.id = rp.permission_id AND p1.code = 'ticket:delete'
+    JOIN permissions p2 ON p2.code = 'knowledge:manage'
+    ON CONFLICT DO NOTHING
+"""
 
 KNOWLEDGE_EVENT_TYPES = (
     "knowledge_search_started",
@@ -324,12 +351,28 @@ def upgrade() -> None:
             "document_id", "version_number", name="uq_kdv_document_version"
         ),
         sa.UniqueConstraint("tenant_id", "id", name="uq_kdv_tenant_id"),
+        # 供切片/任务/文档 active 版本的三元组外键引用。
+        sa.UniqueConstraint(
+            "tenant_id", "document_id", "id", name="uq_kdv_tenant_document_id"
+        ),
         comment="知识库文档版本表",
     )
     op.create_index(
         "ix_kdv_document",
         "knowledge_document_versions",
         ["tenant_id", "document_id", "version_number"],
+    )
+
+    # documents.active_version_id ↔ versions 的循环引用必须在版本表建好后
+    # 用 ALTER 补齐；DEFERRABLE 允许同一事务内先切换版本再更新文档。
+    op.create_foreign_key(
+        "fk_kd_active_version",
+        "knowledge_documents",
+        "knowledge_document_versions",
+        ["tenant_id", "id", "active_version_id"],
+        ["tenant_id", "document_id", "id"],
+        deferrable=True,
+        initially="DEFERRED",
     )
 
     # ---------------- 文档切片 ----------------
@@ -374,9 +417,14 @@ def upgrade() -> None:
             name="fk_kdc_document_tenant",
             ondelete="CASCADE",
         ),
+        # 三元组外键：切片所属版本必须，并且只能属于同一个文档。
         sa.ForeignKeyConstraint(
-            ["tenant_id", "version_id"],
-            ["knowledge_document_versions.tenant_id", "knowledge_document_versions.id"],
+            ["tenant_id", "document_id", "version_id"],
+            [
+                "knowledge_document_versions.tenant_id",
+                "knowledge_document_versions.document_id",
+                "knowledge_document_versions.id",
+            ],
             name="fk_kdc_version_tenant",
             ondelete="CASCADE",
         ),
@@ -459,8 +507,12 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["tenant_id", "version_id"],
-            ["knowledge_document_versions.tenant_id", "knowledge_document_versions.id"],
+            ["tenant_id", "document_id", "version_id"],
+            [
+                "knowledge_document_versions.tenant_id",
+                "knowledge_document_versions.document_id",
+                "knowledge_document_versions.id",
+            ],
             name="fk_kit_version_tenant",
             ondelete="CASCADE",
         ),
@@ -479,9 +531,7 @@ def upgrade() -> None:
     )
 
     # ---------------- 权限种子 ----------------
-    # 只新增权限定义，并把知识库读取/管理授权给已经拥有工单读取权限的角色：
-    # 这样现有租户的管理员/客服上传后即可使用，不需要手工补数据；
-    # 后续仍可通过既有 RBAC 管理接口调整。
+    # 先登记权限定义，再按最小权限原则分两步授权（规则见文件头部常量注释）。
     op.execute(
         """
         INSERT INTO permissions (id, name, code)
@@ -496,32 +546,21 @@ def upgrade() -> None:
         ON CONFLICT (code) DO NOTHING
         """
     )
-    op.execute(
-        """
-        INSERT INTO role_permissions (role_id, permission_id)
-        SELECT DISTINCT rp.role_id, p2.id
-        FROM role_permissions rp
-        JOIN permissions p1 ON p1.id = rp.permission_id AND p1.code = 'ticket:read'
-        JOIN permissions p2 ON p2.code IN ('knowledge:read', 'knowledge:manage')
-        ON CONFLICT DO NOTHING
-        """
-    )
+    op.execute(GRANT_READ_SQL)
+    op.execute(GRANT_MANAGE_SQL)
 
 
 def downgrade() -> None:
-    # 先解除角色与知识库权限的关联，再删除权限定义，避免外键阻塞。
-    op.execute(
-        """
-        DELETE FROM role_permissions
-        WHERE permission_id IN (
-            SELECT id FROM permissions WHERE code IN ('knowledge:read', 'knowledge:manage')
-        )
-        """
-    )
-    op.execute(
-        "DELETE FROM permissions WHERE code IN ('knowledge:read', 'knowledge:manage')"
-    )
+    # 权限数据有意 **不删除**：
+    # 升级后管理员可能已经手工调整过知识库权限，而数据库无法区分「迁移自动
+    # 授予」与「后来手工授予」。删除 role_permissions 会一并抹掉用户的授权
+    # 变更，属于不可逆的数据破坏，因此回滚只移除功能结构，保留权限目录与
+    # 角色关联，重新 upgrade 时 ON CONFLICT 幂等，不会重复授权。
 
+    # active_version 是循环引用，必须在删除版本表之前解除。
+    op.drop_constraint(
+        "fk_kd_active_version", "knowledge_documents", type_="foreignkey"
+    )
     op.drop_index("ix_kit_claim", table_name="knowledge_ingestion_tasks")
     op.drop_table("knowledge_ingestion_tasks")
     op.drop_index("ix_kdc_content_hash", table_name="knowledge_document_chunks")
