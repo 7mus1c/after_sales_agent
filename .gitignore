@@ -26,3 +26,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# 本地开发运行产物（PID、日志），不进入仓库
+.dev/
