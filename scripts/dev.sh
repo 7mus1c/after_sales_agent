@@ -7,18 +7,29 @@
 #   logs     查看或跟随各服务日志（参数：服务名）
 #   status   检查基础设施、API、前端与各 Worker 的运行状态
 #
-# 设计原则：
-# 1. 只管理本脚本启动的进程：PID 文件同时记录进程启动时间与命令行特征，
-#    终止前二次校验，避免 PID 复用导致误杀用户手工启动的进程。
-# 2. 不使用进程管理框架，不引入额外依赖；日志与 PID 全部放在 .dev/ 下（已 gitignore）。
-# 3. 不执行 docker compose down -v，不删除任何数据库卷或数据。
+# 并发与生命周期：
+# 1. up / down 共用一把目录锁（.dev/lock）：同一时间只允许一个实例执行启动或停止，
+#    启动进行中再次执行 up/down 会明确提示并退出，不会重复启动或误删 PID 文件。
+# 2. 锁目录记录持有者 PID 与进程启动时间；持有者已退出（含被 kill -9）时视为陈旧锁，
+#    通过 mv 原子抢占后再删除，避免两个实例同时清理导致误删活锁。
+# 3. 信号处理在启动流程最前安装：INT/TERM/HUP 会停止继续启动、清理本次已启动的
+#    进程与子进程、删除本次 PID 文件、释放锁，并以 130/143/129 退出。
+# 4. 只管理本脚本启动的进程：PID 文件记录 pid|启动时间|命令行特征，终止前二次校验，
+#    避免 PID 复用导致误杀用户手工启动的进程。
+# 5. 不执行 docker compose down -v，不停止容器，不删除任何数据库卷或数据。
+#
+# 测试钩子（仅供自动化测试使用，正常使用时不设置）：
+#   DEV_HOOK=<可执行脚本>  在每个关键阶段调用 `<脚本> <stage>`，用于制造可控时序。
+#   DEV_DIR=<目录>         覆盖运行产物目录（PID/日志/锁），便于测试隔离。
 
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEV_DIR="$ROOT/.dev"
+DEV_DIR="${DEV_DIR:-$ROOT/.dev}"
 LOG_DIR="$DEV_DIR/logs"
 PID_DIR="$DEV_DIR/pids"
+LOCK_DIR="$DEV_DIR/lock"
+LOCK_OWNER="$LOCK_DIR/owner"
 ENV_FILE="$ROOT/.env"
 COMPOSE_FILE="$ROOT/docker/docker-compose.yml"
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
@@ -29,6 +40,11 @@ WORKERS="knowledge-worker agent-run-worker outbox-worker after-sales-worker"
 
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+
+# 运行时状态（不是环境变量，供 trap 与清理逻辑共享）。
+LOCK_HELD=0
+LOCK_HOLDER=""
+STARTED_SERVICES=""
 
 mkdir -p "$LOG_DIR" "$PID_DIR"
 
@@ -46,6 +62,11 @@ env_get() {
 info() { printf '%s\n' "$*"; }
 ok_line() { printf '[OK]   %-18s %s\n' "$1" "$2"; }
 fail_line() { printf '[FAIL] %-18s %s\n' "$1" "$2"; }
+
+# 读取进程启动时间，用于识别 PID 复用。
+proc_start() {
+    ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//'
+}
 
 # 每个服务的工作目录。
 service_cwd() {
@@ -93,7 +114,7 @@ pid_alive() {
     [ -n "$pid" ] || return 1
     start="$(pid_start "$name")"
     kill -0 "$pid" 2>/dev/null || return 1
-    current="$(ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
+    current="$(proc_start "$pid")"
     [ -n "$current" ] || return 1
     [ "$current" = "$start" ] || return 1
     ps -p "$pid" -o command= 2>/dev/null | grep -q -- "$(service_sig "$name")" || return 1
@@ -127,6 +148,180 @@ wait_http() {
 
 http_code() {
     curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || true
+}
+
+# 测试钩子：只有设置了可执行的 DEV_HOOK 才会调用，正常使用无任何影响。
+run_hook() {
+    if [ -n "${DEV_HOOK:-}" ] && [ -x "${DEV_HOOK}" ]; then
+        "$DEV_HOOK" "$1" >/dev/null 2>&1 || true
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 互斥锁
+# ---------------------------------------------------------------------------
+
+# 锁持有者是否仍然存活（PID 与启动时间双重校验，避免 PID 复用误判）。
+lock_owner_alive() {
+    [ -f "$LOCK_OWNER" ] || return 1
+    local pid start current
+    pid="$(cut -d'|' -f1 "$LOCK_OWNER" 2>/dev/null || true)"
+    start="$(cut -d'|' -f2 "$LOCK_OWNER" 2>/dev/null || true)"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    current="$(proc_start "$pid")"
+    [ -n "$current" ] || return 1
+    [ "$current" = "$start" ] || return 1
+    return 0
+}
+
+# 获取锁；失败时 LOCK_HOLDER 为持有者 PID。
+acquire_lock() {
+    local attempts=0 waited stale
+    while [ "$attempts" -lt 3 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s|%s\n' "$$" "$(proc_start $$)" >"$LOCK_OWNER"
+            LOCK_HELD=1
+            return 0
+        fi
+        # 另一位实例可能刚 mkdir 成功、尚未写入 owner，短暂等待后再判断。
+        waited=0
+        while [ "$waited" -lt 20 ] && [ ! -f "$LOCK_OWNER" ]; do
+            sleep 0.05
+            waited=$((waited + 1))
+        done
+        if lock_owner_alive; then
+            LOCK_HOLDER="$(cut -d'|' -f1 "$LOCK_OWNER" 2>/dev/null || true)"
+            return 1
+        fi
+        # 陈旧锁（持有者已退出）：用 mv 原子抢占后再删除，避免并发清理误删新锁。
+        stale="$LOCK_DIR.stale.$$"
+        if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
+            rm -rf "$stale"
+        fi
+        attempts=$((attempts + 1))
+    done
+    LOCK_HOLDER="unknown"
+    return 1
+}
+
+# 只释放自己持有的锁。
+release_lock() {
+    [ "${LOCK_HELD:-0}" = "1" ] || return 0
+    local owner_pid
+    owner_pid="$(cut -d'|' -f1 "$LOCK_OWNER" 2>/dev/null || true)"
+    if [ "$owner_pid" = "$$" ] || [ ! -f "$LOCK_OWNER" ]; then
+        rm -rf "$LOCK_DIR"
+    fi
+    LOCK_HELD=0
+}
+
+# ---------------------------------------------------------------------------
+# 进程管理
+# ---------------------------------------------------------------------------
+
+start_service() {
+    local name="$1" cwd cmd log pid start
+    cwd="$(service_cwd "$name")"
+    cmd="$(service_cmd "$name")"
+    log="$LOG_DIR/$name.log"
+    : >"$log"
+
+    (cd "$cwd" && eval "exec $cmd") >>"$log" 2>&1 &
+    pid=$!
+    sleep 0.3
+    start="$(proc_start "$pid")"
+    printf '%s|%s|%s\n' "$pid" "$start" "$(service_sig "$name")" >"$(pid_file "$name")"
+    printf '  %-18s PID=%-7s 已启动\n' "$name" "$pid"
+}
+
+tail_log() {
+    tail -n 40 "$LOG_DIR/$1.log" 2>/dev/null || true
+}
+
+# 停止本次启动过程中已经拉起的服务（用于信号、启动失败、服务提前退出）。
+# 只处理 STARTED_SERVICES 中记录的进程，绝不触碰其他实例或用户手动启动的进程。
+cleanup_started() {
+    local name pid i remaining
+    [ -n "$STARTED_SERVICES" ] || return 0
+    for name in $STARTED_SERVICES; do
+        if pid_alive "$name"; then
+            pid="$(pid_value "$name")"
+            kill_tree "$pid" TERM
+        fi
+    done
+    i=0
+    while [ "$i" -lt 10 ]; do
+        remaining=0
+        for name in $STARTED_SERVICES; do
+            pid_alive "$name" && remaining=1
+        done
+        [ "$remaining" -eq 0 ] && break
+        sleep 1
+        i=$((i + 1))
+    done
+    for name in $STARTED_SERVICES; do
+        if pid_alive "$name"; then
+            pid="$(pid_value "$name")"
+            kill_tree "$pid" KILL
+        fi
+        rm -f "$(pid_file "$name")"
+    done
+    STARTED_SERVICES=""
+}
+
+# 停止当前环境的全部应用进程（dev-down 使用，锁已被当前实例持有）。
+dev_down_internal() {
+    local name pid i remaining
+    for name in $SERVICES; do
+        if pid_alive "$name"; then
+            pid="$(pid_value "$name")"
+            kill_tree "$pid" TERM
+        fi
+    done
+    i=0
+    while [ "$i" -lt 10 ]; do
+        remaining=0
+        for name in $SERVICES; do
+            pid_alive "$name" && remaining=1
+        done
+        [ "$remaining" -eq 0 ] && break
+        sleep 1
+        i=$((i + 1))
+    done
+    for name in $SERVICES; do
+        if pid_alive "$name"; then
+            pid="$(pid_value "$name")"
+            kill_tree "$pid" KILL
+        fi
+        rm -f "$(pid_file "$name")"
+    done
+}
+
+running_services() {
+    local name found=""
+    for name in $SERVICES; do
+        pid_alive "$name" && found="$found $name"
+    done
+    info "${found# }"
+}
+
+# 统一失败出口：清理本次启动的进程并释放锁。
+fail_start() {
+    info "正在清理本次已启动的进程…"
+    cleanup_started
+    release_lock
+}
+
+# 信号处理：停止后续启动、清理本次进程、释放锁，并按信号语义返回退出码。
+on_signal() {
+    local signal="$1" code="$2"
+    trap - INT TERM HUP
+    info ""
+    info "收到 ${signal}，正在停止本次启动/运行的服务…"
+    cleanup_started
+    release_lock
+    exit "$code"
 }
 
 # ---------------------------------------------------------------------------
@@ -175,6 +370,7 @@ infra_up() {
         info "错误：docker compose up 失败，请检查 docker/docker-compose.yml 与根目录 .env。"
         return 1
     fi
+    run_hook before_wait_postgres
     if ! wait_for_postgres; then
         info "错误：PostgreSQL 60 秒内未就绪。查看容器日志："
         info "  ${COMPOSE[*]} logs postgres"
@@ -204,142 +400,136 @@ run_migrations() {
 }
 
 # ---------------------------------------------------------------------------
-# 应用进程
-# ---------------------------------------------------------------------------
-
-start_service() {
-    local name="$1" cwd cmd log pid start
-    cwd="$(service_cwd "$name")"
-    cmd="$(service_cmd "$name")"
-    log="$LOG_DIR/$name.log"
-    : >"$log"
-
-    (cd "$cwd" && eval "exec $cmd") >>"$log" 2>&1 &
-    pid=$!
-    sleep 0.3
-    start="$(ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
-    printf '%s|%s|%s\n' "$pid" "$start" "$(service_sig "$name")" >"$(pid_file "$name")"
-    printf '  %-18s PID=%-7s 已启动\n' "$name" "$pid"
-}
-
-tail_log() {
-    tail -n 40 "$LOG_DIR/$1.log" 2>/dev/null || true
-}
-
-fail_service() {
-    local name="$1"
-    info ""
-    info "错误：$name 启动失败，最近日志（$LOG_DIR/$name.log）："
-    info "------------------------------------------------------------------"
-    tail_log "$name"
-    info "------------------------------------------------------------------"
-    dev_down_internal
-    exit 1
-}
-
-dev_down_internal() {
-    local name pid i remaining
-    # 先 SIGTERM，让 uvicorn / vite / Worker 走各自的优雅退出流程。
-    for name in $SERVICES; do
-        if pid_alive "$name"; then
-            pid="$(pid_value "$name")"
-            kill_tree "$pid" TERM
-        fi
-    done
-    i=0
-    while [ "$i" -lt 10 ]; do
-        remaining=0
-        for name in $SERVICES; do
-            pid_alive "$name" && remaining=1
-        done
-        [ "$remaining" -eq 0 ] && break
-        sleep 1
-        i=$((i + 1))
-    done
-    # 超时仍未退出的，升级为 SIGKILL（同样只针对本脚本启动的进程树）。
-    for name in $SERVICES; do
-        if pid_alive "$name"; then
-            pid="$(pid_value "$name")"
-            kill_tree "$pid" KILL
-        fi
-        rm -f "$(pid_file "$name")"
-    done
-}
-
-running_services() {
-    local name found=""
-    for name in $SERVICES; do
-        pid_alive "$name" && found="$found $name"
-    done
-    info "${found# }"
-}
-
-# ---------------------------------------------------------------------------
 # 子命令
 # ---------------------------------------------------------------------------
 
 cmd_up() {
+    # 信号处理必须在任何启动动作之前安装：启动过程中被打断也要完整清理。
+    trap 'on_signal INT 130' INT
+    trap 'on_signal TERM 143' TERM
+    trap 'on_signal HUP 129' HUP
+
     if [ ! -f "$ENV_FILE" ]; then
         info "错误：缺少 ${ENV_FILE}。请按 README「环境准备」创建并填写数据库、JWT、DeepSeek、Ark 配置。"
         return 1
     fi
 
-    local running
-    running="$(running_services)"
-    if [ -n "$running" ]; then
-        info "开发环境已在运行：$running"
-        info "如需重启，先执行 make dev-down。"
-        return 0
+    if ! acquire_lock; then
+        info "检测到另一个开发环境操作正在进行（PID ${LOCK_HOLDER:-未知}），本次启动已取消。"
+        info "如需停止运行中的环境，请先执行 make dev-down；若该进程已不存在，可直接重试。"
+        return 1
     fi
 
-    # 清理陈旧 PID 文件（进程已退出，或 PID 被系统复用）。
-    local name
+    # 环境完整性检查：进程存活数量决定「已运行 / 不完整 / 未运行」。
+    local name alive=0 total=0 missing=""
     for name in $SERVICES; do
-        if [ -f "$(pid_file "$name")" ] && ! pid_alive "$name"; then
-            rm -f "$(pid_file "$name")"
+        total=$((total + 1))
+        if pid_alive "$name"; then
+            alive=$((alive + 1))
+        else
+            missing="$missing $name"
         fi
+    done
+
+    if [ "$alive" -eq "$total" ]; then
+        info "开发环境已在运行：$(running_services)"
+        release_lock
+        return 0
+    fi
+    if [ "$alive" -gt 0 ]; then
+        info "检测到不完整的开发环境：${alive}/${total} 个进程存活，缺失：${missing# }"
+        info "为避免覆盖仍在运行进程的 PID 文件，本次未做任何启动或清理。"
+        info "请先执行 make dev-down 统一停止，再执行 make dev。"
+        release_lock
+        return 1
+    fi
+
+    # 六个进程都不存活：清理陈旧 PID 文件后继续（此时没有有效 PID 会被覆盖）。
+    for name in $SERVICES; do
+        rm -f "$(pid_file "$name")"
     done
 
     # 端口冲突提前报错，避免启动到一半才失败。
     if port_in_use "$BACKEND_PORT"; then
         info "错误：端口 $BACKEND_PORT 已被占用（API）。请释放端口或设置 BACKEND_PORT。"
         info "  lsof -nP -iTCP:$BACKEND_PORT -sTCP:LISTEN"
+        release_lock
         return 1
     fi
     if port_in_use "$FRONTEND_PORT"; then
         info "错误：端口 $FRONTEND_PORT 已被占用（前端）。请释放端口或设置 FRONTEND_PORT。"
         info "  lsof -nP -iTCP:$FRONTEND_PORT -sTCP:LISTEN"
+        release_lock
         return 1
     fi
     if [ ! -x "$ROOT/frontend/node_modules/.bin/vite" ]; then
         info "错误：前端依赖未安装。请先在 frontend 目录执行 npm install。"
+        release_lock
         return 1
     fi
 
-    infra_up || return 1
-    run_migrations || return 1
+    run_hook before_infra
+    if ! infra_up; then
+        fail_start
+        return 1
+    fi
+    run_hook before_migrate
+    if ! run_migrations; then
+        fail_start
+        return 1
+    fi
 
     info ""
     info "启动应用进程（日志：${LOG_DIR}）…"
-    start_service api
-    start_service frontend
-    for name in $WORKERS; do
+    for name in api frontend $WORKERS; do
+        run_hook "before_start:$name"
         start_service "$name"
+        STARTED_SERVICES="$STARTED_SERVICES $name"
+        run_hook "after_start:$name"
     done
 
     info ""
     info "等待服务就绪…"
+    # 先看进程是否还活着：若已退出（例如启动即崩溃），无需再等健康检查超时。
+    if ! pid_alive api; then
+        info ""
+        info "错误：api 进程已退出，最近日志（${LOG_DIR}/api.log）："
+        tail_log api
+        fail_start
+        return 1
+    fi
     if ! wait_http "http://127.0.0.1:$BACKEND_PORT/health" 45; then
-        fail_service api
+        info ""
+        info "错误：api 启动失败，最近日志（${LOG_DIR}/api.log）："
+        tail_log api
+        fail_start
+        return 1
     fi
     ok_line api "http://127.0.0.1:$BACKEND_PORT/health"
+    if ! pid_alive frontend; then
+        info ""
+        info "错误：frontend 进程已退出，最近日志（${LOG_DIR}/frontend.log）："
+        tail_log frontend
+        fail_start
+        return 1
+    fi
     if ! wait_http "http://127.0.0.1:$FRONTEND_PORT/" 30; then
-        fail_service frontend
+        info ""
+        info "错误：frontend 启动失败，最近日志（${LOG_DIR}/frontend.log）："
+        tail_log frontend
+        fail_start
+        return 1
     fi
     ok_line frontend "http://127.0.0.1:$FRONTEND_PORT"
     sleep 2
     for name in $WORKERS; do
-        pid_alive "$name" || fail_service "$name"
+        if ! pid_alive "$name"; then
+            info ""
+            info "错误：${name} 启动失败，最近日志（${LOG_DIR}/${name}.log）："
+            tail_log "$name"
+            fail_start
+            return 1
+        fi
         ok_line "$name" "PID=$(pid_value "$name")"
     done
 
@@ -350,36 +540,49 @@ cmd_up() {
     info "按 Ctrl+C 优雅停止，或在另一个终端执行 make dev-down。"
     info ""
 
-    # 前台驻留：Ctrl+C / 终端关闭 / 任一服务退出都会触发统一清理，避免孤儿进程。
-    trap 'info ""; info "收到停止信号，正在关闭全部服务…"; dev_down_internal; exit 0' INT TERM HUP
+    # 启动完成，释放启动锁，让 dev-down 可以在运行态执行。
+    release_lock
+    run_hook after_all_started
+
+    # 前台驻留：任一服务退出都会触发统一清理，避免孤儿进程。
     while :; do
         sleep 3
         for name in $SERVICES; do
             if ! pid_alive "$name"; then
                 info ""
-                info "错误：服务 $name 已退出，正在关闭其余服务。最近日志："
+                info "错误：服务 ${name} 已退出，正在关闭其余服务。最近日志："
                 tail_log "$name"
-                dev_down_internal
-                exit 1
+                cleanup_started
+                return 1
             fi
         done
     done
 }
 
 cmd_down() {
+    if ! acquire_lock; then
+        info "另一个开发环境操作正在进行（PID ${LOCK_HOLDER:-未知}），本次停止命令未做任何操作。"
+        info "如果它正在启动，请等待其完成后再停止；如果它已结束，可直接重试。"
+        return 1
+    fi
+    # 停止过程中被中断也要释放锁，避免留下陈旧锁。
+    trap 'release_lock; exit 130' INT
+    trap 'release_lock; exit 143' TERM
+
     local running
     running="$(running_services)"
     if [ -z "$running" ]; then
-        info "没有由本脚本启动的进程在运行。"
-        # 清掉可能残留的陈旧 PID 文件。
         local name
         for name in $SERVICES; do
             rm -f "$(pid_file "$name")"
         done
+        release_lock
+        info "没有由本脚本启动的进程在运行。"
         return 0
     fi
     info "停止应用进程：$running"
     dev_down_internal
+    release_lock
     info "应用进程已停止。容器与数据卷保持原样（未执行 docker compose down -v）。"
     return 0
 }
@@ -388,10 +591,10 @@ cmd_logs() {
     local name="${1:-}"
     if [ -n "$name" ]; then
         if [ ! -f "$LOG_DIR/$name.log" ]; then
-            info "错误：没有 $name 的日志（$LOG_DIR/$name.log）。可先执行 make dev。"
+            info "错误：没有 ${name} 的日志（${LOG_DIR}/${name}.log）。可先执行 make dev。"
             return 1
         fi
-        info "跟随 $name 日志（Ctrl+C 退出，不会停止服务）…"
+        info "跟随 ${name} 日志（Ctrl+C 退出，不会停止服务）…"
         tail -n 100 -F "$LOG_DIR/$name.log"
         return 0
     fi
@@ -401,6 +604,22 @@ cmd_logs() {
     fi
     info "跟随全部服务日志（Ctrl+C 退出，不会停止服务）…"
     tail -n 60 -F "$LOG_DIR"/*.log
+}
+
+wait_for_postgres_quick() {
+    local user db i=0
+    user="$(env_get POSTGRES_USER)"
+    db="$(env_get POSTGRES_DB)"
+    user="${user:-postgres}"
+    db="${db:-postgres}"
+    while [ "$i" -lt 2 ]; do
+        if "${COMPOSE[@]}" exec -T postgres pg_isready -U "$user" -d "$db" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
 }
 
 cmd_status() {
@@ -461,23 +680,6 @@ cmd_status() {
         return 0
     fi
     info "整体状态：存在异常，排查方式见 README「启动失败排查」。"
-    return 1
-}
-
-# status 用的快速探测：最多等 2 秒，避免每次状态检查都长时间等待。
-wait_for_postgres_quick() {
-    local user db i=0
-    user="$(env_get POSTGRES_USER)"
-    db="$(env_get POSTGRES_DB)"
-    user="${user:-postgres}"
-    db="${db:-postgres}"
-    while [ "$i" -lt 2 ]; do
-        if "${COMPOSE[@]}" exec -T postgres pg_isready -U "$user" -d "$db" >/dev/null 2>&1; then
-            return 0
-        fi
-        sleep 1
-        i=$((i + 1))
-    done
     return 1
 }
 
