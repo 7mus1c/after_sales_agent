@@ -44,6 +44,9 @@ FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 # 运行时状态（不是环境变量，供 trap 与清理逻辑共享）。
 LOCK_HELD=0
 LOCK_HOLDER=""
+LOCK_FAIL_REASON=""
+LOCK_INODE=""
+LOCK_START=""
 STARTED_SERVICES=""
 
 mkdir -p "$LOG_DIR" "$PID_DIR"
@@ -159,15 +162,41 @@ run_hook() {
 
 # ---------------------------------------------------------------------------
 # 互斥锁
+#
+# 所有权判定只信任 owner 文件（pid|进程启动时间）与锁目录 inode：
+# - owner 缺失或损坏：一律 fail closed，绝不删除，因为可能是另一个实例
+#   刚 mkdir、尚未写入 owner 的瞬间；
+# - owner 存在且进程已退出 / 启动时间不匹配：判定陈旧，用 mv 原子抢占后删除；
+# - 释放锁：先校验所有权，再原子移走并二次校验，避免「检查后被替换」的竞态。
 # ---------------------------------------------------------------------------
+
+# 目录 inode：用于确认锁目录是否仍是本实例创建的那一个。
+file_inode() {
+    [ -e "$1" ] || return 1
+    stat -f %i "$1" 2>/dev/null || stat -c %i "$1" 2>/dev/null || return 1
+}
+
+# 解析 owner 文件，输出 "pid|start"；缺失、为空或格式损坏时返回非零。
+lock_owner_parse() {
+    local owner="${1:-$LOCK_OWNER}" line pid start
+    [ -s "$owner" ] || return 1
+    line="$(head -n 1 "$owner" 2>/dev/null || true)"
+    pid="${line%%|*}"
+    start="${line#*|}"
+    [ "$start" != "$line" ] || return 1
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -n "$start" ] || return 1
+    printf '%s|%s\n' "$pid" "$start"
+}
 
 # 锁持有者是否仍然存活（PID 与启动时间双重校验，避免 PID 复用误判）。
 lock_owner_alive() {
-    [ -f "$LOCK_OWNER" ] || return 1
-    local pid start current
-    pid="$(cut -d'|' -f1 "$LOCK_OWNER" 2>/dev/null || true)"
-    start="$(cut -d'|' -f2 "$LOCK_OWNER" 2>/dev/null || true)"
-    [ -n "$pid" ] || return 1
+    local parsed pid start current
+    parsed="$(lock_owner_parse)" || return 1
+    pid="${parsed%%|*}"
+    start="${parsed#*|}"
     kill -0 "$pid" 2>/dev/null || return 1
     current="$(proc_start "$pid")"
     [ -n "$current" ] || return 1
@@ -175,45 +204,123 @@ lock_owner_alive() {
     return 0
 }
 
-# 获取锁；失败时 LOCK_HOLDER 为持有者 PID。
+# 锁持有者是否已确定失效（进程不存在，或 PID 已被复用为其他启动时间的进程）。
+lock_owner_stale() {
+    local parsed pid start current
+    parsed="$(lock_owner_parse)" || return 1
+    pid="${parsed%%|*}"
+    start="${parsed#*|}"
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    current="$(proc_start "$pid")"
+    [ -n "$current" ] || return 0
+    [ "$current" != "$start" ] || return 1
+    return 0
+}
+
+# owner 是否明确属于当前实例。
+lock_owner_owned_by_me() {
+    local owner="${1:-$LOCK_OWNER}" parsed pid start
+    parsed="$(lock_owner_parse "$owner")" || return 1
+    pid="${parsed%%|*}"
+    start="${parsed#*|}"
+    [ "$pid" = "$$" ] || return 1
+    [ -n "${LOCK_START:-}" ] || return 1
+    [ "$start" = "$LOCK_START" ] || return 1
+    return 0
+}
+
+# 当前实例是否仍然有效持有锁（owner 属于自己且目录 inode 未被替换）。
+lock_owned_by_me() {
+    [ "${LOCK_HELD:-0}" = "1" ] || return 1
+    lock_owner_owned_by_me || return 1
+    local inode
+    inode="$(file_inode "$LOCK_DIR")" || return 1
+    [ -n "${LOCK_INODE:-}" ] || return 1
+    [ "$inode" = "$LOCK_INODE" ] || return 1
+    return 0
+}
+
+# 获取锁；失败时 LOCK_FAIL_REASON 为 busy（持有者存活）或 uncertain（所有权不明）。
 acquire_lock() {
     local attempts=0 waited stale
     while [ "$attempts" -lt 3 ]; do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf '%s|%s\n' "$$" "$(proc_start $$)" >"$LOCK_OWNER"
+            LOCK_INODE="$(file_inode "$LOCK_DIR" || true)"
+            LOCK_START="$(proc_start $$)"
+            # mkdir 成功即视为持有：即使随后写 owner 失败或收到信号，
+            # release_lock 也能通过 inode 回收这个尚未初始化的目录。
             LOCK_HELD=1
+            # 测试钩子：此时 owner 尚未写入，用于验证竞争者不会抢占空 owner 的锁。
+            run_hook after_lock_mkdir
+            printf '%s|%s\n' "$$" "$LOCK_START" >"$LOCK_OWNER"
             return 0
         fi
-        # 另一位实例可能刚 mkdir 成功、尚未写入 owner，短暂等待后再判断。
+
+        # 对方可能刚 mkdir、尚未写入 owner：先给足落盘时间再判断。
         waited=0
-        while [ "$waited" -lt 20 ] && [ ! -f "$LOCK_OWNER" ]; do
+        while [ "$waited" -lt 60 ] && [ ! -s "$LOCK_OWNER" ]; do
             sleep 0.05
             waited=$((waited + 1))
         done
+
         if lock_owner_alive; then
             LOCK_HOLDER="$(cut -d'|' -f1 "$LOCK_OWNER" 2>/dev/null || true)"
+            LOCK_FAIL_REASON="busy"
             return 1
         fi
-        # 陈旧锁（持有者已退出）：用 mv 原子抢占后再删除，避免并发清理误删新锁。
-        stale="$LOCK_DIR.stale.$$"
-        if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
-            rm -rf "$stale"
+        if lock_owner_stale; then
+            # 已确认持有者失效：用 mv 原子抢占后再删除，避免并发清理误删新锁。
+            stale="$LOCK_DIR.stale.$$"
+            rm -rf "$stale" 2>/dev/null || true
+            if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
+                rm -rf "$stale"
+            fi
+            attempts=$((attempts + 1))
+            continue
         fi
-        attempts=$((attempts + 1))
+
+        # owner 缺失或损坏：所有权不确定，fail closed，绝不删除。
+        LOCK_HOLDER="unknown"
+        LOCK_FAIL_REASON="uncertain"
+        return 1
     done
     LOCK_HOLDER="unknown"
+    LOCK_FAIL_REASON="busy"
     return 1
 }
 
-# 只释放自己持有的锁。
+# 只释放明确属于自己的锁；所有权不确定时保持原状（fail closed）。
 release_lock() {
     [ "${LOCK_HELD:-0}" = "1" ] || return 0
-    local owner_pid
-    owner_pid="$(cut -d'|' -f1 "$LOCK_OWNER" 2>/dev/null || true)"
-    if [ "$owner_pid" = "$$" ] || [ ! -f "$LOCK_OWNER" ]; then
-        rm -rf "$LOCK_DIR"
-    fi
     LOCK_HELD=0
+    local grab="$LOCK_DIR.release.$$" moved
+
+    # 1. owner 明确属于本实例：原子移走后二次校验，消除检查与删除之间的竞态。
+    if lock_owner_owned_by_me; then
+        rm -rf "$grab" 2>/dev/null || true
+        if mv "$LOCK_DIR" "$grab" 2>/dev/null; then
+            if lock_owner_owned_by_me "$grab/owner"; then
+                rm -rf "$grab"
+            else
+                # 移走的内容已不属于本实例：尽力放回，绝不删除。
+                mv "$grab" "$LOCK_DIR" 2>/dev/null ||
+                    info "警告：无法归还锁目录，已保留在 ${grab}，请人工检查。"
+            fi
+        fi
+        return 0
+    fi
+
+    # 2. owner 缺失：只有确认目录仍是本实例 mkdir 出的那个（inode 一致）时，
+    #    才回收这个尚未完成初始化的空锁目录；若已被别人重建，则不触碰。
+    if [ ! -e "$LOCK_OWNER" ] && [ -n "${LOCK_INODE:-}" ]; then
+        moved="$(file_inode "$LOCK_DIR" || true)"
+        if [ -n "$moved" ] && [ "$moved" = "$LOCK_INODE" ]; then
+            rmdir "$LOCK_DIR" 2>/dev/null || true
+        fi
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -311,6 +418,16 @@ fail_start() {
     info "正在清理本次已启动的进程…"
     cleanup_started
     release_lock
+}
+
+# 启动过程中确认锁仍属于自己；一旦丢失立即中止，避免在无锁状态下继续拉起服务。
+ensure_lock_owned() {
+    if lock_owned_by_me; then
+        return 0
+    fi
+    info "错误：启动锁已丢失（可能被外部删除或被其他实例替换），已中止后续启动。"
+    fail_start
+    return 1
 }
 
 # 信号处理：停止后续启动、清理本次进程、释放锁，并按信号语义返回退出码。
@@ -415,8 +532,14 @@ cmd_up() {
     fi
 
     if ! acquire_lock; then
-        info "检测到另一个开发环境操作正在进行（PID ${LOCK_HOLDER:-未知}），本次启动已取消。"
-        info "如需停止运行中的环境，请先执行 make dev-down；若该进程已不存在，可直接重试。"
+        if [ "${LOCK_FAIL_REASON:-}" = "uncertain" ]; then
+            info "检测到无法确认所有权的锁：${LOCK_DIR}"
+            info "owner 文件缺失或损坏，可能正被另一个实例创建，本次不做任何操作。"
+            info "请稍后重试；如确认没有 make dev 进程在运行，可手动执行：rm -rf ${LOCK_DIR}"
+        else
+            info "检测到另一个开发环境操作正在进行（PID ${LOCK_HOLDER:-未知}），本次启动已取消。"
+            info "如需停止运行中的环境，请先执行 make dev-down；若该进程已不存在，可直接重试。"
+        fi
         return 1
     fi
 
@@ -482,6 +605,7 @@ cmd_up() {
     info ""
     info "启动应用进程（日志：${LOG_DIR}）…"
     for name in api frontend $WORKERS; do
+        ensure_lock_owned || return 1
         run_hook "before_start:$name"
         start_service "$name"
         STARTED_SERVICES="$STARTED_SERVICES $name"
@@ -490,6 +614,7 @@ cmd_up() {
 
     info ""
     info "等待服务就绪…"
+    ensure_lock_owned || return 1
     # 先看进程是否还活着：若已退出（例如启动即崩溃），无需再等健康检查超时。
     if ! pid_alive api; then
         info ""
@@ -561,8 +686,14 @@ cmd_up() {
 
 cmd_down() {
     if ! acquire_lock; then
-        info "另一个开发环境操作正在进行（PID ${LOCK_HOLDER:-未知}），本次停止命令未做任何操作。"
-        info "如果它正在启动，请等待其完成后再停止；如果它已结束，可直接重试。"
+        if [ "${LOCK_FAIL_REASON:-}" = "uncertain" ]; then
+            info "检测到无法确认所有权的锁：${LOCK_DIR}"
+            info "为避免删除可能正在创建的锁，本次停止命令未做任何操作。"
+            info "请稍后重试；如确认没有 make dev 进程在运行，可手动执行：rm -rf ${LOCK_DIR}"
+        else
+            info "另一个开发环境操作正在进行（PID ${LOCK_HOLDER:-未知}），本次停止命令未做任何操作。"
+            info "如果它正在启动，请等待其完成后再停止；如果它已结束，可直接重试。"
+        fi
         return 1
     fi
     # 停止过程中被中断也要释放锁，避免留下陈旧锁。
