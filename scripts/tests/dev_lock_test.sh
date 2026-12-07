@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# scripts/dev.sh 锁生命周期回归测试。
+# scripts/dev.sh 锁安全不变量测试（内核 flock 版）。
 #
-# 覆盖：
-# 1. 实例 A 创建锁目录后暂停、尚未写入 owner 时，竞争者 B 不能抢占；
-# 2. owner 缺失时，竞争者 fail closed，不删除锁目录；
-# 3. A 释放锁时，B 已创建新锁（尚未写 owner），A 不能删除 B 的锁目录；
-# 4. 陈旧锁（owner 进程已退出）仍能被安全回收；
-# 5. 启动实例检测到锁丢失时立即中止并清理。
+# 验证的安全不变量：
+#   I1. 任意时刻只有一个实例持有锁，任何竞争者都不会移动/删除/覆盖锁；
+#   I2. 持有者被 kill -9 后锁由内核立即释放，不存在「陈旧锁」与 .stale 残留；
+#   I3. 持锁期间锁文件被删除并重建时，持有者立即中止，不会无锁运行；
+#   I4. 旧版本目录锁：持有者已死可清理，仍存活则 fail closed。
 #
-# 时序使用 DEV_HOOK 屏障控制，不使用固定 sleep 猜测竞态。
+# 所有竞争时序由 DEV_HOOK 屏障控制，不使用固定 sleep 猜测。
 
 set -u
 
@@ -19,6 +18,7 @@ export DEV_DIR="$TMP/dev"
 export BACKEND_PORT="${TEST_BACKEND_PORT:-18000}"
 export FRONTEND_PORT="${TEST_FRONTEND_PORT:-15173}"
 export DEV_HOOK="$TMP/hook.sh"
+export DEV_PYTHON="${DEV_PYTHON:-$ROOT/backend/.venv/bin/python}"
 
 PASS=0
 FAIL=0
@@ -63,6 +63,22 @@ wait_for_file() {
     return 1
 }
 
+wait_any_file() {
+    local first="$1"
+    local second="$2"
+    local timeout="${3:-10}"
+    local i=0
+    local limit=$((timeout * 20))
+    while [ "$i" -lt "$limit" ]; do
+        if [ -e "$first" ] || [ -e "$second" ]; then
+            return 0
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    return 1
+}
+
 wait_exit() {
     local pid="$1"
     local timeout="${2:-30}"
@@ -80,9 +96,7 @@ wait_exit() {
 # 恢复 SIGINT 默认处理后再 exec，模拟真实终端下的信号语义。
 start_dev_bg() {
     local out="$1"
-    local py="python3"
-    [ -x "$py" ] || py="$ROOT/backend/.venv/bin/python"
-    "$py" -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+    "$DEV_PYTHON" -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
         "$DEV" up >"$out" 2>&1 &
     DEV_BG_PID=$!
 }
@@ -103,8 +117,19 @@ app_proc_count() {
     echo $(($(count_api) + $(count_workers)))
 }
 
-lock_exists() { [ -e "$DEV_DIR/lock" ]; }
-owner_exists() { [ -e "$DEV_DIR/lock/owner" ]; }
+lock_file_exists() { [ -f "$DEV_DIR/dev.lock" ]; }
+
+lock_owner_pid() {
+    head -n 1 "$DEV_DIR/dev.lock" 2>/dev/null | cut -d'|' -f1
+}
+
+stale_leftover_count() {
+    local count=0 entry
+    for entry in "$DEV_DIR"/lock "$DEV_DIR"/lock.stale.*; do
+        [ -e "$entry" ] && count=$((count + 1))
+    done
+    echo "$count"
+}
 
 cat >"$DEV_HOOK" <<'HOOK'
 #!/usr/bin/env bash
@@ -137,119 +162,184 @@ fi
 rm -rf "$DEV_DIR"
 
 # ---------------------------------------------------------------------------
-# 1. mkdir 之后、写 owner 之前：竞争者不能抢占
+# I1：互斥，且锁文件不会被移动/删除
 # ---------------------------------------------------------------------------
 
-test_empty_owner_window() {
-    local out="$TMP/out-empty-owner" barrier="$TMP/b-empty" release="$TMP/r-empty"
-    local pid code i=0
+test_mutual_exclusion() {
+    local out="$TMP/out-excl" barrier="$TMP/b-excl" release="$TMP/r-excl"
+    local pid code owner_pid
 
-    PAUSE_STAGE="after_lock_mkdir" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
+    PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
         start_dev_bg "$out"
     pid=$DEV_BG_PID
 
-    if ! wait_for_file "$barrier" 30; then
-        fail "空 owner 窗口：实例 A 未到达 mkdir 之后"
+    if ! wait_for_file "$barrier" 40; then
+        fail "互斥：实例 A 未能持锁进入启动流程"
         kill -9 "$pid" 2>/dev/null || true
         return
     fi
-    if lock_exists && ! owner_exists; then
-        pass "空 owner 窗口：A 已创建锁目录且尚未写入 owner"
-    else
-        fail "空 owner 窗口：未构造出预期中间状态"
-    fi
+    pass "互斥：实例 A 已持锁"
+    assert_eq "互斥：锁是普通文件而不是目录" "$([ -f "$DEV_DIR/dev.lock" ] && echo file || echo other)" "file"
 
-    "$DEV" up >"$TMP/out-empty-owner-b" 2>&1
+    owner_pid="$(lock_owner_pid)"
+    assert_eq "互斥：锁文件记录持有者 PID" "$owner_pid" "$pid"
+
+    "$DEV" up >"$TMP/out-excl-b" 2>&1
     code=$?
-    assert_ne "空 owner 窗口：竞争者获取锁失败" "$code" 0
-    assert_contains "空 owner 窗口：提示所有权不明" "$TMP/out-empty-owner-b" "无法确认所有权"
-    if lock_exists && ! owner_exists; then
-        pass "空 owner 窗口：未删除 A 的锁目录"
-    else
-        fail "空 owner 窗口：A 的锁目录被破坏"
-    fi
+    assert_ne "互斥：第二个 up 被拒绝" "$code" 0
+    assert_contains "互斥：提示另一个实例正在进行" "$TMP/out-excl-b" "正在进行"
 
-    # 放行 A：它应继续写入 owner 并进入启动流程。
+    "$DEV" down >"$TMP/out-excl-down" 2>&1
+    code=$?
+    assert_ne "互斥：启动中 dev-down 被拒绝" "$code" 0
+    assert_contains "互斥：dev-down 提示正在进行" "$TMP/out-excl-down" "正在进行"
+
+    # 放行并终止 A
     : >"$release"
-    if wait_for_file "$DEV_DIR/lock/owner" 20; then
-        pass "空 owner 窗口：A 恢复后写入 owner"
-    else
-        fail "空 owner 窗口：A 未能写入 owner"
-    fi
-
     kill -TERM "$pid" 2>/dev/null || true
     wait_exit "$pid" 40
     wait "$pid" 2>/dev/null || true
-    i=0
-    while [ "$i" -lt 40 ] && lock_exists; do
-        sleep 0.25
-        i=$((i + 1))
+    assert_eq "互斥：A 退出后无应用进程" "$(app_proc_count)" 0
+}
+
+# ---------------------------------------------------------------------------
+# I2：kill -9 后锁由内核释放，无 .stale 残留，第三个实例可立即获取
+# ---------------------------------------------------------------------------
+
+test_crash_recovery() {
+    local out="$TMP/out-crash" barrier="$TMP/b-crash" release="$TMP/r-crash"
+    local out2="$TMP/out-crash-b" barrier2="$TMP/b-crash-b" release2="$TMP/r-crash-b"
+    local pid pid2
+
+    PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
+        start_dev_bg "$out"
+    pid=$DEV_BG_PID
+    if ! wait_for_file "$barrier" 40; then
+        fail "崩溃恢复：A 未能持锁"
+        kill -9 "$pid" 2>/dev/null || true
+        return
+    fi
+
+    kill -9 "$pid" 2>/dev/null || true
+    : >"$release"
+    wait_exit "$pid" 10
+    pass "崩溃恢复：已 kill -9 持有者"
+
+    # 立即让另一个实例获取锁：若锁未释放会立即失败。
+    PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$barrier2" RELEASE_FILE="$release2" \
+        start_dev_bg "$out2"
+    pid2=$DEV_BG_PID
+    if wait_for_file "$barrier2" 20; then
+        pass "崩溃恢复：kill -9 后锁被内核立即释放，新实例成功获取"
+    else
+        fail "崩溃恢复：锁未释放，新实例无法获取"
+        tail -5 "$out2"
+    fi
+    assert_eq "崩溃恢复：无 .stale / 目录锁残留" "$(stale_leftover_count)" 0
+
+    : >"$release2"
+    kill -TERM "$pid2" 2>/dev/null || true
+    wait_exit "$pid2" 40
+    wait "$pid2" 2>/dev/null || true
+
+    # 释放后第三个实例可立即获取（无需任何回收动作）。
+    PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$TMP/b-third" RELEASE_FILE="$TMP/r-third" \
+        start_dev_bg "$TMP/out-third"
+    local pid3=$DEV_BG_PID
+    if wait_for_file "$TMP/b-third" 20; then
+        pass "崩溃恢复：前实例正常退出后第三个实例可立即获取"
+    else
+        fail "崩溃恢复：第三个实例无法获取锁"
+    fi
+    : >"$TMP/r-third"
+    kill -TERM "$pid3" 2>/dev/null || true
+    wait_exit "$pid3" 30
+    wait "$pid3" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# I1（并发）：两个实例同时启动，恰好一个成功
+# ---------------------------------------------------------------------------
+
+test_simultaneous_start() {
+    local round winner a_reached b_reached a b code
+
+    for round in 1 2 3; do
+        PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$TMP/b-race-a-$round" \
+            RELEASE_FILE="$TMP/r-race-a-$round" start_dev_bg "$TMP/out-race-a-$round"
+        a=$DEV_BG_PID
+        PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$TMP/b-race-b-$round" \
+            RELEASE_FILE="$TMP/r-race-b-$round" start_dev_bg "$TMP/out-race-b-$round"
+        b=$DEV_BG_PID
+
+        wait_any_file "$TMP/b-race-a-$round" "$TMP/b-race-b-$round" 15
+        a_reached=0
+        b_reached=0
+        [ -e "$TMP/b-race-a-$round" ] && a_reached=1
+        [ -e "$TMP/b-race-b-$round" ] && b_reached=1
+
+        assert_eq "并发启动第 ${round} 轮：恰好一个实例获得锁" "$((a_reached + b_reached))" 1
+
+        if [ "$a_reached" -eq 1 ]; then
+            winner="$a"
+            wait "$b" 2>/dev/null
+            code=$?
+            assert_contains "并发启动第 ${round} 轮：后到者提示正在进行" "$TMP/out-race-b-$round" "正在进行"
+            : >"$TMP/r-race-a-$round"
+        else
+            winner="$b"
+            wait "$a" 2>/dev/null
+            code=$?
+            assert_contains "并发启动第 ${round} 轮：后到者提示正在进行" "$TMP/out-race-a-$round" "正在进行"
+            : >"$TMP/r-race-b-$round"
+        fi
+        assert_ne "并发启动第 ${round} 轮：失败方退出码非零" "$code" 0
+
+        kill -TERM "$winner" 2>/dev/null || true
+        wait_exit "$winner" 30
+        wait "$winner" 2>/dev/null || true
     done
-    assert_eq "空 owner 窗口：A 退出后锁被释放" "$(lock_exists && echo yes || echo no)" "no"
 }
 
 # ---------------------------------------------------------------------------
-# 2. owner 缺失：竞争者 fail closed，不删除锁目录
+# I3：持锁期间锁文件被删除并重建 → 持有者中止
 # ---------------------------------------------------------------------------
 
-test_missing_owner_fail_closed() {
-    local code
-    mkdir -p "$DEV_DIR/lock"
-
-    "$DEV" up >"$TMP/out-missing-owner" 2>&1
-    code=$?
-    assert_ne "owner 缺失：竞争者返回非零" "$code" 0
-    assert_contains "owner 缺失：提示所有权不明" "$TMP/out-missing-owner" "无法确认所有权"
-    assert_eq "owner 缺失：锁目录未被删除" "$(lock_exists && echo yes || echo no)" "yes"
-    assert_eq "owner 缺失：未写入任何 owner" "$(owner_exists && echo yes || echo no)" "no"
-
-    rm -rf "$DEV_DIR/lock"
-}
-
-# ---------------------------------------------------------------------------
-# 3. A 释放锁时 B 已创建新锁（尚未写 owner）：A 不能删除 B 的锁目录
-# ---------------------------------------------------------------------------
-
-test_release_must_not_remove_new_lock() {
-    local out="$TMP/out-release-race" barrier="$TMP/b-release" release="$TMP/r-release"
+test_lock_file_replaced() {
+    local out="$TMP/out-replaced" barrier="$TMP/b-replaced" release="$TMP/r-replaced"
     local pid code
 
     PAUSE_STAGE="after_start:api" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
         start_dev_bg "$out"
     pid=$DEV_BG_PID
-
     if ! wait_for_file "$barrier" 60; then
-        fail "释放竞态：实例 A 未到达 API 启动之后"
+        fail "锁文件重建：A 未进入启动阶段"
         kill -9 "$pid" 2>/dev/null || true
         return
     fi
 
-    # 模拟：A 的锁被外部删除，另一个实例 B 已 mkdir 但尚未写 owner。
-    rm -rf "$DEV_DIR/lock"
-    mkdir -p "$DEV_DIR/lock"
-    pass "释放竞态：已构造「A 的锁被删除、B 的空锁存在」状态"
+    # 删除并重建锁文件：inode 变化，等同于锁已被外部替换。
+    rm -f "$DEV_DIR/dev.lock"
+    : >"$DEV_DIR/dev.lock"
+    pass "锁文件重建：已构造 inode 变化"
 
     : >"$release"
     wait_exit "$pid" 60
     wait "$pid" 2>/dev/null
     code=$?
-    assert_ne "释放竞态：A 检测到锁丢失并中止" "$code" 0
-    assert_contains "释放竞态：报告锁已丢失" "$out" "启动锁已丢失"
-    assert_eq "释放竞态：A 未删除 B 的锁目录" "$(lock_exists && echo yes || echo no)" "yes"
-    assert_eq "释放竞态：B 的锁目录仍无 owner" "$(owner_exists && echo yes || echo no)" "no"
-    assert_eq "释放竞态：A 已清理本次启动的进程" "$(app_proc_count)" 0
-
-    rm -rf "$DEV_DIR/lock"
+    assert_ne "锁文件重建：持有者检测到并中止" "$code" 0
+    assert_contains "锁文件重建：报告启动锁丢失" "$out" "启动锁已丢失"
+    assert_eq "锁文件重建：已清理本次启动的进程" "$(app_proc_count)" 0
 }
 
 # ---------------------------------------------------------------------------
-# 4. 陈旧锁（owner 进程已退出）仍能被安全回收
+# I4：旧版本目录锁迁移（存活 fail closed，已死可清理）
 # ---------------------------------------------------------------------------
 
-test_stale_lock_reclaimed() {
-    local out="$TMP/out-stale" barrier="$TMP/b-stale" release="$TMP/r-stale"
-    local pid dead dead_start owner_pid i=0
+test_legacy_lock_migration() {
+    local dead dead_start code
 
+    # 旧目录锁的持有者已退出 → 允许清理并继续启动
     sleep 10 &
     dead=$!
     dead_start="$(ps -p "$dead" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
@@ -258,103 +348,54 @@ test_stale_lock_reclaimed() {
 
     mkdir -p "$DEV_DIR/lock"
     printf '%s|%s\n' "$dead" "$dead_start" >"$DEV_DIR/lock/owner"
+    mkdir -p "$DEV_DIR/lock.stale.999"
 
-    PAUSE_STAGE="before_wait_postgres" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
-        start_dev_bg "$out"
-    pid=$DEV_BG_PID
-
-    if ! wait_for_file "$barrier" 60; then
-        fail "陈旧锁：实例 A 未能接管锁"
-        kill -9 "$pid" 2>/dev/null || true
-        return
+    PAUSE_STAGE="after_lock_owner_write" BARRIER_FILE="$TMP/b-legacy" RELEASE_FILE="$TMP/r-legacy" \
+        start_dev_bg "$TMP/out-legacy"
+    local pid=$DEV_BG_PID
+    if wait_for_file "$TMP/b-legacy" 40; then
+        pass "旧锁迁移：持有者已退出时被清理并继续启动"
+    else
+        fail "旧锁迁移：未能清理已失效的旧目录锁"
     fi
-    owner_pid="$(cut -d'|' -f1 "$DEV_DIR/lock/owner" 2>/dev/null || true)"
-    assert_eq "陈旧锁：被本实例接管" "$owner_pid" "$pid"
-
+    assert_eq "旧锁迁移：目录锁与 .stale 全部清理" "$(stale_leftover_count)" 0
+    : >"$TMP/r-legacy"
     kill -TERM "$pid" 2>/dev/null || true
-    # 放行钩子，让脚本从当前阶段返回并执行信号清理。
-    : >"$release"
-    wait_exit "$pid" 40
+    wait_exit "$pid" 30
     wait "$pid" 2>/dev/null || true
-    i=0
-    while [ "$i" -lt 40 ] && lock_exists; do
-        sleep 0.25
-        i=$((i + 1))
-    done
-    assert_eq "陈旧锁：本实例退出后锁被释放" "$(lock_exists && echo yes || echo no)" "no"
-}
 
-# ---------------------------------------------------------------------------
-# 5. 两个竞争者同时回收陈旧锁：后到者不得误删已重建的新锁
-# ---------------------------------------------------------------------------
-
-test_stale_reclaim_race() {
-    local out="$TMP/out-stale-race" barrier="$TMP/b-stale-race" release="$TMP/r-stale-race"
-    local pid dead dead_start holder holder_start owner_pid code
-
-    # 旧锁的持有者（已退出）
-    sleep 10 &
-    dead=$!
-    dead_start="$(ps -p "$dead" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
-    kill "$dead" 2>/dev/null || true
-    wait "$dead" 2>/dev/null || true
-
-    # 新锁的持有者（存活），模拟另一个竞争者已经完成回收并建立新锁
+    # 旧目录锁的持有者仍存活 → fail closed
     sleep 30 &
-    holder=$!
-    holder_start="$(ps -p "$holder" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
-
+    local live=$!
+    local live_start
+    live_start="$(ps -p "$live" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
     mkdir -p "$DEV_DIR/lock"
-    printf '%s|%s\n' "$dead" "$dead_start" >"$DEV_DIR/lock/owner"
+    printf '%s|%s\n' "$live" "$live_start" >"$DEV_DIR/lock/owner"
 
-    # A 判定陈旧后暂停在移动之前
-    PAUSE_STAGE="before_stale_reclaim" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
-        start_dev_bg "$out"
-    pid=$DEV_BG_PID
-
-    if ! wait_for_file "$barrier" 40; then
-        fail "回收竞态：实例 A 未到达陈旧锁回收点"
-        kill -9 "$pid" 2>/dev/null || true
-        kill "$holder" 2>/dev/null || true
-        return
-    fi
-    pass "回收竞态：A 已判定旧锁陈旧并暂停在移动之前"
-
-    # 竞争者完成回收并建立新锁（owner 指向存活进程）
-    rm -rf "$DEV_DIR/lock"
-    mkdir -p "$DEV_DIR/lock"
-    printf '%s|%s\n' "$holder" "$holder_start" >"$DEV_DIR/lock/owner"
-
-    # 放行 A：它的 mv 会移走新锁，但二次校验必须发现身份不符并放回
-    : >"$release"
-    wait_exit "$pid" 40
-    wait "$pid" 2>/dev/null
+    "$DEV" up >"$TMP/out-legacy-live" 2>&1
     code=$?
+    assert_ne "旧锁迁移：旧锁仍被存活进程持有时拒绝启动" "$code" 0
+    assert_contains "旧锁迁移：提示先停止旧进程" "$TMP/out-legacy-live" "仍被进程"
+    assert_eq "旧锁迁移：未删除仍被持有的旧目录锁" "$([ -d "$DEV_DIR/lock" ] && echo yes || echo no)" "yes"
 
-    assert_ne "回收竞态：A 因锁已被占用而失败" "$code" 0
-    assert_eq "回收竞态：新锁目录仍然存在" "$(lock_exists && echo yes || echo no)" "yes"
-    owner_pid="$(cut -d'|' -f1 "$DEV_DIR/lock/owner" 2>/dev/null || true)"
-    assert_eq "回收竞态：新锁 owner 未被替换" "$owner_pid" "$holder"
-    assert_contains "回收竞态：A 报告锁被占用" "$out" "正在进行"
-
-    kill "$holder" 2>/dev/null || true
+    kill "$live" 2>/dev/null || true
     rm -rf "$DEV_DIR/lock"
 }
 
-echo "== 锁生命周期 =="
-test_empty_owner_window
+echo "== 锁安全不变量 =="
+test_mutual_exclusion
 
 echo
-test_missing_owner_fail_closed
+test_crash_recovery
 
 echo
-test_release_must_not_remove_new_lock
+test_simultaneous_start
 
 echo
-test_stale_lock_reclaimed
+test_lock_file_replaced
 
 echo
-test_stale_reclaim_race
+test_legacy_lock_migration
 
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL"
