@@ -450,6 +450,13 @@ cmd_up() {
         info "错误：未能获取开发环境锁（${LOCK_FILE}），本次启动已取消。"
         return 1
     fi
+    # 清理旧锁属于副作用操作：执行前必须再次确认锁仍有效，失效则不做任何清理。
+    run_hook before_legacy_cleanup
+    if ! lock_owned_by_me; then
+        info "错误：锁已失效（锁文件被删除或重建），已中止，未清理旧锁。"
+        release_lock
+        return 1
+    fi
     if ! cleanup_legacy_lock_dir; then
         release_lock
         return 1
@@ -613,6 +620,14 @@ cmd_down() {
     # 停止过程中被中断也要释放锁（进程退出时内核也会释放）。
     trap 'release_lock; exit 130' INT
     trap 'release_lock; exit 143' TERM
+
+    # 旧锁清理属于副作用操作：执行前确认锁仍有效，失效则不做任何清理。
+    run_hook before_legacy_cleanup
+    if ! lock_owned_by_me; then
+        info "错误：锁已失效（锁文件被删除或重建），已中止，未清理旧锁。"
+        release_lock
+        return 1
+    fi
 
     # 旧目录锁迁移失败（仍被存活进程持有）时立即中止：不停止任何服务，也不动旧锁。
     if ! cleanup_legacy_lock_dir; then

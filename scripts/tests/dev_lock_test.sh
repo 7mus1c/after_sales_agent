@@ -397,6 +397,46 @@ test_legacy_lock_migration() {
 }
 
 # ---------------------------------------------------------------------------
+# 旧锁清理保护：锁失效时不得清理旧目录锁及其内容
+# ---------------------------------------------------------------------------
+
+test_legacy_cleanup_guard() {
+    local barrier="$TMP/b-legacy-guard" release="$TMP/r-legacy-guard"
+    local downpid code payload
+
+    mkdir -p "$DEV_DIR/lock"
+    printf '999999|stale\n' >"$DEV_DIR/lock/owner"
+    printf 'keep-payload\n' >"$DEV_DIR/lock/payload.txt"
+
+    PAUSE_STAGE="before_legacy_cleanup" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
+        "$DEV" down >"$TMP/out-legacy-guard" 2>&1 &
+    downpid=$!
+    if ! wait_for_file "$barrier" 40; then
+        fail "旧锁清理保护：down 未到达旧锁清理检查点"
+        kill -9 "$downpid" 2>/dev/null || true
+        rm -rf "$DEV_DIR/lock"
+        return
+    fi
+
+    # 在旧锁清理之前替换 flock 文件（inode 变化）
+    rm -f "$DEV_DIR/dev.lock"
+    : >"$DEV_DIR/dev.lock"
+    : >"$release"
+    wait_exit "$downpid" 40
+    wait "$downpid" 2>/dev/null
+    code=$?
+
+    assert_ne "旧锁清理保护：锁失效时 down 返回非零" "$code" 0
+    assert_contains "旧锁清理保护：报告锁已失效" "$TMP/out-legacy-guard" "锁已失效"
+    assert_eq "旧锁清理保护：旧目录锁保留" "$([ -d "$DEV_DIR/lock" ] && echo yes || echo no)" "yes"
+    assert_eq "旧锁清理保护：owner 文件保留" "$([ -f "$DEV_DIR/lock/owner" ] && echo yes || echo no)" "yes"
+    payload="$(cat "$DEV_DIR/lock/payload.txt" 2>/dev/null || true)"
+    assert_eq "旧锁清理保护：目录内文件内容未被修改" "$payload" "keep-payload"
+
+    rm -rf "$DEV_DIR/lock"
+}
+
+# ---------------------------------------------------------------------------
 # 停止流程保护：旧锁占用 / 停止前锁失效
 # ---------------------------------------------------------------------------
 
@@ -531,6 +571,9 @@ test_lock_file_replaced
 
 echo
 test_legacy_lock_migration
+
+echo
+test_legacy_cleanup_guard
 
 echo
 test_down_lifecycle_guards
