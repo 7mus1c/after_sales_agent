@@ -18,6 +18,9 @@ RUN_PERMISSION = "ticket:read"
 MAX_ATTEMPTS = 3
 TIMEOUT_ERROR = "Agent Run 执行超时。"
 APPROVAL_TIMEOUT_ERROR = "审批超时，Agent Run 已终止。"
+# 崩溃恢复任务无法找到可用 Checkpoint 时的明确失败文案。
+CHECKPOINT_MISSING_ERROR = "没有可用的 Checkpoint，拒绝从头重复执行。"
+CHECKPOINT_UNREADABLE_ERROR = "读取 Checkpoint 失败，无法确认安全的恢复位置。"
 
 
 def langgraph_thread_id(run: AgentRun) -> str:
@@ -134,9 +137,10 @@ async def cancel_run(
     if run.status not in (
         AgentRunStatus.QUEUED,
         AgentRunStatus.RUNNING,
+        AgentRunStatus.RECOVERING,
         AgentRunStatus.WAITING_APPROVAL,
     ):
-        raise RunConflict("只有排队中、执行中或等待审批的 Run 可以取消。")
+        raise RunConflict("只有排队中、执行中、恢复中或等待审批的 Run 可以取消。")
 
     # 审批等待期间取消：同一事务内把未完成审批与恢复任务一起收尾。
     # 锁顺序与审批服务保持一致：先 Run，再 Approval / RecoveryTask。
@@ -181,9 +185,11 @@ async def cancel_run(
     )
 
     # 记录取消时间，更新状态为已取消，并清除截止时间。
+    # 同时递增执行权令牌：取消前已经启动的 Worker 不能再写回结果或业务副作用。
     run.status = AgentRunStatus.CANCELLED
     run.finished_at = now
     run.deadline_at = None
+    run.execution_token = run.execution_token + 1
     await record_status_event(
         db, run.id, status=AgentRunStatus.CANCELLED, attempt=run.attempt
     )
@@ -275,13 +281,15 @@ async def claim_next_run(db: AsyncSession, timeout_seconds: int) -> AgentRun | N
         .values(
             status=AgentRunStatus.RUNNING,
             attempt=AgentRun.attempt + 1,
+            # 每次领取都发一个新令牌；旧 Worker 即使仍在运行也不能再写回。
+            execution_token=AgentRun.execution_token + 1,
             started_at=func.clock_timestamp(),
             deadline_at=func.clock_timestamp() + timedelta(seconds=timeout_seconds),
         )
         .returning(AgentRun)
     )
     if run is not None:
-        # RETURNING 拿到的是递增后的 attempt；UPDATE 已锁住该行，取号安全。
+        # RETURNING 拿到的是递增后的 attempt 与 execution_token；UPDATE 已锁住该行，取号安全。
         await record_status_event(
             db, run.id, status=AgentRunStatus.RUNNING, attempt=run.attempt
         )
@@ -313,20 +321,25 @@ async def complete_run(
     result: str,
     ticket_id: UUID | None,
     allowed_status: AgentRunStatus = AgentRunStatus.RUNNING,
+    execution_token: int | None = None,
 ) -> bool:
     """写入成功结果并返回是否更新到目标行，事务由调用方提交。
 
-    只有同一个尝试仍在执行（或仍在等待审批的恢复执行）时才能完成。
+    只有同一个尝试仍在执行（或仍在等待审批/恢复的同一 attempt）时才能完成。
+    execution_token 非空时还必须匹配当前执行权；旧 Worker 的迟到写回返回 False。
     返回 False 时调用方应放弃本次写回。
     """
 
+    conditions = [
+        AgentRun.id == run.id,
+        AgentRun.status == allowed_status,
+        AgentRun.attempt == run.attempt,
+    ]
+    if execution_token is not None:
+        conditions.append(AgentRun.execution_token == execution_token)
     completed_id = await db.scalar(
         update(AgentRun)
-        .where(
-            AgentRun.id == run.id,
-            AgentRun.status == allowed_status,
-            AgentRun.attempt == run.attempt,
-        )
+        .where(*conditions)
         .values(
             status=AgentRunStatus.COMPLETED,
             result=result,
@@ -344,7 +357,12 @@ async def complete_run(
     return completed_id is not None
 
 
-async def pause_run(db: AsyncSession, run: AgentRun) -> bool:
+async def pause_run(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    execution_token: int | None = None,
+) -> bool:
     """把正在执行的 Run 标记为等待审批，事务由调用方提交。
 
     清除截止时间、保留 attempt 与 thread_id：清理 deadline 后 Worker 不再
@@ -376,13 +394,16 @@ async def pause_run(db: AsyncSession, run: AgentRun) -> bool:
         await fail_run(db, run, APPROVAL_TIMEOUT_ERROR)
         return True
 
+    conditions = [
+        AgentRun.id == run.id,
+        AgentRun.status == AgentRunStatus.RUNNING,
+        AgentRun.attempt == run.attempt,
+    ]
+    if execution_token is not None:
+        conditions.append(AgentRun.execution_token == execution_token)
     updated_id = await db.scalar(
         update(AgentRun)
-        .where(
-            AgentRun.id == run.id,
-            AgentRun.status == AgentRunStatus.RUNNING,
-            AgentRun.attempt == run.attempt,
-        )
+        .where(*conditions)
         .values(
             status=AgentRunStatus.WAITING_APPROVAL,
             deadline_at=None,
@@ -416,16 +437,24 @@ async def fail_run(
     error: str,
     *,
     allowed_status: AgentRunStatus = AgentRunStatus.RUNNING,
+    execution_token: int | None = None,
 ) -> bool:
-    """记录当前尝试的失败原因，返回是否更新成功，由调用方提交事务。"""
+    """记录当前尝试的失败原因，返回是否更新成功，由调用方提交事务。
 
+    execution_token 非空时还必须匹配当前执行权，旧 Worker 不能把已被
+    接管或取消的 Run 改写成失败。
+    """
+
+    conditions = [
+        AgentRun.id == run.id,
+        AgentRun.status == allowed_status,
+        AgentRun.attempt == run.attempt,
+    ]
+    if execution_token is not None:
+        conditions.append(AgentRun.execution_token == execution_token)
     failed_id = await db.scalar(
         update(AgentRun)
-        .where(
-            AgentRun.id == run.id,
-            AgentRun.status == allowed_status,
-            AgentRun.attempt == run.attempt,
-        )
+        .where(*conditions)
         .values(**_failed_values(error))
         .returning(AgentRun.id)
     )
@@ -438,15 +467,22 @@ async def fail_run(
 
 
 async def expire_runs(db: AsyncSession) -> None:
-    """将超过截止时间的运行记录标记为失败，由调用方提交事务。
+    """把超过截止时间的 RUNNING Run 交给崩溃恢复，由调用方提交事务。
 
-    Worker 进程中途退出时，后续 Worker 用这次扫描收尾。逐条处理是为了给每条
-    Run 留下自己的失败事件；SKIP LOCKED 让多个 Worker 分工，避免重复扫描。
+    Worker 进程中途退出时，后续 Worker 用这次扫描接管执行权：
+    1. 递增 execution_token，旧 Worker 的写回立即失效；
+    2. Run 从 running 变为 recovering，清除 deadline，避免被重复扫描；
+    3. 创建一条 kind='crash' 的持久化恢复任务，由任意 Worker 领取后从
+       原 thread_id 的 Checkpoint 继续执行。
+
+    不为超时 Run 取消待审批单：如果 Worker 恰好崩溃在 interrupt 上，
+    恢复任务会读取 Checkpoint 与审批状态，重新回到等待审批，而不是
+    自动越过人工决策。SKIP LOCKED 让多个 Worker 分工，避免重复扫描。
     """
 
     expired = (
         await db.execute(
-            select(AgentRun.id, AgentRun.attempt)
+            select(AgentRun.id, AgentRun.attempt, AgentRun.tenant_id)
             .where(
                 AgentRun.status == AgentRunStatus.RUNNING,
                 AgentRun.deadline_at <= func.statement_timestamp(),
@@ -454,46 +490,98 @@ async def expire_runs(db: AsyncSession) -> None:
             .with_for_update(skip_locked=True)
         )
     ).all()
-    for run_id, attempt in expired:
-        # 行已被上面的 SELECT FOR UPDATE 锁住，RETURNING 再确认一次更新生效。
-        # 先取消该尝试遗留的待审批单（此时 Run 仍是 RUNNING，可以写审批事件），
-        # 再标记 Run 失败，避免留下永远无人处理的待办。
-        now = await db.scalar(select(func.clock_timestamp()))
-        pending = (
-            await db.scalars(
-                select(Approval)
-                .where(
-                    Approval.run_id == run_id,
-                    Approval.attempt == attempt,
-                    Approval.status == ApprovalStatus.PENDING,
-                )
-                .with_for_update()
-            )
-        ).all()
-        for approval in pending:
-            approval.status = ApprovalStatus.CANCELLED
-            approval.decision = ApprovalDecision.CANCELLED
-            approval.decided_at = now
-            await record_approval_event(
-                db,
-                run_id,
-                event_type=RunEventType.APPROVAL_CANCELLED,
-                attempt=attempt,
-                approval_id=approval.id,
-            )
-        await recovery_task_service.cancel_tasks_for_run(db, run_id)
+    for run_id, attempt, tenant_id in expired:
+        # 行已被上面的 SELECT FOR UPDATE 锁住。先取消该 Run 尚未完成的
+        # 审批恢复任务，把执行权统一交给即将创建的崩溃恢复任务；
+        # 已经存在的崩溃恢复任务不能被取消（偏唯一索引不允许重复创建）。
+        # 锁顺序保持 AgentRun → RecoveryTask，与工具事务一致。
+        await recovery_task_service.cancel_approval_tasks_for_run(db, run_id)
 
         updated_id = await db.scalar(
             update(AgentRun)
-            .where(AgentRun.id == run_id)
-            .values(**_failed_values(TIMEOUT_ERROR))
+            .where(
+                AgentRun.id == run_id,
+                AgentRun.status == AgentRunStatus.RUNNING,
+                AgentRun.attempt == attempt,
+            )
+            .values(
+                status=AgentRunStatus.RECOVERING,
+                deadline_at=None,
+                finished_at=None,
+                error=None,
+                execution_token=AgentRun.execution_token + 1,
+            )
             .returning(AgentRun.id)
         )
-        if updated_id is not None:
-            await record_status_event(
-                db,
-                run_id,
-                status=AgentRunStatus.FAILED,
-                attempt=attempt,
-                error=TIMEOUT_ERROR,
-            )
+        if updated_id is None:
+            # 行状态已被并发修改（取消/重试）：不创建恢复任务。
+            continue
+        await record_status_event(
+            db, run_id, status=AgentRunStatus.RECOVERING, attempt=attempt
+        )
+        await recovery_task_service.enqueue_run_recovery_task(
+            db, tenant_id=tenant_id, run_id=run_id, attempt=attempt
+        )
+
+
+async def pause_recovering_run(
+    db: AsyncSession,
+    run: AgentRun,
+    approval_id: UUID,
+    execution_token: int | None,
+) -> str:
+    """崩溃恢复过程中发现 Graph 停在 interrupt：按最新审批状态决定收尾方式。
+
+    返回：
+    - "paused"：审批仍为 pending，Run 已回到 waiting_approval，不越过审批；
+    - "resume"：审批在并发事务里已经被决策，当前 Worker 应释放任务，
+      由下一次认领重新读取 Checkpoint 并恢复，避免用过期状态暂停；
+    - "terminated"：审批已过期/撤销，禁止继续执行；
+    - "invalid"：审批单与 Run 不匹配；
+    - "skip"：Run 已不在当前 attempt 的 recovering 状态（被取消或接管）。
+    """
+
+    locked = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == run.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        locked is None
+        or locked.status != AgentRunStatus.RECOVERING
+        or locked.attempt != run.attempt
+        or (
+            execution_token is not None
+            and locked.execution_token != execution_token
+        )
+    ):
+        return "skip"
+
+    approval = await db.scalar(
+        select(Approval)
+        .where(Approval.id == approval_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        approval is None
+        or approval.run_id != run.id
+        or approval.tenant_id != run.tenant_id
+        or approval.attempt != run.attempt
+    ):
+        return "invalid"
+
+    if approval.status == ApprovalStatus.PENDING:
+        locked.status = AgentRunStatus.WAITING_APPROVAL
+        locked.deadline_at = None
+        locked.finished_at = None
+        await record_status_event(
+            db, run.id, status=AgentRunStatus.WAITING_APPROVAL, attempt=run.attempt
+        )
+        return "paused"
+
+    if approval.status in (ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
+        return "resume"
+
+    return "terminated"

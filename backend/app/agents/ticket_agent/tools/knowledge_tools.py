@@ -61,6 +61,7 @@ async def _record_started(context: TicketAgentContext, search_id: uuid.UUID) -> 
                 event_type=RunEventType.KNOWLEDGE_SEARCH_STARTED,
                 attempt=context.attempt,
                 knowledge_search_id=search_id,
+                execution_token=context.execution_token,
             )
     except Exception:  # noqa: BLE001 - 事件失败不得影响检索本身
         logger.exception("写入 knowledge_search_started 失败：run=%s", context.run_id)
@@ -92,6 +93,7 @@ async def _record_completed(
                 attempt=context.attempt,
                 knowledge_search_id=search_id,
                 hit_count=hit_count,
+                execution_token=context.execution_token,
             )
             if event is not None and citations:
                 await agent_run_service.merge_citations(
@@ -119,6 +121,7 @@ async def _record_failed(
                 attempt=context.attempt,
                 knowledge_search_id=search_id,
                 error=error[:200],
+                execution_token=context.execution_token,
             )
     except Exception:  # noqa: BLE001
         logger.exception("写入 knowledge_search_failed 失败：run=%s", context.run_id)

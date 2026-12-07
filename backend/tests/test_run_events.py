@@ -367,7 +367,7 @@ async def test_expire_records_failed_event_for_each_run(client, test_token):
     expected = [
         (1, "queued", 0, None),
         (2, "running", 1, None),
-        (3, "failed", 1, agent_run_service.TIMEOUT_ERROR),
+        (3, "recovering", 1, None),
     ]
     assert first.id != second.id
     for run_id in (first_id, second_id):
@@ -426,7 +426,7 @@ async def test_concurrent_expire_scans_do_not_duplicate_events(client, test_toke
             ).all()
         statuses = {row.id: row.status for row in rows}
         assert statuses[locked_id] == AgentRunStatus.RUNNING
-        assert statuses[unlocked_id] == AgentRunStatus.FAILED
+        assert statuses[unlocked_id] == AgentRunStatus.RECOVERING
 
         # A 没有修改数据，提交即释放行锁。
         await session_a.commit()
@@ -444,7 +444,7 @@ async def test_concurrent_expire_scans_do_not_duplicate_events(client, test_toke
         assert _timeline(events) == [
             (1, "queued", 0, None),
             (2, "running", 1, None),
-            (3, "failed", 1, agent_run_service.TIMEOUT_ERROR),
+            (3, "recovering", 1, None),
         ]
 
 # ---------------------------------------------------------------------------

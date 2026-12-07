@@ -94,11 +94,14 @@ async def create_pending_approval(
     payload_snapshot: dict,
     requested_by: UUID,
     approval_type: str = "tool_call",
+    execution_token: int | None = None,
 ) -> Approval:
     """在工具执行前创建审批单，事务由调用方控制。
 
     同一个 (run_id, attempt, tool_call_id) 只会有一条审批：
     唯一约束命中时返回已有记录，恢复执行不会重复创建审批。
+    execution_token 非空时同时校验执行权，旧 Worker 不能在 Run 被接管后
+    再创建新的审批单。
     """
 
     # 与取消、过期扫描保持相同锁顺序：先锁 AgentRun。
@@ -110,7 +113,13 @@ async def create_pending_approval(
     )
     if run is None or run.attempt != attempt:
         raise ApprovalConflict("Run 的当前尝试与审批请求不一致。")
-    if run.status not in (AgentRunStatus.RUNNING, AgentRunStatus.WAITING_APPROVAL):
+    if execution_token is not None and run.execution_token != execution_token:
+        raise ApprovalConflict("Run 的执行权已被接管，不能创建审批。")
+    if run.status not in (
+        AgentRunStatus.RUNNING,
+        AgentRunStatus.RECOVERING,
+        AgentRunStatus.WAITING_APPROVAL,
+    ):
         raise ApprovalConflict("Run 当前状态不允许创建审批。")
 
     expires_at = await db.scalar(
@@ -218,15 +227,25 @@ def _ensure_can_decide(
     if run.status not in (
         AgentRunStatus.WAITING_APPROVAL,
         AgentRunStatus.RUNNING,
+        AgentRunStatus.RECOVERING,
     ):
         raise ApprovalConflict("Run 当前状态不允许审批。")
     if run.attempt != approval.attempt:
         raise ApprovalConflict("审批单的执行尝试与 Run 不一致。")
 
 
-async def _create_recovery_task(db: AsyncSession, approval: Approval) -> None:
-    """审批决策后创建唯一恢复任务，与审批更新在同一事务提交。"""
+async def _create_recovery_task(
+    db: AsyncSession, approval: Approval, run: AgentRun | None
+) -> None:
+    """审批决策后创建唯一恢复任务，与审批更新在同一事务提交。
 
+    Run 处于 recovering 时已经有崩溃恢复任务在接管执行权；审批结果只需要
+    持久化，恢复任务会在下一次认领时重新读取审批状态并按决策继续，
+    这里不能再创建第二条并行恢复任务。
+    """
+
+    if run is not None and run.status == AgentRunStatus.RECOVERING:
+        return
     await recovery_task_service.enqueue_recovery_task(
         db,
         tenant_id=approval.tenant_id,
@@ -280,9 +299,13 @@ async def _expire_locked_approval(
 
     if (
         run is not None
-        and run.status == AgentRunStatus.WAITING_APPROVAL
+        and run.status
+        in (AgentRunStatus.WAITING_APPROVAL, AgentRunStatus.RECOVERING)
         and run.attempt == approval.attempt
     ):
+        # 恢复中的 Run 也在这里收尾：审批过期后不允许继续从 Checkpoint 执行，
+        # 同时取消它的崩溃恢复任务。
+        await recovery_task_service.cancel_tasks_for_run(db, run.id)
         run.status = AgentRunStatus.FAILED
         run.error = APPROVAL_TIMEOUT_ERROR
         run.finished_at = now
@@ -338,7 +361,7 @@ async def approve(
         await db.refresh(approval)
         return approval
 
-    await _create_recovery_task(db, approval)
+    await _create_recovery_task(db, approval, run)
     await record_approval_event(
         db,
         approval.run_id,
@@ -384,7 +407,7 @@ async def reject(
     approval.rejection_reason = reason
 
     if not _is_business_approval(approval):
-        await _create_recovery_task(db, approval)
+        await _create_recovery_task(db, approval, run)
     # 审批拒绝即刻同步业务单据，避免 Run 无法恢复时留下悬挂的待处理退款。
     await after_sales_approval_sync.sync_approval_terminated(
         db,
@@ -444,6 +467,7 @@ async def cancel(
 
     if run is not None and run.status in (
         AgentRunStatus.RUNNING,
+        AgentRunStatus.RECOVERING,
         AgentRunStatus.WAITING_APPROVAL,
     ):
         # 该 Run 还有其他待审批单：一并撤销，避免 Run 被取消后仍显示待办。
@@ -479,6 +503,8 @@ async def cancel(
         run.status = AgentRunStatus.CANCELLED
         run.finished_at = now
         run.deadline_at = None
+        # 撤销审批后旧 Worker 也不能继续写回结果或业务副作用。
+        run.execution_token = run.execution_token + 1
         await record_status_event(
             db, run.id, status=AgentRunStatus.CANCELLED, attempt=run.attempt
         )

@@ -15,6 +15,7 @@ export function classifyCreationFailure(
 export const RUN_STATUS_LABEL: Record<RunEventStatus, string> = {
   queued: '排队中',
   running: '执行中',
+  recovering: '恢复中',
   waiting_approval: '等待审批',
   completed: '已完成',
   failed: '执行失败',
@@ -73,6 +74,15 @@ export function phaseIndicator(runStatus?: RunEventStatus): PhaseNode[] | null {
     return [
       reachedQueued,
       { label: '执行中', state: 'current' },
+      { label: '终态', state: 'expected' },
+    ]
+  }
+  // 恢复中：执行 Worker 已退出，新 Worker 正从 Checkpoint 继续。
+  if (runStatus === 'recovering') {
+    return [
+      reachedQueued,
+      { label: '执行中', state: 'reached' },
+      { label: '恢复中', state: 'current' },
       { label: '终态', state: 'expected' },
     ]
   }

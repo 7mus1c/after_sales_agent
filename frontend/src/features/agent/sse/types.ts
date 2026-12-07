@@ -1,6 +1,8 @@
 export type RunEventStatus =
   | 'queued'
   | 'running'
+  /** 恢复中：执行 Worker 退出后，新 Worker 正从 Checkpoint 继续，不是终态。 */
+  | 'recovering'
   /** 等待人工审批：Run 暂停在 Interrupt 上，尚未进入终态。 */
   | 'waiting_approval'
   | 'completed'
@@ -124,6 +126,7 @@ export const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
 export const RUN_EVENT_STATUSES: ReadonlySet<string> = new Set([
   'queued',
   'running',
+  'recovering',
   'waiting_approval',
   'completed',
   'failed',

@@ -188,6 +188,7 @@ async def _persist_step_event(
     step_name: str,
     event_type: RunEventType,
     error: str | None,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """用独立短事务写入一条 Step 事件，离开事务上下文时自动 commit。
 
@@ -206,6 +207,7 @@ async def _persist_step_event(
             step_id=step_id,
             step_name=step_name,
             error=error,
+            execution_token=execution_token,
         )
 
 
@@ -232,6 +234,7 @@ async def _persist_tool_event(
     success: bool | None = None,
     error_type: str | None = None,
     error: str | None = None,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """用独立短事务写入一条 Tool 事件（带稳定逻辑键）。
 
@@ -253,6 +256,7 @@ async def _persist_tool_event(
             success=success,
             error_type=error_type,
             error=error,
+            execution_token=execution_token,
         )
 
 
@@ -374,6 +378,7 @@ async def run_ticket_agent(
             step_name,
             event_type,
             error,
+            context.execution_token,
         )
 
     async def persist_tool(
@@ -395,6 +400,7 @@ async def run_ticket_agent(
             success=success,
             error_type=error_type,
             error=error,
+            execution_token=context.execution_token,
         )
 
     try:

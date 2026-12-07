@@ -244,9 +244,11 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
             reply:
               status === 'queued'
                 ? '排队中…'
-                : status === 'waiting_approval'
-                  ? '等待人工审批…'
-                  : '执行中…',
+                : status === 'recovering'
+                  ? '正在从检查点恢复执行…'
+                  : status === 'waiting_approval'
+                    ? '等待人工审批…'
+                    : '执行中…',
             connection: 'live',
           }))
           succeeded = true

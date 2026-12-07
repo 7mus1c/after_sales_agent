@@ -177,6 +177,7 @@ async def run_side_effect_tool(
                     ),
                 },
                 requested_by=context.user_id,
+                execution_token=context.execution_token,
             )
             approval_id = approval.id
 
@@ -231,6 +232,11 @@ async def run_side_effect_tool(
                     context.fencing_token,
                     context.lease_owner,
                 )
+            execution_fence = (
+                (run_id, attempt, context.execution_token)
+                if context.execution_token is not None
+                else None
+            )
             output = await tool_execution_service.execute_once(
                 db,
                 tenant_id=context.tenant_id,
@@ -242,6 +248,7 @@ async def run_side_effect_tool(
                 action=action,
                 commit=False,
                 fence=fence,
+                execution_fence=execution_fence,
                 tool_event=tool_event,
             )
             await db.commit()

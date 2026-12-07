@@ -27,12 +27,17 @@ from app.core.config import settings
 from app.db.session import AsyncSessionLocal, engine
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalStatus
-from app.models.recovery_task import RecoveryTask, RecoveryTaskStatus
+from app.models.recovery_task import (
+    RecoveryTask,
+    RecoveryTaskKind,
+    RecoveryTaskStatus,
+)
 from app.models.tool_execution import ToolExecution, ToolExecutionStatus
 from app.services import (
     agent_run_service,
     approval_service,
     recovery_task_service,
+    run_event_service,
 )
 from app.services.permission_service import get_user_permissions
 from app.services.user_service import get_active_user
@@ -57,6 +62,7 @@ def _build_context(
         run_id=run.id,
         attempt=run.attempt,
         session_factory=AsyncSessionLocal,
+        execution_token=run.execution_token,
         recovery_task_id=recovery.id if recovery is not None else None,
         fencing_token=recovery.fencing_token if recovery is not None else None,
         lease_owner=LEASE_OWNER if recovery is not None else None,
@@ -101,7 +107,9 @@ async def _execute_attempt(graph, run: AgentRun) -> str | None:
     # 审批暂停不是失败：写入 WAITING_APPROVAL，等待人工决策。
     if state.get("__interrupt__"):
         async with AsyncSessionLocal.begin() as db:
-            paused = await agent_run_service.pause_run(db, run)
+            paused = await agent_run_service.pause_run(
+                db, run, execution_token=run.execution_token
+            )
         if paused:
             logger.info(
                 "Agent Run %s attempt %s waiting for approval", run.id, run.attempt
@@ -117,6 +125,7 @@ async def _execute_attempt(graph, run: AgentRun) -> str | None:
             run,
             result=extract_agent_response(state["messages"]),
             ticket_id=_ticket_id(context),
+            execution_token=run.execution_token,
         )
     if completed:
         logger.info("Agent Run %s attempt %s completed", run.id, run.attempt)
@@ -150,7 +159,9 @@ async def execute_run(graph, run: AgentRun, timeout_seconds: int) -> None:
 
     if error is not None:
         async with AsyncSessionLocal.begin() as db:
-            failed = await agent_run_service.fail_run(db, run, error)
+            failed = await agent_run_service.fail_run(
+                db, run, error, execution_token=run.execution_token
+            )
         if failed:
             logger.info("Agent Run %s attempt %s failed", run.id, run.attempt)
 
@@ -187,10 +198,25 @@ async def _fail_recovery(
     *,
     fencing_token: int,
     retry_delay_seconds: int,
+    allowed_status: AgentRunStatus = AgentRunStatus.WAITING_APPROVAL,
+    execution_token: int | None = None,
+    permanent: bool = False,
 ) -> None:
-    """记录恢复失败：未达上限回到队列，达到上限时同时终止 Run。"""
+    """记录恢复失败：未达上限回到队列，达到上限（或不可重试）时终止 Run。
+
+    permanent=True 表示无法通过重试修复（Checkpoint 缺失/读取失败、
+    审批已终止等），此时直接结束任务和 Run，避免静默从头执行。
+    """
 
     async with AsyncSessionLocal.begin() as db:
+        # 固定锁顺序 AgentRun → RecoveryTask：先锁 Run 并校验执行权，
+        # 再校验任务租约，避免与工具事务的加锁顺序形成环。
+        locked = await run_event_service.lock_writable_run(
+            db, run.id, run.attempt, execution_token=execution_token
+        )
+        if locked is None:
+            # Run 已被取消/接管：不再修改任务，交给取消逻辑或租约过期处理。
+            return
         status = await recovery_task_service.fail_task(
             db,
             task,
@@ -199,6 +225,7 @@ async def _fail_recovery(
             error=error,
             max_attempts=settings.AGENT_RECOVERY_MAX_ATTEMPTS,
             retry_delay_seconds=retry_delay_seconds,
+            permanent=permanent,
         )
         if status is None:
             return
@@ -207,7 +234,8 @@ async def _fail_recovery(
                 db,
                 run,
                 error,
-                allowed_status=AgentRunStatus.WAITING_APPROVAL,
+                allowed_status=allowed_status,
+                execution_token=execution_token,
             )
             logger.info("Recovery task %s permanently failed", task.id)
 
@@ -254,7 +282,13 @@ async def _ticket_id_from_executions(run_id: UUID, attempt: int) -> UUID | None:
 
 
 async def _finalize_from_checkpoint(
-    task: RecoveryTask, run: AgentRun, values: dict, *, fencing_token: int
+    task: RecoveryTask,
+    run: AgentRun,
+    values: dict,
+    *,
+    fencing_token: int,
+    allowed_status: AgentRunStatus = AgentRunStatus.WAITING_APPROVAL,
+    execution_token: int | None = None,
 ) -> None:
     """Graph 已完成但 Run 尚未收尾：直接用 Checkpoint 的最终状态完成 Run。"""
 
@@ -268,6 +302,8 @@ async def _finalize_from_checkpoint(
             values.get("error") or "Agent 执行失败。",
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=allowed_status,
+            execution_token=execution_token,
         )
         return
 
@@ -275,6 +311,12 @@ async def _finalize_from_checkpoint(
     ticket_id = await _ticket_id_from_executions(run.id, run.attempt)
 
     async with AsyncSessionLocal.begin() as db:
+        # AgentRun → RecoveryTask 固定锁顺序，先校验执行权再校验租约。
+        locked = await run_event_service.lock_writable_run(
+            db, run.id, run.attempt, execution_token=execution_token
+        )
+        if locked is None:
+            return
         if not await recovery_task_service.assert_fence(
             db, task.id, fencing_token, LEASE_OWNER
         ):
@@ -284,19 +326,317 @@ async def _finalize_from_checkpoint(
             run,
             result=result,
             ticket_id=ticket_id,
-            allowed_status=AgentRunStatus.WAITING_APPROVAL,
+            allowed_status=allowed_status,
+            execution_token=execution_token,
         )
         await recovery_task_service.complete_task(
             db, task, fencing_token=fencing_token, lease_owner=LEASE_OWNER
         )
 
 
+def _interrupt_approval_id(interrupts) -> UUID | None:
+    """从 interrupt 中取审批单 ID；结构不符合预期时返回 None。"""
+
+    if len(interrupts) != 1:
+        return None
+    value = interrupts[0].value
+    if not isinstance(value, dict) or not value.get("approval_id"):
+        return None
+    try:
+        return UUID(str(value["approval_id"]))
+    except (TypeError, ValueError):
+        return None
+
+
+async def _pause_or_finish_interrupt(
+    task: RecoveryTask,
+    run: AgentRun,
+    interrupts,
+    *,
+    fencing_token: int,
+    execution_token: int,
+) -> None:
+    """崩溃恢复停在 interrupt：按最新审批状态决定暂停、重读或终止。
+
+    不能在读取 Checkpoint 后直接相信内存里的旧审批状态：approve/reject
+    可能与本 Worker 并发提交。pause_recovering_run() 会在同一个事务里
+    锁 Run 与 Approval，再决定是否真正回到 waiting_approval。
+    """
+
+    approval_id = _interrupt_approval_id(interrupts)
+    if approval_id is None:
+        await _fail_recovery(
+            task,
+            run,
+            "Checkpoint 的中断位置缺少可用的审批单信息。",
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=execution_token,
+            permanent=True,
+        )
+        return
+
+    outcome = None
+    async with AsyncSessionLocal.begin() as db:
+        outcome = await agent_run_service.pause_recovering_run(
+            db, run, approval_id, execution_token
+        )
+
+    if outcome == "paused":
+        # 审批仍待处理：Run 回到 waiting_approval，不自动越过人工决策。
+        await _mark_recovery_completed(task, fencing_token=fencing_token)
+        return
+    if outcome == "resume":
+        # 审批在并发事务里已经被决策：释放任务，重新认领后按最新结果恢复。
+        async with AsyncSessionLocal.begin() as db:
+            await recovery_task_service.release_task(
+                db, task, fencing_token=fencing_token, lease_owner=LEASE_OWNER
+            )
+        return
+    if outcome == "terminated":
+        await _fail_recovery(
+            task,
+            run,
+            "审批已过期或撤销，禁止继续从 Checkpoint 恢复执行。",
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=execution_token,
+            permanent=True,
+        )
+        return
+    if outcome == "invalid":
+        await _fail_recovery(
+            task,
+            run,
+            "Checkpoint 中断对应的审批单与 Run 不匹配。",
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=execution_token,
+            permanent=True,
+        )
+        return
+    # "skip"：Run 已被取消或接管，任务租约自然过期后由其他 Worker / 取消逻辑处理。
+    logger.info("恢复任务 %s 对应的 Run 已不处于可恢复状态。", task.id)
+
+
+async def _fail_recovery_task_only(
+    task: RecoveryTask, error: str, *, fencing_token: int
+) -> None:
+    """只终止恢复任务，不触碰 Run（用于租户等关联关系不一致的异常数据）。"""
+
+    async with AsyncSessionLocal.begin() as db:
+        await recovery_task_service.fail_task(
+            db,
+            task,
+            fencing_token=fencing_token,
+            lease_owner=LEASE_OWNER,
+            error=error,
+            max_attempts=settings.AGENT_RECOVERY_MAX_ATTEMPTS,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            permanent=True,
+        )
+
+
+async def _recover_crashed_run(
+    graph, task: RecoveryTask, timeout_seconds: int
+) -> None:
+    """普通 Worker 崩溃后的统一恢复入口。
+
+    使用原 Run、原 attempt、原 thread_id 读取 Checkpoint：
+    - 有中间状态：从最后一个 Checkpoint 继续执行；
+    - Graph 已完成但 Run 未写回：直接用最终 State 收尾，不重跑模型/工具；
+    - 停在 interrupt：按最新审批状态暂停、恢复或终止；
+    - Checkpoint 缺失/读取失败：明确失败，绝不静默创建新线程从头执行。
+    """
+
+    fencing_token = task.fencing_token
+    async with AsyncSessionLocal() as db:
+        run = await db.get(AgentRun, task.run_id)
+
+    if run is None:
+        await _mark_recovery_completed(task, fencing_token=fencing_token)
+        return
+    if run.tenant_id != task.tenant_id:
+        # 租户不一致属于异常数据：终止任务，但不修改另一个租户的 Run。
+        await _fail_recovery_task_only(
+            task, "恢复任务与 Run 的租户不一致。", fencing_token=fencing_token
+        )
+        return
+    if run.status != AgentRunStatus.RECOVERING:
+        # Run 已被取消/完成：任务不再有效。
+        await _mark_recovery_completed(task, fencing_token=fencing_token)
+        return
+    if run.attempt != task.attempt:
+        # Run 仍处于 recovering 但 attempt 已变化：不能静默留下无任务可用的 Run。
+        await _fail_recovery(
+            task,
+            run,
+            "恢复任务与 Run 的 attempt 不一致。",
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+            permanent=True,
+        )
+        return
+
+    config = {
+        "configurable": {
+            "thread_id": agent_run_service.langgraph_thread_id(run),
+        }
+    }
+    try:
+        snapshot = await graph.aget_state(config)
+    except Exception:
+        logger.exception("Recovery task %s 读取 Checkpoint 失败", task.id)
+        await _fail_recovery(
+            task,
+            run,
+            agent_run_service.CHECKPOINT_UNREADABLE_ERROR,
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+            permanent=True,
+        )
+        return
+
+    if not snapshot.values and not snapshot.interrupts and not snapshot.next:
+        await _fail_recovery(
+            task,
+            run,
+            agent_run_service.CHECKPOINT_MISSING_ERROR,
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+            permanent=True,
+        )
+        return
+
+    if snapshot.interrupts:
+        await _pause_or_finish_interrupt(
+            task,
+            run,
+            snapshot.interrupts,
+            fencing_token=fencing_token,
+            execution_token=run.execution_token,
+        )
+        return
+
+    if not snapshot.next:
+        # Graph 已经执行完成，只是 Run 没来得及写回：直接收尾，不重新调用模型或工具。
+        await _finalize_from_checkpoint(
+            task,
+            run,
+            snapshot.values,
+            fencing_token=fencing_token,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+        )
+        return
+
+    # 中间 Checkpoint 存在：输入为 None，从最后一个保存的状态继续执行。
+    context = _build_context(run, recovery=task)
+    try:
+        state = await asyncio.wait_for(
+            run_ticket_agent(
+                graph,
+                run.message,
+                context,
+                run_id=run.id,
+                attempt=run.attempt,
+                event_session_factory=AsyncSessionLocal,
+                thread_id=agent_run_service.langgraph_thread_id(run),
+                continue_from_checkpoint=True,
+            ),
+            timeout_seconds,
+        )
+    except TimeoutError:
+        await _fail_recovery(
+            task,
+            run,
+            agent_run_service.TIMEOUT_ERROR,
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+        )
+        return
+    except Exception:
+        logger.exception("Crash recovery task %s failed", task.id)
+        await _fail_recovery(
+            task,
+            run,
+            RECOVERY_ERROR,
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+        )
+        return
+
+    if state.get("__interrupt__"):
+        await _pause_or_finish_interrupt(
+            task,
+            run,
+            state["__interrupt__"],
+            fencing_token=fencing_token,
+            execution_token=run.execution_token,
+        )
+        return
+
+    if state["task_status"] != "completed":
+        await _fail_recovery(
+            task,
+            run,
+            state["error"] or "Agent 执行失败。",
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+        )
+        return
+
+    async with AsyncSessionLocal.begin() as db:
+        locked = await run_event_service.lock_writable_run(
+            db, run.id, run.attempt, execution_token=run.execution_token
+        )
+        if locked is None:
+            logger.warning("Run %s 执行权已失效，放弃写回结果。", run.id)
+            return
+        if not await recovery_task_service.assert_fence(
+            db, task.id, fencing_token, LEASE_OWNER
+        ):
+            logger.warning("恢复任务 %s 租约已失效，放弃写回结果。", task.id)
+            return
+        await agent_run_service.complete_run(
+            db,
+            run,
+            result=extract_agent_response(state["messages"]),
+            ticket_id=_ticket_id(context),
+            allowed_status=AgentRunStatus.RECOVERING,
+            execution_token=run.execution_token,
+        )
+        await recovery_task_service.complete_task(
+            db, task, fencing_token=fencing_token, lease_owner=LEASE_OWNER
+        )
+    logger.info("Crash recovery task %s completed", task.id)
+
+
 async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
-    """验证审批与 Checkpoint 后恢复原 Graph。
+    """统一恢复入口：按任务来源分派到审批恢复或崩溃恢复。
 
     RecoverTask 已经被认领，fencing_token 是本次认领的令牌；
     旧 Worker 的令牌在重新认领后会失效，无法写回结果。
     """
+
+    if task.kind == RecoveryTaskKind.CRASH:
+        await _recover_crashed_run(graph, task, timeout_seconds)
+        return
 
     fencing_token = task.fencing_token
     run, approval = await _load_recovery_context(task)
@@ -315,6 +655,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             "审批、Run 与恢复任务的 attempt 不一致。",
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
         )
         return
     if approval.tenant_id != run.tenant_id or approval.run_id != run.id:
@@ -324,6 +665,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             "审批单与 Run 的租户或关联关系不一致。",
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
         )
         return
     if approval.status not in (ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
@@ -333,6 +675,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             "审批状态不允许恢复执行。",
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
         )
         return
 
@@ -341,14 +684,29 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             "thread_id": agent_run_service.langgraph_thread_id(run),
         }
     }
-    snapshot = await graph.aget_state(config)
+    try:
+        snapshot = await graph.aget_state(config)
+    except Exception:
+        logger.exception("Recovery task %s 读取 Checkpoint 失败", task.id)
+        await _fail_recovery(
+            task,
+            run,
+            agent_run_service.CHECKPOINT_UNREADABLE_ERROR,
+            fencing_token=fencing_token,
+            retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
+            permanent=True,
+        )
+        return
     if not snapshot.values and not snapshot.interrupts:
         await _fail_recovery(
             task,
             run,
-            "没有可用的 Checkpoint，无法恢复。",
+            agent_run_service.CHECKPOINT_MISSING_ERROR,
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
+            permanent=True,
         )
         return
 
@@ -366,6 +724,8 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
                 "Checkpoint 的中断位置与审批单不匹配。",
                 fencing_token=fencing_token,
                 retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+                execution_token=run.execution_token,
+                permanent=True,
             )
             return
         resume = _resume_value(approval)
@@ -373,7 +733,11 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
     elif not snapshot.next:
         # Graph 已经执行完成，只是 Run 没来得及收尾：不再执行 Graph。
         await _finalize_from_checkpoint(
-            task, run, snapshot.values, fencing_token=fencing_token
+            task,
+            run,
+            snapshot.values,
+            fencing_token=fencing_token,
+            execution_token=run.execution_token,
         )
         return
     else:
@@ -405,6 +769,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             agent_run_service.TIMEOUT_ERROR,
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
         )
         return
     except Exception:
@@ -415,6 +780,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             RECOVERY_ERROR,
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
         )
         return
 
@@ -430,11 +796,18 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             state["error"] or "Agent 执行失败。",
             fencing_token=fencing_token,
             retry_delay_seconds=settings.AGENT_RECOVERY_LEASE_SECONDS // 2,
+            execution_token=run.execution_token,
         )
         return
 
     # 工具的业务写入已经在工具自己的短事务里提交；这里只写 Run 结果与任务状态。
     async with AsyncSessionLocal.begin() as db:
+        locked = await run_event_service.lock_writable_run(
+            db, run.id, run.attempt, execution_token=run.execution_token
+        )
+        if locked is None:
+            logger.warning("Run %s 执行权已失效，放弃写回结果。", run.id)
+            return
         if not await recovery_task_service.assert_fence(
             db, task.id, fencing_token, LEASE_OWNER
         ):
@@ -446,6 +819,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
             result=extract_agent_response(state["messages"]),
             ticket_id=_ticket_id(context),
             allowed_status=AgentRunStatus.WAITING_APPROVAL,
+            execution_token=run.execution_token,
         )
         await recovery_task_service.complete_task(
             db, task, fencing_token=fencing_token, lease_owner=LEASE_OWNER

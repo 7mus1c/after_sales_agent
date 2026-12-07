@@ -381,14 +381,15 @@ async def test_restarted_worker_expires_abandoned_attempt(client, test_token):
         )
         await agent_run_service.expire_runs(db)
     detail = await _detail(client, test_token, run_id)
-    assert detail["status"] == "failed"
-    assert detail["error"] == agent_run_service.TIMEOUT_ERROR
+    # 超时不再直接失败：执行权被撤销，Run 进入 recovering 等待 Checkpoint 恢复。
+    assert detail["status"] == "recovering"
+    assert detail["error"] is None
     async with TestSessionLocal.begin() as db:
         events = await run_event_service.list_run_events(db, run_id)
     assert [(e.seq, e.status, e.attempt, e.error) for e in events] == [
         (1, AgentRunStatus.QUEUED, 0, None),
         (2, AgentRunStatus.RUNNING, 1, None),
-        (3, AgentRunStatus.FAILED, 1, agent_run_service.TIMEOUT_ERROR),
+        (3, AgentRunStatus.RECOVERING, 1, None),
     ]
     async with TestSessionLocal.begin() as db:
         assert not await agent_run_service.complete_run(

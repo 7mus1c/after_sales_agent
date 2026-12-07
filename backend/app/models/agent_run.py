@@ -24,6 +24,9 @@ class AgentRunStatus(StrEnum):
 
     QUEUED = "queued"
     RUNNING = "running"
+    # 恢复中：Worker 崩溃/超时后执行权已被撤销，等待新 Worker 从 Checkpoint 继续。
+    # 不是终态，不占用执行截止时间，也不再接受旧 Worker 的写回。
+    RECOVERING = "recovering"
     # 等待人工审批：不是终态，不占用 Worker，也不保留执行截止时间。
     WAITING_APPROVAL = "waiting_approval"
     COMPLETED = "completed"
@@ -53,12 +56,20 @@ class AgentRun(Base):
         String(30),
         server_default="queued",
         comment=(
-            "任务状态，可选值为 queued、running、waiting_approval、"
+            "任务状态，可选值为 queued、running、recovering、waiting_approval、"
             "completed、failed、cancelled"
         ),
     )
     attempt: Mapped[int] = mapped_column(
         server_default=text("0"), comment="执行尝试编号，首次排队为 0，每次领取加一"
+    )
+    execution_token: Mapped[int] = mapped_column(
+        server_default=text("0"),
+        nullable=False,
+        comment=(
+            "本次执行权令牌：Worker 领取或超时接管时递增；"
+            "旧 Worker 的 Run 写回与工具业务写入必须匹配当前令牌"
+        ),
     )
     thread_id: Mapped[str] = mapped_column(
         String(100),

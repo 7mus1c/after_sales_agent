@@ -27,6 +27,10 @@ class TicketAgentContext:
     # 工具使用独立短事务，每次从这里创建新的 Session。
     session_factory: Callable[[], AsyncSession] | None = None
 
+    # 本次执行的 Run 执行权令牌快照。工具事务、审批创建与事件写入都会
+    # 用它在数据库边界校验；Run 被接管后旧 Worker 的写入会被拒绝。
+    execution_token: int | None = None
+
     # 高风险工具是否进入人工审批。
     approval_enabled: bool = True
 

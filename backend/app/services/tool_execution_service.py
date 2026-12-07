@@ -49,6 +49,7 @@ async def _record_tool_outcome(
     tenant_id: UUID,
     event: ToolEvent,
     success: bool,
+    execution_token: int | None = None,
 ) -> None:
     """在业务事务内写入 Tool 终态事件与 Outbox。
 
@@ -86,11 +87,16 @@ async def _record_tool_outcome(
         tool_id=event.tool_id,
         tool_name=event.tool_name,
         success=success,
+        execution_token=execution_token,
     )
 
 
 class StaleRecoveryLease(RuntimeError):
     """恢复任务租约已失效：当前 Worker 不能继续写入业务结果。"""
+
+
+class StaleExecutionLease(RuntimeError):
+    """Run 执行权令牌已失效：旧 Worker 不能继续写入任何业务副作用。"""
 
 
 def business_error(exc: ValueError) -> ActionResult:
@@ -136,6 +142,7 @@ async def execute_once(
     action: Action,
     commit: bool = False,
     fence: tuple[UUID, int, str] | None = None,
+    execution_fence: tuple[UUID, int, int] | None = None,
     tool_event: ToolEvent | None = None,
 ) -> ActionResult:
     """在调用方事务内执行一次工具，并保证同一 tool_call_id 只产生一次副作用。
@@ -143,20 +150,30 @@ async def execute_once(
     调用方必须用事务上下文（begin）包裹本函数：业务写入、ToolExecution
     记录和状态更新一起提交，任何一步失败都会整体回滚。
 
-    fence 非空时表示这是一次恢复执行：先锁定并校验 RecoveryTask 租约，
-    租约失效立即抛 StaleRecoveryLease，不再执行任何业务写入。
+    锁顺序固定为 AgentRun → RecoveryTask → ToolExecution → 业务行：
+    1. execution_fence 非空时先锁 AgentRun 并校验执行权令牌，旧 Worker
+       在 Run 被接管后无法再写任何业务副作用；
+    2. fence 非空时再锁定并校验 RecoveryTask 租约，租约失效抛
+       StaleRecoveryLease；
+    3. 最后才读写 ToolExecution 与业务表，避免与完成/取消事务形成环。
     """
+
+    if execution_fence is not None:
+        fence_run_id, fence_attempt, fence_token = execution_fence
+        locked = await run_event_service.lock_writable_run(
+            db, fence_run_id, fence_attempt, fence_token
+        )
+        if locked is None:
+            raise StaleExecutionLease("Run 执行权已失效，拒绝写回业务结果。")
+    elif tool_event is not None:
+        # 没有执行权令牌时退回原有行为：只锁 AgentRun 做状态/attempt 守卫。
+        await run_event_service.lock_writable_run(
+            db, tool_event.run_id, tool_event.attempt
+        )
 
     if fence is not None:
         if not await recovery_task_service.assert_fence(db, *fence):
             raise StaleRecoveryLease("恢复任务租约已失效，拒绝写回业务结果。")
-
-    if tool_event is not None:
-        # 先锁 AgentRun，再锁 ToolExecution 与业务行，保证并发工具事务
-        # 与事件流写入使用一致的加锁顺序，避免死锁。
-        await run_event_service.lock_writable_run(
-            db, tool_event.run_id, tool_event.attempt
-        )
 
     row = await db.scalar(
         select(ToolExecution)
@@ -229,5 +246,8 @@ async def execute_once(
             tenant_id=tenant_id,
             event=tool_event,
             success=output.get("success") is True,
+            execution_token=(
+                execution_fence[2] if execution_fence is not None else None
+            ),
         )
     return output

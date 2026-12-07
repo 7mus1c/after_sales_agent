@@ -13,6 +13,7 @@
 .run-badge { padding: 2px 9px; border-radius: 999px; font-weight: 650; background: var(--pale); color: var(--green); }
 .run-badge.run-queued { background: var(--line); color: var(--ink); }
 .run-badge.run-running { background: var(--green); color: #fff; }
+.run-badge.run-recovering { background: #eef4ff; color: #1d4ed8; border: 1px solid #b7cdf8; }
 .run-badge.run-completed { background: var(--pale); color: var(--green); }
 .run-badge.run-failed { background: #fdf0ef; color: #842424; }
 .run-badge.run-cancelled { background: var(--line); color: var(--muted); font-style: italic; }
@@ -53,6 +54,7 @@
 .timeline-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .8rem; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
 .timeline-status-badge { padding: 1px 8px; border-radius: 999px; font-weight: 650; background: var(--pale); color: var(--green); }
 .timeline-status-badge.status-running { background: var(--green); color: #fff; }
+.timeline-status-badge.status-recovering { background: #eef4ff; color: #1d4ed8; border: 1px solid #b7cdf8; }
 .timeline-status-badge.status-failed { background: #fdf0ef; color: #842424; }
 .timeline-status-badge.status-cancelled { background: var(--line); color: var(--muted); }
 .timeline-seq, .timeline-attempt { color: var(--muted); }

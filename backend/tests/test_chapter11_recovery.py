@@ -307,10 +307,10 @@ async def test_worker_crash_after_checkpoint_completion_is_finalized(
     finalized_calls = []
     original_finalize = agent_runs._finalize_from_checkpoint
 
-    async def spy_finalize(task, run_obj, values, *, fencing_token):
+    async def spy_finalize(task, run_obj, values, *, fencing_token, **kwargs):
         finalized_calls.append((run_obj.id, values.get("task_status")))
         return await original_finalize(
-            task, run_obj, values, fencing_token=fencing_token
+            task, run_obj, values, fencing_token=fencing_token, **kwargs
         )
 
     monkeypatch.setattr(agent_runs, "_finalize_from_checkpoint", spy_finalize)

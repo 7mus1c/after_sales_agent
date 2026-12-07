@@ -40,9 +40,11 @@ _KNOWLEDGE_EVENT_TYPES = frozenset({
     RunEventType.KNOWLEDGE_SEARCH_FAILED,
 })
 
-# Step / Tool 事件在正常执行（RUNNING）和审批恢复（WAITING_APPROVAL）期间都允许写入。
+# Step / Tool 事件在正常执行（RUNNING）、崩溃恢复（RECOVERING）和
+# 审批恢复（WAITING_APPROVAL）期间都允许写入。
 EXECUTING_STATUSES = frozenset({
     AgentRunStatus.RUNNING,
+    AgentRunStatus.RECOVERING,
     AgentRunStatus.WAITING_APPROVAL,
 })
 
@@ -265,6 +267,7 @@ async def _lock_writable_run(
     run_id: UUID,
     attempt: int,
     allowed_statuses: frozenset[str] = frozenset({AgentRunStatus.RUNNING}),
+    execution_token: int | None = None,
 ):
     """锁住 AgentRun 父行并校验本次写入是否仍然有效。
 
@@ -278,6 +281,7 @@ async def _lock_writable_run(
 
     - Run 不存在、不在 allowed_statuses 中（已取消/已完成等）→ 返回 None；
     - attempt 与 Run 当前尝试不匹配（旧 Worker 的过期写入）→ 返回 None；
+    - execution_token 与 Run 当前执行权令牌不匹配（已被接管）→ 返回 None；
     - 校验通过时返回已加锁的 Run。
     """
 
@@ -293,17 +297,24 @@ async def _lock_writable_run(
         return None
     if run.attempt != attempt:
         return None
+    if execution_token is not None and run.execution_token != execution_token:
+        return None
     return run
 
 
-async def lock_writable_run(db, run_id, attempt):
+async def lock_writable_run(
+    db, run_id, attempt, execution_token: int | None = None
+):
     """业务事务内写事件前先锁定 AgentRun，统一锁顺序避免并发死锁。
 
     有副作用工具的事务会先拿 AgentRun 行锁，再锁 ToolExecution / 业务行；
     事件流的独立事件事务同样只锁 AgentRun，因此不会形成环。
+    execution_token 非空时同时校验执行权，旧 Worker 再也无法写事件。
     """
 
-    return await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES)
+    return await _lock_writable_run(
+        db, run_id, attempt, EXECUTING_STATUSES, execution_token
+    )
 
 
 async def record_step_event(
@@ -315,6 +326,7 @@ async def record_step_event(
     step_id: UUID,
     step_name: str,
     error: str | None = None,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """写入一次节点执行的 Step 事件，事务由调用方控制，不 commit。
 
@@ -328,7 +340,12 @@ async def record_step_event(
             f"收到：{event_type}"
         )
 
-    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+    if (
+        await _lock_writable_run(
+            db, run_id, attempt, EXECUTING_STATUSES, execution_token
+        )
+        is None
+    ):
         return None
 
     return await record_event(
@@ -353,6 +370,7 @@ async def record_tool_event(
     success: bool | None = None,
     error_type: str | None = None,
     error: str | None = None,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """写入一次工具调用的 Tool 事件，事务由调用方控制，不 commit。
 
@@ -366,7 +384,12 @@ async def record_tool_event(
             f"收到：{event_type}"
         )
 
-    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+    if (
+        await _lock_writable_run(
+            db, run_id, attempt, EXECUTING_STATUSES, execution_token
+        )
+        is None
+    ):
         return None
 
     return await record_event(
@@ -389,6 +412,7 @@ async def record_approval_event(
     event_type: RunEventType,
     attempt: int,
     approval_id: UUID,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """写入一条审批事件，事务由调用方控制，不 commit。
 
@@ -402,7 +426,12 @@ async def record_approval_event(
             f"收到：{event_type}"
         )
 
-    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+    if (
+        await _lock_writable_run(
+            db, run_id, attempt, EXECUTING_STATUSES, execution_token
+        )
+        is None
+    ):
         return None
 
     return await record_event(
@@ -423,6 +452,7 @@ async def record_knowledge_event(
     knowledge_search_id: UUID,
     hit_count: int | None = None,
     error: str | None = None,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """写入一条知识检索事件，事务由调用方控制。
 
@@ -436,7 +466,12 @@ async def record_knowledge_event(
             f"收到：{event_type}"
         )
 
-    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+    if (
+        await _lock_writable_run(
+            db, run_id, attempt, EXECUTING_STATUSES, execution_token
+        )
+        is None
+    ):
         return None
 
     return await record_event(
@@ -487,6 +522,7 @@ async def record_logical_event(
     approval_id: UUID | None = None,
     knowledge_search_id: UUID | None = None,
     hit_count: int | None = None,
+    execution_token: int | None = None,
 ) -> RunEvent | None:
     """写入一条带逻辑身份的事件；重复投递命中唯一约束时直接忽略。
 
@@ -509,7 +545,12 @@ async def record_logical_event(
         hit_count,
     )
 
-    if await _lock_writable_run(db, run_id, attempt, EXECUTING_STATUSES) is None:
+    if (
+        await _lock_writable_run(
+            db, run_id, attempt, EXECUTING_STATUSES, execution_token
+        )
+        is None
+    ):
         return None
 
     last_seq = await db.scalar(

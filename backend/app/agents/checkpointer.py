@@ -47,5 +47,10 @@ async def create_checkpointer(
     )
     await pool.open()
     saver = AsyncPostgresSaver(pool)
-    await saver.setup()
+    try:
+        await saver.setup()
+    except Exception:
+        # setup 失败时必须关闭已经打开的连接池，避免启动失败后泄漏连接。
+        await pool.close()
+        raise
     return CheckpointerResources(saver=saver, pool=pool)
