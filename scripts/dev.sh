@@ -191,6 +191,15 @@ lock_owner_parse() {
     printf '%s|%s\n' "$pid" "$start"
 }
 
+# owner 文件内容是否与预期一致（用于陈旧锁移动后的二次校验）。
+lock_owner_matches() {
+    local owner="${1:-}" expected="${2:-}" actual
+    [ -n "$owner" ] && [ -n "$expected" ] || return 1
+    actual="$(lock_owner_parse "$owner")" || return 1
+    [ "$actual" = "$expected" ] || return 1
+    return 0
+}
+
 # 锁持有者是否仍然存活（PID 与启动时间双重校验，避免 PID 复用误判）。
 lock_owner_alive() {
     local parsed pid start current
@@ -244,7 +253,7 @@ lock_owned_by_me() {
 
 # 获取锁；失败时 LOCK_FAIL_REASON 为 busy（持有者存活）或 uncertain（所有权不明）。
 acquire_lock() {
-    local attempts=0 waited stale
+    local attempts=0 waited stale stale_owner="" stale_inode=""
     while [ "$attempts" -lt 3 ]; do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
             LOCK_INODE="$(file_inode "$LOCK_DIR" || true)"
@@ -254,7 +263,20 @@ acquire_lock() {
             LOCK_HELD=1
             # 测试钩子：此时 owner 尚未写入，用于验证竞争者不会抢占空 owner 的锁。
             run_hook after_lock_mkdir
-            printf '%s|%s\n' "$$" "$LOCK_START" >"$LOCK_OWNER"
+            # owner 写入失败（目录被外部移走等）必须中止，不能当作获取成功继续启动。
+            if ! printf '%s|%s\n' "$$" "$LOCK_START" >"$LOCK_OWNER" 2>/dev/null; then
+                info "错误：写入锁 owner 失败（${LOCK_OWNER}），本次获取锁中止。"
+                LOCK_FAIL_REASON="uncertain"
+                release_lock
+                return 1
+            fi
+            # 写入后再确认一次：目录可能在初始化期间被外部移走或替换。
+            if ! lock_owned_by_me; then
+                info "错误：锁在初始化期间被替换，本次获取锁中止。"
+                LOCK_FAIL_REASON="uncertain"
+                release_lock
+                return 1
+            fi
             return 0
         fi
 
@@ -271,11 +293,28 @@ acquire_lock() {
             return 1
         fi
         if lock_owner_stale; then
-            # 已确认持有者失效：用 mv 原子抢占后再删除，避免并发清理误删新锁。
+            # 判定陈旧的瞬间记录 owner 内容与目录身份，移动后必须再次比对：
+            # 若移动到的已经不是那个旧锁（例如另一个竞争者已回收并重建新锁），
+            # 只能放回，绝不能删除。
+            stale_owner="$(lock_owner_parse || true)"
+            stale_inode="$(file_inode "$LOCK_DIR" || true)"
+            # 测试钩子：验证两个竞争者同时回收陈旧锁时的二次校验。
+            run_hook before_stale_reclaim
             stale="$LOCK_DIR.stale.$$"
             rm -rf "$stale" 2>/dev/null || true
             if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
-                rm -rf "$stale"
+                if [ -n "$stale_owner" ] && [ -n "$stale_inode" ] &&
+                    lock_owner_matches "$stale/owner" "$stale_owner" &&
+                    [ "$(file_inode "$stale" || true)" = "$stale_inode" ]; then
+                    rm -rf "$stale"
+                elif [ ! -e "$LOCK_DIR" ]; then
+                    # 不是预期的旧锁：放回，绝不删除。
+                    mv "$stale" "$LOCK_DIR" 2>/dev/null ||
+                        info "警告：无法归还锁目录，已保留在 ${stale}，请人工检查。"
+                else
+                    # 原路径已被其他实例重建：保留移动出来的锁，不覆盖、不删除。
+                    info "警告：锁目录已被其他实例重建，旧锁保留在 ${stale}，请人工检查。"
+                fi
             fi
             attempts=$((attempts + 1))
             continue
@@ -303,10 +342,13 @@ release_lock() {
         if mv "$LOCK_DIR" "$grab" 2>/dev/null; then
             if lock_owner_owned_by_me "$grab/owner"; then
                 rm -rf "$grab"
-            else
-                # 移走的内容已不属于本实例：尽力放回，绝不删除。
+            elif [ ! -e "$LOCK_DIR" ]; then
+                # 移走的内容已不属于本实例：放回，绝不删除。
                 mv "$grab" "$LOCK_DIR" 2>/dev/null ||
                     info "警告：无法归还锁目录，已保留在 ${grab}，请人工检查。"
+            else
+                # 原路径已被其他实例重建：保留移出的锁，不覆盖、不删除。
+                info "警告：锁目录已被其他实例重建，旧锁保留在 ${grab}，请人工检查。"
             fi
         fi
         return 0

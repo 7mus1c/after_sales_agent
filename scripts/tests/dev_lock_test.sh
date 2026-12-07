@@ -284,6 +284,63 @@ test_stale_lock_reclaimed() {
     assert_eq "陈旧锁：本实例退出后锁被释放" "$(lock_exists && echo yes || echo no)" "no"
 }
 
+# ---------------------------------------------------------------------------
+# 5. 两个竞争者同时回收陈旧锁：后到者不得误删已重建的新锁
+# ---------------------------------------------------------------------------
+
+test_stale_reclaim_race() {
+    local out="$TMP/out-stale-race" barrier="$TMP/b-stale-race" release="$TMP/r-stale-race"
+    local pid dead dead_start holder holder_start owner_pid code
+
+    # 旧锁的持有者（已退出）
+    sleep 10 &
+    dead=$!
+    dead_start="$(ps -p "$dead" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
+    kill "$dead" 2>/dev/null || true
+    wait "$dead" 2>/dev/null || true
+
+    # 新锁的持有者（存活），模拟另一个竞争者已经完成回收并建立新锁
+    sleep 30 &
+    holder=$!
+    holder_start="$(ps -p "$holder" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
+
+    mkdir -p "$DEV_DIR/lock"
+    printf '%s|%s\n' "$dead" "$dead_start" >"$DEV_DIR/lock/owner"
+
+    # A 判定陈旧后暂停在移动之前
+    PAUSE_STAGE="before_stale_reclaim" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
+        start_dev_bg "$out"
+    pid=$DEV_BG_PID
+
+    if ! wait_for_file "$barrier" 40; then
+        fail "回收竞态：实例 A 未到达陈旧锁回收点"
+        kill -9 "$pid" 2>/dev/null || true
+        kill "$holder" 2>/dev/null || true
+        return
+    fi
+    pass "回收竞态：A 已判定旧锁陈旧并暂停在移动之前"
+
+    # 竞争者完成回收并建立新锁（owner 指向存活进程）
+    rm -rf "$DEV_DIR/lock"
+    mkdir -p "$DEV_DIR/lock"
+    printf '%s|%s\n' "$holder" "$holder_start" >"$DEV_DIR/lock/owner"
+
+    # 放行 A：它的 mv 会移走新锁，但二次校验必须发现身份不符并放回
+    : >"$release"
+    wait_exit "$pid" 40
+    wait "$pid" 2>/dev/null
+    code=$?
+
+    assert_ne "回收竞态：A 因锁已被占用而失败" "$code" 0
+    assert_eq "回收竞态：新锁目录仍然存在" "$(lock_exists && echo yes || echo no)" "yes"
+    owner_pid="$(cut -d'|' -f1 "$DEV_DIR/lock/owner" 2>/dev/null || true)"
+    assert_eq "回收竞态：新锁 owner 未被替换" "$owner_pid" "$holder"
+    assert_contains "回收竞态：A 报告锁被占用" "$out" "正在进行"
+
+    kill "$holder" 2>/dev/null || true
+    rm -rf "$DEV_DIR/lock"
+}
+
 echo "== 锁生命周期 =="
 test_empty_owner_window
 
@@ -295,6 +352,9 @@ test_release_must_not_remove_new_lock
 
 echo
 test_stale_lock_reclaimed
+
+echo
+test_stale_reclaim_race
 
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL"
