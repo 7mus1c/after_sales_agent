@@ -260,9 +260,11 @@ async def test_old_worker_cannot_overwrite_checkpoint_after_takeover(
         assert "B 恢复完成" in contents
         assert "A 的迟到答案" not in contents
         assert not final_snapshot.next
-        if stale_error is not None:
-            chain = _exception_chain(stale_error)
-            assert "StaleCheckpointFence" in chain or "执行权已失效" in chain
+        # 只保证“最终状态没被覆盖”不够：必须证明 A 的迟到写入真的被
+        # fencing 拒绝，而不是恰好没有写出或写出后又失败在别处。
+        assert stale_error is not None, "旧 Worker 的迟到 Checkpoint 写入没有被拒绝"
+        chain = _exception_chain(stale_error)
+        assert "StaleCheckpointFence" in chain or "执行权已失效" in chain
 
         # 旧 Worker 的工具业务写入仍然被 execution_token 拒绝。
         async with TestSessionLocal() as db:
