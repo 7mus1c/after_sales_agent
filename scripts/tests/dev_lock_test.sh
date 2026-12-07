@@ -79,6 +79,20 @@ wait_any_file() {
     return 1
 }
 
+wait_for_text() {
+    local file="$1"
+    local pattern="$2"
+    local timeout="${3:-60}"
+    local i=0
+    local limit=$((timeout * 10))
+    while [ "$i" -lt "$limit" ]; do
+        grep -q -- "$pattern" "$file" 2>/dev/null && return 0
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
 wait_exit() {
     local pid="$1"
     local timeout="${2:-30}"
@@ -382,6 +396,127 @@ test_legacy_lock_migration() {
     rm -rf "$DEV_DIR/lock"
 }
 
+# ---------------------------------------------------------------------------
+# 停止流程保护：旧锁占用 / 停止前锁失效
+# ---------------------------------------------------------------------------
+
+test_down_lifecycle_guards() {
+    local out="$TMP/out-life" barrier="$TMP/b-down" release="$TMP/r-down"
+    local pid code live live_start downpid
+
+    # 启动完整环境（真实进程），后续在其上验证 down 的保护逻辑
+    start_dev_bg "$out"
+    pid=$DEV_BG_PID
+    if ! wait_for_text "$out" "全部服务已启动" 180; then
+        fail "停止保护：环境未能启动"
+        tail -20 "$out"
+        kill -9 "$pid" 2>/dev/null || true
+        return
+    fi
+    pass "停止保护：环境已启动"
+
+    # 1) 旧目录锁仍被存活进程持有 → down 必须拒绝且不停止任何服务
+    sleep 30 &
+    live=$!
+    live_start="$(ps -p "$live" -o lstart= 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//')"
+    mkdir -p "$DEV_DIR/lock"
+    printf '%s|%s\n' "$live" "$live_start" >"$DEV_DIR/lock/owner"
+
+    "$DEV" down >"$TMP/out-down-legacy" 2>&1
+    code=$?
+    assert_ne "停止保护：旧锁被占用时 down 返回非零" "$code" 0
+    assert_contains "停止保护：提示旧锁仍被进程持有" "$TMP/out-down-legacy" "仍被进程"
+    assert_eq "停止保护：服务进程未被停止" "$(count_api)" 1
+    assert_eq "停止保护：旧目录锁未被删除" "$([ -d "$DEV_DIR/lock" ] && echo yes || echo no)" "yes"
+
+    kill "$live" 2>/dev/null || true
+    rm -rf "$DEV_DIR/lock"
+
+    # 2) down 执行前锁文件被删除并重建 → 不得停止任何进程
+    PAUSE_STAGE="before_down_stop" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
+        "$DEV" down >"$TMP/out-down-replaced" 2>&1 &
+    downpid=$!
+    if ! wait_for_file "$barrier" 40; then
+        fail "停止保护：down 未到达停止前检查点"
+        kill -9 "$downpid" 2>/dev/null || true
+        return
+    fi
+    rm -f "$DEV_DIR/dev.lock"
+    : >"$DEV_DIR/dev.lock"
+    : >"$release"
+    wait_exit "$downpid" 40
+    wait "$downpid" 2>/dev/null
+    code=$?
+    assert_ne "停止保护：锁文件被替换时 down 返回非零" "$code" 0
+    assert_contains "停止保护：报告锁已失效" "$TMP/out-down-replaced" "锁已失效"
+    assert_eq "停止保护：应用进程未被停止" "$(count_api)" 1
+    assert_eq "停止保护：PID 文件仍然保留" "$([ -f "$DEV_DIR/pids/api.pid" ] && echo yes || echo no)" "yes"
+
+    # 3) 正常停止
+    "$DEV" down >"$TMP/out-down-final" 2>&1
+    code=$?
+    assert_eq "停止保护：正常停止返回 0" "$code" 0
+    assert_eq "停止保护：停止后无应用进程" "$(app_proc_count)" 0
+
+    wait_exit "$pid" 30
+    wait "$pid" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# 启动流程保护：infra / 迁移前锁丢失即中止
+# ---------------------------------------------------------------------------
+
+test_start_stage_guards() {
+    local barrier="$TMP/b-infra" release="$TMP/r-infra" out="$TMP/out-stage-infra"
+    local barrier2="$TMP/b-migrate" release2="$TMP/r-migrate" out2="$TMP/out-stage-migrate"
+    local pid code
+
+    # before_infra 之后替换锁文件 → 不得执行 docker compose 启动
+    PAUSE_STAGE="before_infra" BARRIER_FILE="$barrier" RELEASE_FILE="$release" \
+        start_dev_bg "$out"
+    pid=$DEV_BG_PID
+    if ! wait_for_file "$barrier" 40; then
+        fail "启动保护：未到达 infra 之前"
+        kill -9 "$pid" 2>/dev/null || true
+        return
+    fi
+    rm -f "$DEV_DIR/dev.lock"
+    : >"$DEV_DIR/dev.lock"
+    : >"$release"
+    wait_exit "$pid" 40
+    wait "$pid" 2>/dev/null
+    code=$?
+    assert_ne "启动保护：infra 前锁丢失时启动中止" "$code" 0
+    assert_contains "启动保护：报告启动锁丢失" "$out" "启动锁已丢失"
+    if grep -q "启动基础设施" "$out"; then
+        fail "启动保护：仍然执行了 docker compose 启动"
+    else
+        pass "启动保护：未执行 docker compose 启动"
+    fi
+
+    # before_migrate 之后替换锁文件 → 不得执行 Alembic 迁移
+    PAUSE_STAGE="before_migrate" BARRIER_FILE="$barrier2" RELEASE_FILE="$release2" \
+        start_dev_bg "$out2"
+    pid=$DEV_BG_PID
+    if ! wait_for_file "$barrier2" 120; then
+        fail "启动保护：未到达迁移之前"
+        kill -9 "$pid" 2>/dev/null || true
+        return
+    fi
+    rm -f "$DEV_DIR/dev.lock"
+    : >"$DEV_DIR/dev.lock"
+    : >"$release2"
+    wait_exit "$pid" 40
+    wait "$pid" 2>/dev/null
+    code=$?
+    assert_ne "启动保护：迁移前锁丢失时启动中止" "$code" 0
+    if grep -q "应用数据库迁移" "$out2"; then
+        fail "启动保护：仍然执行了 Alembic 迁移"
+    else
+        pass "启动保护：未执行 Alembic 迁移"
+    fi
+}
+
 echo "== 锁安全不变量 =="
 test_mutual_exclusion
 
@@ -396,6 +531,12 @@ test_lock_file_replaced
 
 echo
 test_legacy_lock_migration
+
+echo
+test_down_lifecycle_guards
+
+echo
+test_start_stage_guards
 
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL"

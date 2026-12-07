@@ -486,6 +486,7 @@ cmd_up() {
     fi
 
     # 六个进程都不存活：清理陈旧 PID 文件后继续（此时没有有效 PID 会被覆盖）。
+    ensure_lock_owned || return 1
     for name in $SERVICES; do
         rm -f "$(pid_file "$name")"
     done
@@ -510,11 +511,13 @@ cmd_up() {
     fi
 
     run_hook before_infra
+    ensure_lock_owned || return 1
     if ! infra_up; then
         fail_start
         return 1
     fi
     run_hook before_migrate
+    ensure_lock_owned || return 1
     if ! run_migrations; then
         fail_start
         return 1
@@ -611,7 +614,20 @@ cmd_down() {
     trap 'release_lock; exit 130' INT
     trap 'release_lock; exit 143' TERM
 
-    cleanup_legacy_lock_dir >/dev/null 2>&1 || true
+    # 旧目录锁迁移失败（仍被存活进程持有）时立即中止：不停止任何服务，也不动旧锁。
+    if ! cleanup_legacy_lock_dir; then
+        info "错误：旧版本目录锁仍被占用，本次停止命令未做任何操作。"
+        release_lock
+        return 1
+    fi
+
+    # 停止任何进程之前再次确认锁仍然有效（锁文件被删除/重建时不得继续）。
+    run_hook before_down_stop
+    if ! lock_owned_by_me; then
+        info "错误：停止前锁已失效（锁文件被删除或重建），已中止，未停止任何进程。"
+        release_lock
+        return 1
+    fi
 
     local running
     running="$(running_services)"
