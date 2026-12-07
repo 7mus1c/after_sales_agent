@@ -8,9 +8,9 @@ setup() 只在进程启动时执行一次，不在每次 Run 执行时重复建�
 
 from dataclasses import dataclass
 
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg_pool import AsyncConnectionPool
 
+from app.agents.checkpoint_fence import FencedAsyncPostgresSaver
 from app.core.config import settings
 
 
@@ -24,7 +24,7 @@ def _psycopg_dsn(database_url: str) -> str:
 class CheckpointerResources:
     """Checkpointer 及其连接池，应用关闭时一起释放。"""
 
-    saver: AsyncPostgresSaver
+    saver: FencedAsyncPostgresSaver
     pool: AsyncConnectionPool
 
     async def aclose(self) -> None:
@@ -46,7 +46,9 @@ async def create_checkpointer(
         kwargs={"autocommit": True, "prepare_threshold": 0},
     )
     await pool.open()
-    saver = AsyncPostgresSaver(pool)
+    # 使用带执行权 fencing 的官方 saver 子类：Checkpoint 写入与
+    # execution_token 校验在同一个事务内完成。
+    saver = FencedAsyncPostgresSaver(pool)
     try:
         await saver.setup()
     except Exception:

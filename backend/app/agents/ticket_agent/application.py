@@ -12,6 +12,10 @@ from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
+from app.agents.checkpoint_fence import (
+    bind_checkpoint_fence,
+    reset_checkpoint_fence,
+)
 from app.agents.ticket_agent.state import TicketAgentState
 from app.agents.ticket_agent.tool_call_binding import TOOL_CALL_ID_METADATA_KEY
 from app.agents.ticket_agent.tools import ALL_TOOLS
@@ -403,6 +407,21 @@ async def run_ticket_agent(
             execution_token=context.execution_token,
         )
 
+    # Checkpoint 写入与 execution_token 校验绑定在同一个任务上下文：
+    # 整个事件流期间，saver 每次 aput/aput_writes 都会在写事务内校验执行权。
+    fence_token = None
+    if (
+        run_id is not None
+        and context.execution_token is not None
+        and thread_id is not None
+    ):
+        fence_token = bind_checkpoint_fence(
+            run_id=run_id,
+            attempt=attempt,
+            execution_token=context.execution_token,
+            thread_id=thread_id,
+        )
+
     try:
         async for event in graph.astream_events(
             graph_input,
@@ -537,6 +556,10 @@ async def run_ticket_agent(
                     step_id,
                 )
         raise
+    finally:
+        # 正常结束、异常、取消都必须解除绑定，避免影响同一进程后续执行。
+        if fence_token is not None:
+            reset_checkpoint_fence(fence_token)
 
     # 事件流正常结束但仍有活动 Tool：只记录诊断信息，不伪造 TOOL_FAILED。
     _log_incomplete_tools(run_id, active_tools)
