@@ -97,7 +97,11 @@ async def _record_completed(
             )
             if event is not None and citations:
                 await agent_run_service.merge_citations(
-                    db, context.run_id, context.tenant_id, citations
+                    db,
+                    context.run_id,
+                    context.tenant_id,
+                    citations,
+                    attempt=context.attempt,
                 )
     except Exception:  # noqa: BLE001
         logger.exception("写入 knowledge_search_completed 失败：run=%s", context.run_id)

@@ -180,6 +180,49 @@ async def search(
     return results
 
 
+async def authorized_chunk_ids(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    chunk_ids: list[uuid.UUID],
+) -> set[uuid.UUID]:
+    """返回当前仍可引用的 Chunk ID。
+
+    历史轨迹展示引用时必须使用当前授权规则重新复核：文档仍为 active、
+    该版本仍是生效版本、切片仍属于当前租户，且用户仍有 knowledge:read。
+    复核失败的引用只标记为不可访问，不返回其余内容。
+    """
+
+    if not chunk_ids:
+        return set()
+    await ensure_read_permission(db, tenant_id=tenant_id, user_id=user_id)
+    rows = (
+        await db.execute(
+            select(DocumentChunk.id)
+            .join(
+                Document,
+                and_(
+                    Document.id == DocumentChunk.document_id,
+                    Document.tenant_id == DocumentChunk.tenant_id,
+                ),
+            )
+            .join(
+                DocumentVersion,
+                and_(
+                    DocumentVersion.id == DocumentChunk.version_id,
+                    DocumentVersion.tenant_id == DocumentChunk.tenant_id,
+                ),
+            )
+            .where(
+                DocumentChunk.id.in_(chunk_ids),
+                *_active_chunk_conditions(tenant_id),
+            )
+        )
+    ).scalars().all()
+    return set(rows)
+
+
 async def resolve_citations(
     db: AsyncSession,
     *,

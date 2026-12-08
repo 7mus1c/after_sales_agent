@@ -17,6 +17,7 @@ from app.models.knowledge import (
     DocumentVersion,
     KnowledgeIngestionTask,
 )
+from app.models.model_call import ModelCall
 from app.models.order import Order, OrderItem
 from app.models.permission import Permission
 from app.models.recovery_task import RecoveryTask
@@ -45,6 +46,7 @@ __all__ = [
     "InventoryReservation",
     "InventoryStock",
     "KnowledgeIngestionTask",
+    "ModelCall",
     "Order",
     "OrderItem",
     "OutboxEvent",

@@ -40,6 +40,8 @@ TICKET_PERMISSIONS = [
     ("投诉处理", "complaint:update"),
     ("知识库读取", "knowledge:read"),
     ("知识库管理", "knowledge:manage"),
+    ("执行轨迹查看", "agent:trace"),
+    ("Checkpoint 只读查看", "agent:trace:checkpoint"),
 ]
 
 CUSTOMER_PERMISSIONS = [
@@ -53,6 +55,7 @@ CUSTOMER_PERMISSIONS = [
     "complaint:read",
     "complaint:create",
     "knowledge:read",
+    "agent:trace",
 ]
 
 AGENT_PERMISSIONS = [
@@ -71,6 +74,8 @@ AGENT_PERMISSIONS = [
     "complaint:update",
     "knowledge:read",
     "knowledge:manage",
+    "agent:trace",
+    "agent:trace:checkpoint",
 ]
 
 

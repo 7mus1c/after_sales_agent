@@ -10,6 +10,10 @@ interface RunEventTimelineProps {
   hasRunId: boolean
   onReload: () => void
   testId?: string
+  /** 轨迹控制台：点击 Tool 事件打开对应详情；不传则不渲染入口。 */
+  onSelectTool?: (toolId: string | null) => void
+  /** 轨迹控制台：点击知识检索事件打开对应详情。 */
+  onSelectKnowledge?: (searchId: string | null) => void
 }
 
 const STEP_LABEL: Record<string, string> = {
@@ -69,6 +73,8 @@ export function RunEventTimeline({
   hasRunId,
   onReload,
   testId,
+  onSelectTool,
+  onSelectKnowledge,
 }: RunEventTimelineProps) {
   const [open, setOpen] = useState(false)
 
@@ -144,6 +150,16 @@ export function RunEventTimeline({
                   {event.errorType && (
                     <span className="timeline-tool-error-type">{event.errorType}</span>
                   )}
+                  {onSelectTool && (
+                    <button
+                      type="button"
+                      className="timeline-detail-link"
+                      data-testid={`timeline-tool-detail-${event.seq}`}
+                      onClick={() => onSelectTool(event.toolId)}
+                    >
+                      查看工具详情
+                    </button>
+                  )}
                 </>
               )}
               {event.eventType.startsWith('approval_') && (
@@ -171,6 +187,16 @@ export function RunEventTimeline({
                   <span className={`timeline-knowledge-state ${event.eventType}`}>
                     {knowledgeStateLabel(event)}
                   </span>
+                  {onSelectKnowledge && (
+                    <button
+                      type="button"
+                      className="timeline-detail-link"
+                      data-testid={`timeline-knowledge-detail-${event.seq}`}
+                      onClick={() => onSelectKnowledge(event.knowledgeSearchId ?? null)}
+                    >
+                      查看检索详情
+                    </button>
+                  )}
                 </>
               )}
               <span className="timeline-seq">#{event.seq}</span>

@@ -193,6 +193,9 @@ async def execute_once(
                 run_id=run_id,
                 attempt=attempt,
                 tool_call_id=tool_call_id,
+                # 事件流按 tool_call_id 登记了本次工具 Runnable 的 run_id：
+                # 写入后，轨迹控制台可以按 tool_id 精确关联时间线与快照。
+                tool_id=tool_event.tool_id if tool_event is not None else None,
                 tool_name=tool_name,
                 status=ToolExecutionStatus.RUNNING,
                 input_snapshot=arguments,
@@ -218,6 +221,12 @@ async def execute_once(
 
     if row is None:
         raise RuntimeError("ToolExecution 记录未能创建。")
+
+    # 之前没登记到 tool_id（例如事件流登记超时）时，这里补写一次；
+    # 已有值不覆盖，避免并发工具串线。
+    if row.tool_id is None and tool_event is not None:
+        row.tool_id = tool_event.tool_id
+        await db.flush()
 
     if row.status == ToolExecutionStatus.SUCCEEDED and row.output_snapshot is not None:
         # 已经成功执行过：直接返回持久化结果，不重复产生副作用。

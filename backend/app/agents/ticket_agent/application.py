@@ -19,8 +19,9 @@ from app.agents.checkpoint_fence import (
 from app.agents.ticket_agent.state import TicketAgentState
 from app.agents.ticket_agent.tool_call_binding import TOOL_CALL_ID_METADATA_KEY
 from app.agents.ticket_agent.tools import ALL_TOOLS
+from app.models.model_call import ModelCallStatus
 from app.models.run_event import RunEvent, RunEventType
-from app.services import run_event_service
+from app.services import model_call_service, run_event_service
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,11 @@ NODE_LIFECYCLE_EVENTS = frozenset({"on_chain_start", "on_chain_end"})
 # 业务工具白名单直接由真实工具列表生成，避免与工具注册失去同步。
 BUSINESS_TOOL_NAMES = frozenset(tool.name for tool in ALL_TOOLS)
 TOOL_LIFECYCLE_EVENTS = frozenset({"on_tool_start", "on_tool_end", "on_tool_error"})
+
+# 模型调用生命周期的统计事件：与 Step/Tool 事件分开，只用于 token 与耗时统计。
+MODEL_LIFECYCLE_EVENTS = frozenset(
+    {"on_chat_model_start", "on_chat_model_end", "on_chat_model_error"}
+)
 
 # 真正的节点异常（未被节点内部捕获）向外传播时使用的安全错误信息，
 # 不暴露原始异常堆栈、密钥或内部细节。
@@ -264,6 +270,90 @@ async def _persist_tool_event(
         )
 
 
+def _is_business_model_event(event: dict) -> bool:
+    """只统计业务节点内发起的模型调用，忽略其他 Runnable 的嵌套模型。"""
+
+    if event.get("event") not in MODEL_LIFECYCLE_EVENTS:
+        return False
+    metadata = event.get("metadata") or {}
+    return metadata.get("langgraph_node") in BUSINESS_NODE_NAMES
+
+
+def _model_call_identity(event: dict) -> tuple[str, str | None, str | None] | None:
+    """返回 (call_id, model_name, node_name)；缺少 run_id 时返回 None。"""
+
+    call_id = event.get("run_id")
+    if call_id is None or not str(call_id):
+        return None
+    metadata = event.get("metadata") or {}
+    model_name = metadata.get("ls_model_name") or event.get("name")
+    return str(call_id), model_name, metadata.get("langgraph_node")
+
+
+async def _persist_model_started(
+    event_session_factory: EventSessionFactory,
+    tenant_id: UUID,
+    run_id: UUID,
+    attempt: int,
+    *,
+    call_id: str,
+    model_name: str | None,
+    node_name: str | None,
+    execution_token: int | None,
+) -> None:
+    """用独立短事务写入模型调用开始；失败只记录日志，不影响 Agent 执行。"""
+
+    try:
+        async with event_session_factory.begin() as event_db:
+            await model_call_service.record_started(
+                event_db,
+                run_id,
+                attempt,
+                tenant_id=tenant_id,
+                call_id=call_id,
+                model_name=model_name,
+                node_name=node_name,
+                execution_token=execution_token,
+            )
+    except Exception:  # noqa: BLE001 - 统计失败不得中断 Agent
+        logger.exception("写入模型调用开始记录失败：run_id=%s", run_id)
+
+
+async def _persist_model_finished(
+    event_session_factory: EventSessionFactory,
+    tenant_id: UUID,
+    run_id: UUID,
+    attempt: int,
+    *,
+    call_id: str,
+    status: ModelCallStatus,
+    tokens: tuple[int, int, int] | None,
+    error_type: str | None,
+    model_name: str | None,
+    node_name: str | None,
+    execution_token: int | None,
+) -> None:
+    """用独立短事务写入模型调用结束与真实 usage。"""
+
+    try:
+        async with event_session_factory.begin() as event_db:
+            await model_call_service.record_finished(
+                event_db,
+                run_id,
+                attempt,
+                tenant_id=tenant_id,
+                call_id=call_id,
+                status=status,
+                tokens=tokens,
+                error_type=error_type,
+                model_name=model_name,
+                node_name=node_name,
+                execution_token=execution_token,
+            )
+    except Exception:  # noqa: BLE001 - 统计失败不得中断 Agent
+        logger.exception("写入模型调用结束记录失败：run_id=%s", run_id)
+
+
 def extract_agent_response(messages: list[AnyMessage]) -> str:
     """将最后一条 Agent 消息转换为 API 和 Worker 共用的纯文本结果。"""
 
@@ -438,6 +528,61 @@ async def run_ticket_agent(
             ):
                 root_end_count += 1
                 root_output = (event.get("data") or {}).get("output")
+                continue
+
+            # 只有后台 Run 需要模型调用统计；同步聊天没有 Run 记录，直接跳过。
+            if (
+                run_id is not None
+                and attempt is not None
+                and _is_business_model_event(event)
+            ):
+                identity = _model_call_identity(event)
+                if identity is None:
+                    continue
+                call_id, model_name, node_name = identity
+                kind = event["event"]
+
+                if kind == "on_chat_model_start":
+                    await _persist_model_started(
+                        event_session_factory,
+                        context.tenant_id,
+                        run_id,
+                        attempt,
+                        call_id=call_id,
+                        model_name=model_name,
+                        node_name=node_name,
+                        execution_token=context.execution_token,
+                    )
+                elif kind == "on_chat_model_end":
+                    output = (event.get("data") or {}).get("output")
+                    await _persist_model_finished(
+                        event_session_factory,
+                        context.tenant_id,
+                        run_id,
+                        attempt,
+                        call_id=call_id,
+                        status=ModelCallStatus.SUCCEEDED,
+                        tokens=model_call_service.parse_usage(output),
+                        error_type=None,
+                        model_name=model_name,
+                        node_name=node_name,
+                        execution_token=context.execution_token,
+                    )
+                else:
+                    raw_error = (event.get("data") or {}).get("error")
+                    await _persist_model_finished(
+                        event_session_factory,
+                        context.tenant_id,
+                        run_id,
+                        attempt,
+                        call_id=call_id,
+                        status=ModelCallStatus.FAILED,
+                        tokens=None,
+                        error_type=_safe_tool_error_type(raw_error),
+                        model_name=model_name,
+                        node_name=node_name,
+                        execution_token=context.execution_token,
+                    )
                 continue
 
             if _is_business_tool_event(event):

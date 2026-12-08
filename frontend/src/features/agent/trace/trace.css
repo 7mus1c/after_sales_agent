@@ -1,0 +1,37 @@
+/* 执行轨迹控制台（8.17） */
+.trace-page { display: grid; gap: 12px; }
+.trace-page h2 { margin: 0; font-size: 1rem; }
+.trace-page h3 { margin: 4px 0 0; font-size: .92rem; }
+.trace-head-actions { display: flex; gap: 8px; align-items: center; }
+.trace-run-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: none; }
+.trace-muted { color: var(--muted); font-size: .82rem; }
+.trace-kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: .83rem; }
+.trace-kv > span:nth-child(odd) { color: var(--muted); }
+.trace-kv code { font-size: .78rem; word-break: break-all; }
+.trace-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+.trace-stat { display: grid; gap: 3px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+.trace-stat strong { font-size: .95rem; }
+.trace-label { color: var(--muted); font-size: .76rem; font-weight: 650; }
+.trace-attempts { display: flex; gap: 8px; flex-wrap: wrap; }
+.trace-attempt { display: grid; gap: 2px; text-align: left; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); background: var(--paper); }
+.trace-attempt.active { border-color: var(--green); background: var(--pale); }
+.trace-detail { display: grid; gap: 14px; }
+.trace-item { display: grid; gap: 6px; }
+.trace-item-toggle { justify-self: start; min-width: 0; font-size: .82rem; }
+.trace-card { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: #fbfcfa; }
+.trace-card.focused { border-color: var(--green); box-shadow: 0 0 0 2px var(--pale); }
+.trace-card-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: .85rem; }
+.trace-tool-name { font-weight: 650; }
+.trace-tool-status { padding: 1px 9px; border-radius: 999px; font-size: .76rem; background: var(--pale); color: var(--green); }
+.trace-tool-status.tool-status-failed, .trace-tool-status.tool-status-business_failed { background: #fdf0ef; color: #842424; }
+.trace-tool-status.tool-status-running { background: var(--line); color: var(--muted); }
+.trace-tool-status.tool-status-unknown_result { background: #fff7e6; color: #8a5b00; }
+.trace-col { display: grid; gap: 4px; }
+.trace-pre { margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); font-size: .78rem; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.trace-citations { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.trace-citations > li { display: grid; gap: 7px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 9px; }
+.trace-excerpt { margin: 0; padding: 6px 10px; border-left: 3px solid var(--pale); color: var(--ink); font-size: .83rem; }
+.trace-status { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: .86rem; }
+.trace-status.trace-error, .trace-status.trace-forbidden, .trace-status.trace-notfound { color: #842424; }
+.trace-checkpoint-detail { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+.timeline-detail-link { min-width: 0; padding: 1px 9px; font-size: .76rem; }

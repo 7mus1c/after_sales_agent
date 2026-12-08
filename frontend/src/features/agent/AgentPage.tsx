@@ -60,6 +60,15 @@ export function AgentPage() {
               {entry.attempt !== undefined && (
                 <span className="run-attempt" data-testid={`attempt-${entry.id}`}>第 {entry.attempt} 次尝试</span>
               )}
+              {entry.runId && (
+                <Link
+                  className="run-trace-link"
+                  to={`/agent/runs/${encodeURIComponent(entry.runId)}`}
+                  data-testid={`trace-link-${entry.id}`}
+                >
+                  查看执行轨迹
+                </Link>
+              )}
             </div>
             {nodes && <div className="phase-indicator" aria-label="运行阶段指示">
               {nodes.map((node, index) => (

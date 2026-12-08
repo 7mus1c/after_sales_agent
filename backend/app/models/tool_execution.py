@@ -55,6 +55,14 @@ class ToolExecution(Base):
     tool_call_id: Mapped[str] = mapped_column(
         String(128), nullable=False, comment="模型 Tool Call ID"
     )
+    # 事件流中的 Tool Runnable run_id（RunEvent.tool_id）。
+    # 工具执行时由事件流按 tool_call_id 精确登记，用于把持久化执行记录
+    # 与时间线上的 Tool 事件一一对应；未能在超时内登记时为空。
+    tool_id: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        nullable=True,
+        comment="LangChain Tool Runnable run_id，用于关联时间线 Tool 事件",
+    )
     tool_name: Mapped[str] = mapped_column(
         String(100), nullable=False, comment="工具名称"
     )
@@ -104,6 +112,10 @@ class ToolExecution(Base):
             name="uq_tool_executions_run_attempt_tool_call",
         ),
         Index("ix_tool_executions_run", "run_id", "attempt"),
+        # 按 Run + Attempt + Tool Runnable ID 关联时间线事件。
+        Index(
+            "ix_tool_executions_run_tool_id", "run_id", "attempt", "tool_id"
+        ),
         CheckConstraint(
             f"status IN ({_sql_in(ToolExecutionStatus)})",
             name="ck_tool_executions_status",

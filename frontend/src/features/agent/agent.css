@@ -26,6 +26,7 @@
 .conn-chip.conn-connecting, .conn-chip.conn-interrupted { color: #8a5b00; border-color: #e6c98a; }
 .conn-chip.conn-error { color: #842424; border-color: #842424; }
 .run-attempt { color: var(--muted); }
+.run-trace-link { font-size: .78rem; }
 .phase-indicator { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: .78rem; color: var(--muted); }
 .phase-node { padding: 1px 9px; border-radius: 999px; border: 1px dashed var(--line); background: var(--paper); }
 .phase-node.phase-current { background: var(--green); color: #fff; border-style: solid; border-color: var(--green); font-weight: 650; }

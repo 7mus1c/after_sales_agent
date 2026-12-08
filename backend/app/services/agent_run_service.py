@@ -23,6 +23,16 @@ CHECKPOINT_MISSING_ERROR = "没有可用的 Checkpoint，拒绝从头重复执�
 CHECKPOINT_UNREADABLE_ERROR = "读取 Checkpoint 失败，无法确认安全的恢复位置。"
 
 
+def langgraph_thread_id_for_attempt(run: AgentRun, attempt: int) -> str:
+    """返回指定执行尝试使用的 Checkpoint 线程 ID。
+
+    历史轨迹回放需要按 Attempt 只读查询 Checkpoint，thread_id 一律由
+    服务端用 Run 的基础线程 ID + Attempt 计算，绝不接受客户端传入。
+    """
+
+    return f"{run.thread_id}-a{attempt}"
+
+
 def langgraph_thread_id(run: AgentRun) -> str:
     """返回本次尝试使用的 Checkpoint 线程 ID。
 
@@ -31,7 +41,7 @@ def langgraph_thread_id(run: AgentRun) -> str:
     Checkpoint 的中间状态。
     """
 
-    return f"{run.thread_id}-a{run.attempt}"
+    return langgraph_thread_id_for_attempt(run, run.attempt)
 
 
 class RunConflict(ValueError):
@@ -233,12 +243,14 @@ async def merge_citations(
     run_id: UUID,
     tenant_id: UUID,
     citations: list[dict],
+    attempt: int | None = None,
 ) -> None:
     """把知识检索引用合并进 Run 结果，按 citation_id 去重。
 
     引用在检索发生时即写入 Run（与知识事件同一事务），因此：
     - 审批恢复/Worker 崩溃后仍能读到已完成检索的引用；
     - 模型无法伪造 citation_id，前端也不依赖模型输出拼装来源。
+    - attempt 非空时给每条引用标注来源尝试，轨迹回放按 Attempt 展示引用。
     """
 
     if not citations:
@@ -250,6 +262,13 @@ async def merge_citations(
     )
     if run is None:
         return
+    if attempt is not None:
+        citations = [
+            {**item, "attempt": attempt}
+            if isinstance(item, dict)
+            else item
+            for item in citations
+        ]
     merged: dict[str, dict] = {}
     for item in run.citations or []:
         if isinstance(item, dict) and item.get("citation_id"):
