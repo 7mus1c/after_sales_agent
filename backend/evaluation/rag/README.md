@@ -51,22 +51,38 @@ python -m evaluation.rag.runner \
 5. 引用再按数据库当前授权状态复核，越权/失效引用计入 `invalid_citation_rate`；
 6. 计算四组指标并写出报告。
 
-## 指标口径（确定性规则）
+## 指标口径（确定性规则判定器）
+
+先明确判定器身份：本目录用的是**确定性规则判定器**，不是通用语义事实验证器。
+它只检查已登记的必要条件、数值断言与禁止性断言，规则之外的事实错误检测不到。
 
 - 检索：`recall@1/3/5`、`precision@k`、`mrr`、`evidence_document_hit_rate`；
   多文档样本按「期望文档集合」计算，不是只判断第一份文档。
-- 生成：`fact_correctness`（必要条件 + 无违规表述 + 无数值冲突）、`answer_correctness`
-  （由事实维度逻辑与得出，不是浮点相乘）、`condition_completeness`（必要条件分组覆盖）、
-  `evidence_faithfulness`（引用片段对必要条件的支撑度）、`abstention_accuracy`、
-  `unsupported_claim_rate`、`over_promise_rate`。判定前统一数字写法与标点，否定词按小句
-  （含后置否定）判断，避免「7 日内 / 七日内」「24 小时内到账没有依据」这类误判；
-  数值核验只在对应断言语境里生效——复述题干的时点（「签收第十个月」）、相邻条款
-  （「配件 3 个月」）、别的流程（「一个工作日内登记」）都不算矛盾。
+- 生成：`rule_based_answer_pass_rate`（**已登记规则下的通过率**，覆盖全部成功样本）、
+  `fact_correctness`（只在登记了事实规则的样本上统计，必须拒答样本不进这个分母）、
+  `condition_completeness`（必要条件分组覆盖）、`evidence_faithfulness`（引用片段对
+  必要条件的支撑度）、`abstention_accuracy`、`unsupported_claim_rate`、`over_promise_rate`。
+  判定前统一数字写法与标点，否定词按小句（含后置否定）判断，避免「7 日内 / 七日内」
+  「24 小时内到账没有依据」这类误判；数值核验只在对应断言语境里生效——复述题干的时点
+  （「签收第十个月」）、相邻条款（「配件 3 个月」）、别的流程（「一个工作日内登记」）
+  都不算矛盾。
+- `unsupported_claim_rate` 的口径是 `registered_forbidden_claims_only`：**只统计已登记的
+  禁止性断言**，不是通用的「无依据断言」检测，不能据此宣称覆盖了所有无依据陈述。
 - 引用：`citation_presence`、`citation_document_accuracy`、`citation_coverage`、
   `citation_faithfulness`、`invalid_citation_rate`。
 - 性能：`retrieval_latency`、`generation_latency`、`total_latency` 的 mean/p50/p95。
 
 所有指标输出 `numerator`/`denominator`/`value`，没有分母时 `value` 为 `null`，不写 0 充数。
+
+规则覆盖与人审语义：
+
+- 每条样本在报告 `cases[].rule_coverage` 里给出 `required_rules` / `numeric_rules` /
+  `forbidden_rules` / `human_reviewed`，汇总在 `summary.rule_coverage`。
+- `needs_review` 只由「是否已有完整人工审核结论」决定：登记了 `must_avoid` 或数值断言
+  只代表做了局部矛盾核验，**不等于语义已被核验**。首次接入的基准集没有人工审核结论，
+  因此 18 条全部标记需要复核。
+- 没有 LLM Judge 时报告固定写 `semantic_judge_enabled=false`（`meta` 与
+  `summary.generation` / `summary.rule_coverage` 都有），不得宣称完成了语义验证。
 
 阶段成功率与端到端统计：
 
@@ -104,19 +120,35 @@ python -m evaluation.rag.runner \
 
 元信息包含 `evaluation_run_id`、起止时间、`dataset_version`/`dataset_hash`、租户、用户、
 `embedding_model`、`meta.generation.model`、`top_k`、`score_threshold`、chunk 配置、
-judge（本轮为 `null`）与 Git 提交号。**Fake LLM 运行时 `real_model=false`**，不得据此
-声称真实生成质量已达标。
+`semantic_judge_enabled`、judge（本轮为 `null`）与 Git 提交号。**Fake LLM 运行时
+`real_model=false`**，不得据此声称真实生成质量已达标。
+
+失败样本的写法：`failure_category` 写稳定分类（`retrieval_failed` / `generation_failed` /
+`citation_failed`），`failure_error_type` 写异常类型（如 `RuntimeError`），
+`failure_reason` 默认不写（JSON 为 `null`、CSV 为空串）。完整异常消息可能带 UUID、
+数据库地址、密钥或用户原话，只允许出现在终端日志与 `--include-sensitive` 的本地报告里。
 
 ## 报告敏感性与分享规则
 
 - 默认（安全口径）报告**不含**：真实 `tenant_id` / `user_id`（改用 `sha256:` 短引用）、
-  模型答案原文、引用片段、内部 chunk id；保留 `question_id`、指标、分数、耗时、失败分类。
-- 本地排查需要答案原文时显式加 `--include-sensitive`，产物会被标记为本地敏感文件，
-  `meta.privacy.include_sensitive=true`，**禁止提交 Git、禁止对外分享**。
+  模型答案原文、引用片段、内部 chunk id、**完整异常消息**；保留 `question_id`、指标、
+  分数、耗时与失败分类。
+- 本地排查需要答案原文或异常原文时显式加 `--include-sensitive`，产物会被标记为本地
+  敏感文件，`meta.privacy.include_sensitive=true`，**禁止提交 Git、禁止对外分享**。
 - `reports/` 下的 `*.json` / `*.csv` 已写入 `.gitignore`，只有 `reports/README.md` 入库；
   历史报告不会被新运行覆盖（文件名带时间戳与 run_id）。
 - 评测期间进程内禁用业务写操作（工单、退款、换货、投诉），拦截次数记在
   `meta.generation.business_writes_blocked`，保证评测不会在业务库留下单据。
+
+## 业务写保护的使用前提
+
+写保护采用**进程内 monkeypatch**：把 `BLOCKED_WRITES` 登记的服务函数临时替换为抛
+`BusinessWriteBlockedError` 的版本，退出上下文后还原（中途异常也还原）。
+
+- 任何登记的模块或函数不存在时立即抛 `WriteProtectionConfigError` 并终止评测，
+  **不会静默跳过**——跳过等于把某个写入口留在开启状态。
+- 因此评测必须用独立 CLI 进程运行（`python -m evaluation.rag.runner`），不要在同进程里
+  与其它业务请求并发执行；业务进程不受该保护影响。
 
 ## 诚实性约定
 

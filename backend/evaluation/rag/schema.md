@@ -77,13 +77,23 @@
 
 ## 5. Answer Correctness 的判定模型
 
-`answer_correctness` 不是几个浮点指标相乘，而是逻辑与：
+判定器身份：这是**确定性规则判定器**，不是通用语义事实验证器。它只在已登记的
+规则范围内判定，规则之外的事实错误、同义改写和推理差异检测不到。
+
+单条样本按逻辑与判定，不是几个浮点指标相乘：
 
 ```text
-有答案样本：answer_correctness = fact_correctness
+有答案样本：规则判定通过 = fact_correctness
             fact_correctness = 必要条件齐备 AND 无违规表述 AND 无数值冲突
-必须拒答样本：answer_correctness = 确实拒答 AND 未编造具体政策
+必须拒答样本：规则判定通过 = 确实拒答 AND 未编造具体政策
 ```
+
+对外报告区分两个指标，避免把「规则内通过」说成「语义正确」：
+
+| 指标 | 含义 | 分母 |
+| --- | --- | --- |
+| `rule_based_answer_pass_rate` | 已登记规则下的通过率 | 全部成功生成样本 |
+| `fact_correctness` | 仅限登记了事实规则（必要条件或数值断言）的样本 | 有事实规则的样本（拒答样本不进） |
 
 维度拆开看，避免用关键词覆盖率冒充事实正确性：
 
@@ -91,10 +101,24 @@
 | --- | --- |
 | `fact_correctness` | 必要条件分组全部命中 + 无 `must_avoid` 命中 + 无数值冲突 |
 | `condition_completeness` | 必要条件分组覆盖率（同义表达任选其一） |
-| `unsupported_claim_rate` | 命中 `must_avoid` 的样本占比 |
+| `unsupported_claim_rate` | 命中 `must_avoid` 的样本占比；口径固定为 `registered_forbidden_claims_only`，即**只统计已登记的禁止性断言**，不代表通用无依据断言检测 |
 | `over_promise_rate` | 命中通用过度承诺表述的样本占比 |
 | `abstention_accuracy` | 必须拒答样本中确实拒答的占比 |
-| `needs_review` | 规则未做矛盾核验的样本标记人工复核，不默认判对 |
+| `needs_review` | 是否缺少完整人工审核结论；登记了规则**不等于**已完成语义核验 |
+
+逐样本规则覆盖（报告 `cases[].rule_coverage`）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `required_rules` | 是否登记了必要条件 |
+| `numeric_rules` | 是否登记了数值断言 |
+| `forbidden_rules` | 是否登记了禁止性断言 |
+| `human_reviewed` | 是否已有完整人工审核结论 |
+
+没有 LLM Judge 时报告固定写 `semantic_judge_enabled=false`；因此即使
+`needs_review` 为 0，也不能宣称所有答案都完成了语义验证。`rule_coverage.needs_review`
+的分母是 `answer_judged_cases`（真正跑过生成并判过答案的样本）；只跑检索时它是 0，
+表示「本次没有答案判定结论」，不是「无需复核」。
 
 数值冲突（`numeric_fact`）：精确期限题登记「量纲 + 允许取值 + 断言语境」，只检查**在有效断言语境里的**数字，避免把复述题干和别的流程当成矛盾。
 
@@ -107,7 +131,7 @@
 
 `anchors` 为空表示该量纲下的任何断言数字都要核验（Q014 的固定到账时长：在「保证 / 承诺 / 一定 / 统一 / 都会」语境里出现 `24 小时` 即违规）；`allowed` 为空表示该量纲不允许任何取值。允许的相邻条款取值要显式登记（Q005 允许 `12 个月`与`3 个月`，Q006 允许 `3 个月`与`12 个月`）。
 
-规则覆盖说明：18 条样本全部登记了必要条件；其中 Q002、Q003、Q007、Q010、Q012、Q013、Q014、Q015、Q016 等同时登记了禁止性表述或数值事实。未登记禁止性表述的样本会在报告的 `metrics.needs_review` 中标出，报告汇总里的 `generation.needs_review_cases` 给出数量——这些样本只验证了必要条件是否出现，没有做矛盾事实核验。
+规则覆盖说明：18 条样本全部登记了必要条件；其中 Q002、Q003、Q007、Q010、Q012、Q013、Q014、Q015、Q016 等同时登记了禁止性表述或数值事实。规则登记只说明该样本做了局部矛盾核验，**不代表语义已被验证**：判定器没有接入 LLM Judge，也没有人工审核结论，因此 18 条全部 `needs_review=true`，报告汇总里的 `rule_coverage.needs_review` 给出数量。
 
 ## 6. 文本归一化与否定判定
 
@@ -129,7 +153,17 @@
 | `end_to_end.success_rate` | `status == ok` 的样本 | 全部样本 |
 | `end_to_end.correct_rate` | `status == ok` 且答案正确的样本 | 全部样本（只跑检索时为 `null`） |
 
-质量指标（`answer_correctness`、`condition_completeness` 等）的分母是**成功样本**，报告里用 `quality_scope = quality_on_successful_generations` 标明；端到端正确率的分母始终是全部样本。失败样本既不会被算成正确，也不会被从分母里剔除。
+质量指标（`rule_based_answer_pass_rate`、`condition_completeness` 等）的分母是**成功样本**，报告里用 `quality_scope = quality_on_successful_generations` 标明；`fact_correctness` 进一步收窄到「登记了事实规则」的样本。端到端正确率的分母始终是全部样本。失败样本既不会被算成正确，也不会被从分母里剔除。
+
+失败样本的字段：
+
+| 字段 | 内容 | 默认报告 |
+| --- | --- | --- |
+| `status` / `failure_category` | `retrieval_failed`、`generation_failed`、`citation_failed` | 保留 |
+| `failure_error_type` | 异常类型，如 `RuntimeError` | 保留 |
+| `failure_reason` | 完整异常消息（可能含 UUID、数据库地址、密钥、用户原话） | 不写（JSON `null`、CSV 空串） |
+
+完整异常消息只进入终端日志与 `--include-sensitive` 的本地敏感报告；JSON 与 CSV 使用同一脱敏规则。
 
 ## 8. 与无答案样本的关系
 

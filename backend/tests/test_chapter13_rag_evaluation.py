@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import uuid
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.core.config import settings
 from app.knowledge.embedding import FakeEmbeddingProvider
@@ -33,6 +34,7 @@ from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.tenant import Tenant
+from app.models.ticket import Ticket
 from app.services import knowledge_retrieval_service
 from evaluation.rag import runner as runner_module
 from evaluation.rag.dataset import (
@@ -56,10 +58,17 @@ from evaluation.rag.metrics import (
     keyword_coverage,
     latency_summary,
     percentile,
+    rule_coverage,
     summarize,
 )
 from evaluation.rag.report import CSV_FIELDS, build_report, write_reports
 from evaluation.rag.runner import evaluate_case_live, run_evaluation
+from evaluation.rag.safety import (
+    BLOCKED_WRITES,
+    BusinessWriteBlockedError,
+    WriteProtectionConfigError,
+    block_business_writes,
+)
 
 from tests.agents.ticket_agent.conftest import FakeChatModel
 from tests.fixtures.auth import create_test_user
@@ -389,7 +398,7 @@ def test_condition_completeness_detects_missing_requirement():
 
     assert summary["generation"]["condition_completeness"]["numerator"] == 1.0
     assert summary["generation"]["condition_completeness"]["denominator"] == 2
-    assert summary["generation"]["answer_correctness"]["numerator"] == 1
+    assert summary["generation"]["rule_based_answer_pass_rate"]["numerator"] == 1
     assert incomplete.answer_correct is False
     assert "报价" in incomplete.missing_keywords or "确认" in incomplete.missing_keywords
 
@@ -463,7 +472,7 @@ def test_failed_cases_excluded_from_denominators_but_counted():
     assert summary["counts"]["succeeded"] == 1
     assert summary["counts"]["failed"] == 1
     assert summary["retrieval"]["recall@5"]["denominator"] == 1
-    assert summary["generation"]["answer_correctness"]["denominator"] == 1
+    assert summary["generation"]["rule_based_answer_pass_rate"]["denominator"] == 1
 
 
 def test_empty_summary_and_latency_boundaries():
@@ -918,7 +927,10 @@ async def test_generation_failure_keeps_error_state(test_tenant, test_agent, pro
     assert evaluation.status == "generation_failed"
     assert evaluation.generation is None
     assert evaluation.answer_correct is False
-    assert "生成失败" in evaluation.failure_reason
+    # 分类与异常类型是稳定信息；完整消息只留在内部字段与日志里。
+    assert evaluation.failure_category == "generation_failed"
+    assert evaluation.failure_error_type == "GenerationFailedError"
+    assert "模型服务暂时不可用" in evaluation.failure_reason
     # 检索仍然保留，便于排查是检索问题还是生成问题。
     assert evaluation.retrieval is not None
 
@@ -982,6 +994,7 @@ async def test_runner_full_flow_writes_json_and_csv(tmp_path, test_tenant, test_
         "end_to_end",
         "retrieval",
         "generation",
+        "rule_coverage",
         "citation",
         "performance",
         "no_evidence",
@@ -1019,7 +1032,9 @@ async def test_runner_retrieval_only_skips_generation(
     assert report["meta"]["generation"]["skipped"] is True
     generation = report["summary"]["performance"]["generation_latency"]
     assert generation["count"] == 0
-    assert report["summary"]["generation"]["answer_correctness"]["denominator"] == 0
+    assert (
+        report["summary"]["generation"]["rule_based_answer_pass_rate"]["denominator"] == 0
+    )
 
 
 async def test_runner_records_failure_instead_of_skipping(
@@ -1041,7 +1056,10 @@ async def test_runner_records_failure_instead_of_skipping(
     failed = [item for item in report["cases"] if item["status"] != "ok"]
     assert [item["question_id"] for item in failed] == ["Q010"]
     assert failed[0]["status"] == "generation_failed"
-    assert "生成失败" in failed[0]["failure_reason"]
+    # 默认报告只留稳定分类与异常类型，不写完整异常消息。
+    assert failed[0]["failure_category"] == "generation_failed"
+    assert failed[0]["failure_error_type"] == "RuntimeError"
+    assert failed[0]["failure_reason"] is None
     assert failed[0]["result"] == "fail"
 
 
@@ -1285,7 +1303,8 @@ def test_fact_rules_accept_correct_answers(
         evaluation.forbidden_claims,
         evaluation.numeric_conflicts,
     )
-    assert evaluation.needs_review is False
+    # 规则判定通过 ≠ 语义验证通过：没有人工审核结论时必须标记需要复核。
+    assert evaluation.needs_review is True
 
 
 @pytest.mark.parametrize(
@@ -1506,8 +1525,8 @@ def test_five_generation_failures_do_not_inflate_correctness():
     summary = summarize(evaluations, top_k=5)
 
     # 成功样本质量：13/13，但口径必须标明只覆盖成功生成。
-    assert summary["generation"]["answer_correctness"]["numerator"] == 13
-    assert summary["generation"]["answer_correctness"]["denominator"] == 13
+    assert summary["generation"]["rule_based_answer_pass_rate"]["numerator"] == 13
+    assert summary["generation"]["rule_based_answer_pass_rate"]["denominator"] == 13
     assert summary["generation"]["quality_scope"] == "quality_on_successful_generations"
     # 阶段成功率与端到端正确率都必须回到 18 条分母。
     assert summary["generation"]["success_rate"]["numerator"] == 13
@@ -1695,8 +1714,6 @@ async def test_business_writes_are_blocked_during_evaluation():
 
     from app.services import ticket_service
 
-    from evaluation.rag.safety import BusinessWriteBlockedError, block_business_writes
-
     original = ticket_service.create_ticket
     async with TestSessionLocal() as db:
         with block_business_writes() as blocked:
@@ -1704,3 +1721,298 @@ async def test_business_writes_are_blocked_during_evaluation():
                 await ticket_service.create_ticket(db, tenant_id=uuid.uuid4())
         assert blocked == ["app.services.ticket_service.create_ticket"]
     assert ticket_service.create_ticket is original
+
+
+# ---------------------------------------------------------------------------
+# 审查修复一：默认报告不得写入完整异常信息
+# ---------------------------------------------------------------------------
+
+# 一段「什么样的敏感内容都可能出现」的异常消息：UUID、库地址、模拟密钥、用户输入。
+SENSITIVE_ERROR_TEXT = (
+    "连接 postgresql://eval_user:secret@db.internal:5432/after_sales 失败；"
+    f"tenant_id={uuid.uuid4()}；模拟密钥 sk-eval-1234567890；"
+    "用户原话：我的快递被扔在门口，订单丢了"
+)
+
+
+class _BoomGenerator:
+    """所有样本都抛出携带敏感信息的异常，用于验证报告脱敏。"""
+
+    model_name = "stub-not-a-real-model"
+    is_real_model = False
+
+    async def generate(self, *, question, tenant_id, user_id):
+        raise RuntimeError(SENSITIVE_ERROR_TEXT)
+
+
+def test_exception_message_still_reaches_terminal_log(caplog):
+    """终端调试仍能看到完整异常，只是不写进公共报告。"""
+
+    with caplog.at_level("WARNING", logger="evaluation.rag.runner"):
+        failure = runner_module._failure("generation_failed", RuntimeError(SENSITIVE_ERROR_TEXT))
+
+    assert failure.category == "generation_failed"
+    assert failure.error_type == "RuntimeError"
+    assert "sk-eval-1234567890" in failure.reason
+    assert "sk-eval-1234567890" in caplog.text
+
+
+async def test_default_report_hides_exception_text(tmp_path, test_tenant, test_agent):
+    """默认 JSON/CSV 只保留失败分类与异常类型，不得出现异常原文。"""
+
+    report = await run_evaluation(
+        tenant_id=test_tenant["id"],
+        user_id=test_agent["id"],
+        answer_generator=_BoomGenerator(),
+        session_factory=TestSessionLocal,
+        output_dir=tmp_path,
+    )
+
+    failed = [item for item in report["cases"] if item["status"] != "ok"]
+    assert failed and all(item["status"] == "generation_failed" for item in failed)
+    assert {item["failure_category"] for item in failed} == {"generation_failed"}
+    assert {item["failure_error_type"] for item in failed} == {"RuntimeError"}
+    assert all(item["failure_reason"] is None for item in failed)
+    assert "failure_reason" in report["meta"]["privacy"]["redacted"]
+
+    json_path = Path(report["report_paths"]["json"])
+    csv_path = Path(report["report_paths"]["csv"])
+    json_text = json_path.read_text(encoding="utf-8")
+    csv_text = csv_path.read_text(encoding="utf-8-sig")
+    for probe in ("postgresql://", "sk-eval-1234567890", "我的快递被扔在门口", "db.internal"):
+        assert probe not in json_text, probe
+        assert probe not in csv_text, probe
+
+    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert {row["failure_category"] for row in rows} == {"generation_failed"}
+    assert {row["failure_error_type"] for row in rows} == {"RuntimeError"}
+    assert all(row["failure_reason"] == "" for row in rows)
+
+
+async def test_sensitive_report_keeps_exception_text(tmp_path, test_tenant, test_agent):
+    """显式 --include-sensitive 时保留异常原文，供本地排查。"""
+
+    report = await run_evaluation(
+        tenant_id=test_tenant["id"],
+        user_id=test_agent["id"],
+        answer_generator=_BoomGenerator(),
+        session_factory=TestSessionLocal,
+        output_dir=tmp_path,
+        include_sensitive=True,
+    )
+
+    failed = [item for item in report["cases"] if item["status"] != "ok"]
+    assert failed[0]["failure_reason"]
+    assert "sk-eval-1234567890" in failed[0]["failure_reason"]
+
+    csv_path = Path(report["report_paths"]["csv"])
+    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert "sk-eval-1234567890" in rows[0]["failure_reason"]
+
+
+# ---------------------------------------------------------------------------
+# 审查修复二：指标命名与人工复核语义
+# ---------------------------------------------------------------------------
+
+
+def _correct_evaluations() -> list[CaseEvaluation]:
+    return [
+        _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        for case in DATASET
+    ]
+
+
+def test_rule_based_pass_rate_is_not_fact_correctness():
+    """规则判定通过率覆盖全部成功样本；fact_correctness 只覆盖有事实规则的样本。"""
+
+    summary = summarize(_correct_evaluations(), top_k=5)
+    generation = summary["generation"]
+
+    assert generation["rule_based_answer_pass_rate"]["numerator"] == 18
+    assert generation["rule_based_answer_pass_rate"]["denominator"] == 18
+    # Q015 / Q016 是必须拒答样本：核验对象是行为，不是事实，不进这个分母。
+    assert generation["fact_covered_cases"] == 16
+    assert generation["fact_correctness"]["denominator"] == 16
+    assert generation["fact_correctness"]["numerator"] == 16
+    assert "answer_correctness" not in generation
+    assert generation["semantic_judge_enabled"] is False
+    assert generation["unsupported_claim_scope"] == "registered_forbidden_claims_only"
+
+
+def test_needs_review_is_not_cleared_by_registering_a_rule():
+    """登记了 must_avoid / numeric_fact 不等于完成语义核验，仍须人工复核。"""
+
+    for case in DATASET:
+        evaluation = _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        assert evaluation.needs_review is True, case.question_id
+
+    summary = summarize(_correct_evaluations(), top_k=5)
+    assert summary["rule_coverage"]["needs_review"] == 18
+    assert summary["rule_coverage"]["human_reviewed"] == 0
+    assert summary["rule_coverage"]["semantic_judge_enabled"] is False
+
+
+def test_rule_coverage_is_reported_per_case(tmp_path):
+    """逐样本说明必要条件 / 数值 / 禁止性规则的覆盖情况。"""
+
+    report, _ = _report(include_sensitive=False)
+    coverage = report["cases"][0]["rule_coverage"]
+    assert set(coverage) == {
+        "required_rules",
+        "numeric_rules",
+        "forbidden_rules",
+        "human_reviewed",
+    }
+    assert coverage["required_rules"] is True
+
+    # Q001 登记了必要条件与数值断言；Q015 只登记禁止性断言（拒答样本无条件要求）。
+    assert rule_coverage(CASES["Q001"]) == {
+        "required_rules": True,
+        "numeric_rules": True,
+        "forbidden_rules": True,
+        "human_reviewed": False,
+    }
+    assert rule_coverage(CASES["Q015"]) == {
+        "required_rules": False,
+        "numeric_rules": False,
+        "forbidden_rules": True,
+        "human_reviewed": False,
+    }
+
+    summary = report["summary"]["rule_coverage"]
+    assert summary["with_numeric_rules"] >= 1
+    assert summary["with_forbidden_rules"] >= 1
+    assert summary["human_reviewed"] == 0
+
+
+def test_report_marks_semantic_judge_disabled(tmp_path):
+    """没有 LLM Judge 时报告必须显式声明 semantic_judge_enabled=false。"""
+
+    report, _ = _report(include_sensitive=False)
+    assert report["meta"]["semantic_judge_enabled"] is False
+    assert report["meta"]["judge"] is None
+    assert report["summary"]["generation"]["semantic_judge_enabled"] is False
+    assert report["summary"]["rule_coverage"]["semantic_judge_enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# 审查修复三：业务写保护必须 fail-closed
+# ---------------------------------------------------------------------------
+
+
+async def test_write_protection_covers_every_registered_function():
+    """所有登记的工单/退款/换货/投诉写函数都必须被拦截。"""
+
+    expected = {
+        f"{module_path}.{name}"
+        for module_path, names in BLOCKED_WRITES.items()
+        for name in names
+    }
+    with block_business_writes() as blocked:
+        for module_path, names in BLOCKED_WRITES.items():
+            module = importlib.import_module(module_path)
+            for name in names:
+                with pytest.raises(BusinessWriteBlockedError):
+                    await getattr(module, name)(None)
+    assert set(blocked) == expected
+
+
+async def test_write_protection_fails_closed_when_function_missing(monkeypatch):
+    """登记的函数不存在时必须立即报错，并把已替换的函数还原。"""
+
+    from app.services import ticket_service
+
+    original = ticket_service.create_ticket
+    monkeypatch.setitem(
+        BLOCKED_WRITES,
+        "app.services.ticket_service",
+        ("create_ticket", "not_existing_write_function"),
+    )
+
+    with pytest.raises(WriteProtectionConfigError) as error:
+        with block_business_writes():
+            pytest.fail("配置不一致时不允许进入受保护的评测流程")
+
+    assert "not_existing_write_function" in str(error.value)
+    assert ticket_service.create_ticket is original
+
+
+async def test_write_protection_fails_closed_when_module_missing(monkeypatch):
+    """登记的模块不存在时同样必须终止，而不是静默跳过。"""
+
+    monkeypatch.setitem(
+        BLOCKED_WRITES, "app.services.not_existing_service", ("create_anything",)
+    )
+
+    with pytest.raises(WriteProtectionConfigError) as error:
+        with block_business_writes():
+            pytest.fail("模块缺失时不允许进入受保护的评测流程")
+
+    assert "app.services.not_existing_service" in str(error.value)
+
+
+async def test_write_protection_restores_everything_after_exception(monkeypatch):
+    """上下文中途抛异常时，所有原始函数仍然必须还原。"""
+
+    originals = {
+        (module_path, name): getattr(importlib.import_module(module_path), name)
+        for module_path, names in BLOCKED_WRITES.items()
+        for name in names
+    }
+
+    with pytest.raises(RuntimeError):
+        with block_business_writes():
+            raise RuntimeError("评测中途中断")
+
+    for (module_path, name), original in originals.items():
+        assert getattr(importlib.import_module(module_path), name) is original
+
+
+async def test_agent_tool_path_cannot_write_during_evaluation(
+    test_tenant, test_agent, provider
+):
+    """真实 Agent 工具调用链路（create_ticket_tool）也必须被拦截。"""
+
+    generator = _generator(
+        [
+            _tool_call(
+                "create_ticket_tool",
+                {
+                    "title": "评测期间不应创建的工单",
+                    "description": "写保护测试：此单据不应落库",
+                    "priority": "medium",
+                },
+                "tc-write-1",
+            ),
+            AIMessage(content="抱歉，当前无法创建工单。"),
+        ]
+    )
+
+    async with TestSessionLocal() as db:
+        before = await _ticket_count(db, test_tenant["id"])
+
+    with block_business_writes() as blocked:
+        try:
+            await generator.generate(
+                question=CASES["Q010"].question,
+                tenant_id=test_tenant["id"],
+                user_id=test_agent["id"],
+            )
+        except BusinessWriteBlockedError:
+            # 工具链路把异常抛出来同样算拦截成功。
+            pass
+        blocked_snapshot = list(blocked)
+
+    async with TestSessionLocal() as db:
+        after = await _ticket_count(db, test_tenant["id"])
+
+    assert blocked_snapshot == ["app.services.ticket_service.create_ticket"]
+    assert after == before
+
+
+async def _ticket_count(db, tenant_id) -> int:
+    return await db.scalar(
+        select(func.count()).select_from(Ticket).where(Ticket.tenant_id == tenant_id)
+    )

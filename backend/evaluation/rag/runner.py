@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import subprocess
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -44,8 +46,24 @@ from evaluation.rag.metrics import (
 from evaluation.rag.report import DEFAULT_OUTPUT_DIR, build_report, print_summary, write_reports
 from evaluation.rag.safety import block_business_writes
 
+logger = logging.getLogger(__name__)
+
 # 失败原因只保留一段可读文本，避免把整段堆栈塞进报告。
 MAX_FAILURE_REASON = 500
+
+
+@dataclass(frozen=True)
+class Failure:
+    """一条样本的失败信息。
+
+    ``category`` 与 ``error_type`` 可以安全写入公开报告；``reason`` 是完整
+    异常消息，可能含 UUID、数据库地址、密钥或用户输入，只允许进终端日志与
+    显式开启的本地敏感报告。
+    """
+
+    category: str
+    error_type: str
+    reason: str
 
 
 def _git_commit() -> str | None:
@@ -65,14 +83,25 @@ def _git_commit() -> str | None:
         return None
 
 
-def _failure(stage: str, error: BaseException) -> str:
-    """把异常压成一行可读原因，保留异常类型便于排查。"""
+def _failure(category: str, error: BaseException) -> Failure:
+    """整理失败信息：分类 + 异常类型进报告，完整消息只进日志。
+
+    终端调试需要完整堆栈时看日志即可；公开报告只保留
+    ``retrieval_failed`` / ``generation_failed`` / ``citation_failed`` 与
+    ``RuntimeError`` 这类稳定信息。
+    """
 
     message = str(error).replace("\n", " ").strip()
-    text = f"{stage}：{type(error).__name__}: {message}" if message else (
-        f"{stage}：{type(error).__name__}"
+    logger.warning(
+        "%s：%s: %s", category, type(error).__name__, message, exc_info=error
     )
-    return text[:MAX_FAILURE_REASON]
+    return Failure(
+        category=category,
+        error_type=type(error).__name__,
+        reason=(f"{category}：{type(error).__name__}: {message}" if message else (
+            f"{category}：{type(error).__name__}"
+        ))[:MAX_FAILURE_REASON],
+    )
 
 
 def _citation_records(
@@ -144,8 +173,14 @@ async def evaluate_case_live(
         )
     except Exception as error:  # noqa: BLE001 - 单条失败必须记录而不是中断全量
         await db.rollback()
+        failure = _failure("retrieval_failed", error)
         return evaluate_case(
-            case, None, None, status="retrieval_failed", failure_reason=_failure("检索失败", error)
+            case,
+            None,
+            None,
+            status=failure.category,
+            failure_reason=failure.reason,
+            failure_error_type=failure.error_type,
         )
     retrieval_latency = (time.perf_counter() - retrieval_started) * 1000
     retrieval = RetrievalResult(
@@ -162,12 +197,14 @@ async def evaluate_case_live(
             )
         except Exception as error:  # noqa: BLE001
             await db.rollback()
+            failure = _failure("citation_failed", error)
             return evaluate_case(
                 case,
                 retrieval,
                 None,
-                status="citation_failed",
-                failure_reason=_failure("引用复核失败", error),
+                status=failure.category,
+                failure_reason=failure.reason,
+                failure_error_type=failure.error_type,
             )
         return evaluate_case(
             case,
@@ -186,12 +223,14 @@ async def evaluate_case_live(
         )
     except Exception as error:  # noqa: BLE001
         await db.rollback()
+        failure = _failure("generation_failed", error)
         return evaluate_case(
             case,
             retrieval,
             None,
-            status="generation_failed",
-            failure_reason=_failure("生成失败", error),
+            status=failure.category,
+            failure_reason=failure.reason,
+            failure_error_type=failure.error_type,
         )
     generation_latency = (time.perf_counter() - generation_started) * 1000
 
@@ -202,12 +241,14 @@ async def evaluate_case_live(
         )
     except Exception as error:  # noqa: BLE001
         await db.rollback()
+        failure = _failure("citation_failed", error)
         return evaluate_case(
             case,
             retrieval,
             None,
-            status="citation_failed",
-            failure_reason=_failure("引用复核失败", error),
+            status=failure.category,
+            failure_reason=failure.reason,
+            failure_error_type=failure.error_type,
         )
 
     generation = GenerationResult(

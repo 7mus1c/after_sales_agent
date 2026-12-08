@@ -185,6 +185,9 @@ class CaseRules:
     # 数值事实：同一量纲上只允许这些取值，出现其它数字即判为事实矛盾。
     # 例如期限题写明 (("day", (7,)),) 后，「十五日内」「30 天」都会被判错。
     numeric_fact: tuple[NumericClaim, ...] = ()
+    # 是否已有完整人工审核结论。没有人工结论时，确定性规则只能给出
+    # 「规则内通过」，不能替代语义核验，因此该样本必须标记 needs_review。
+    human_reviewed: bool = False
 
 
 # 只登记「直接拿证据词做包含匹配会误判」的样本：证据词是完整短语，
@@ -403,6 +406,7 @@ class CaseEvaluation:
     retrieval: RetrievalResult | None
     generation: GenerationResult | None
     status: str
+    # 完整异常消息只用于终端排查与本地敏感报告，默认对外报告不写。
     failure_reason: str | None
     relevant_rank: int | None
     matched_documents: tuple[str, ...]
@@ -418,6 +422,10 @@ class CaseEvaluation:
     fact_correctness: bool = False
     numeric_conflicts: tuple[str, ...] = ()
     needs_review: bool = False
+    # 稳定失败分类（retrieval_failed / generation_failed / citation_failed）
+    # 与异常类型（RuntimeError 等），可安全写入公开报告。
+    failure_category: str | None = None
+    failure_error_type: str | None = None
     # 只跑检索时没有生成结果，引用来自 resolve_citations() 的复核输出；
     # 单独存一份，避免把「检索态引用」算成生成耗时。
     resolved_citations: tuple[CitationRecord, ...] = ()
@@ -652,17 +660,49 @@ def fact_correctness(
     return (not missing and not forbidden and not conflicts), missing, forbidden, conflicts
 
 
-def needs_manual_review(case: EvalCase) -> bool:
-    """规则覆盖不到矛盾核验的样本必须标记人工复核，不能默认判对。
+def has_fact_rules(case: EvalCase) -> bool:
+    """该样本是否登记了「事实层面」的核验规则（必要条件或数值断言）。
 
-    只有「登记了 must_avoid 或数值事实」的样本才算做过矛盾核验；
-    两者都没有的样本，确定性规则只能验证必要条件是否出现。
+    必须拒答样本的核验对象是行为（是否拒答、是否编造），不是事实本身，
+    因此没有登记事实规则，不进入 ``fact_correctness`` 的分母。
+    """
+
+    if case.must_abstain:
+        return False
+    rules = CASE_RULES.get(case.question_id)
+    if rules is not None and rules.numeric_fact:
+        return True
+    return bool(condition_groups(case))
+
+
+def rule_coverage(case: EvalCase) -> dict:
+    """逐样本的规则覆盖说明，报告里必须能看出判定器「看到了什么」。
+
+    - ``required_rules``：是否登记了必要条件；
+    - ``numeric_rules``：是否登记了数值断言；
+    - ``forbidden_rules``：是否登记了禁止性断言；
+    - ``human_reviewed``：是否有完整人工审核结论。
     """
 
     rules = CASE_RULES.get(case.question_id)
-    if rules is None:
-        return True
-    return not rules.must_avoid and not rules.numeric_fact
+    return {
+        "required_rules": bool(condition_groups(case)),
+        "numeric_rules": bool(rules is not None and rules.numeric_fact),
+        "forbidden_rules": bool(rules is not None and rules.must_avoid),
+        "human_reviewed": bool(rules is not None and rules.human_reviewed),
+    }
+
+
+def needs_manual_review(case: EvalCase) -> bool:
+    """是否需要人工复核。
+
+    这里判定答案的是**确定性规则判定器**，不是通用语义事实验证器：登记了
+    ``must_avoid`` 或数值断言只说明该样本做了局部矛盾核验，不等于语义已被
+    核验。因此除非该样本存在完整人工审核结论，一律标记 ``needs_review``。
+    """
+
+    rules = CASE_RULES.get(case.question_id)
+    return not (rules is not None and rules.human_reviewed)
 
 
 def normalize_document_title(title: str | None) -> str:
@@ -753,6 +793,7 @@ def evaluate_case(
     generation: GenerationResult | None,
     *,
     failure_reason: str | None = None,
+    failure_error_type: str | None = None,
     status: str = "ok",
     resolved_citations: tuple[CitationRecord, ...] = (),
 ) -> CaseEvaluation:
@@ -816,6 +857,8 @@ def evaluate_case(
         fact_correctness=facts_ok if generation is not None else False,
         numeric_conflicts=conflicts if generation is not None else (),
         needs_review=needs_manual_review(case) if generation is not None else False,
+        failure_category=status if status != "ok" else None,
+        failure_error_type=failure_error_type if status != "ok" else None,
         resolved_citations=resolved_citations,
     )
 
@@ -899,22 +942,29 @@ def summarize(
 
     # ---- 生成 ----
     correctness = sum(1 for item in generation_ok if item.answer_correct)
+    fact_covered = [item for item in generation_ok if has_fact_rules(item.case)]
     coverage_sum = sum(item.keyword_coverage for item in answerable_group)
     faithfulness_sum = sum(item.citation_supported_keywords for item in answerable_group)
     abstained = sum(1 for item in abstain_group if item.abstained)
     with_forbidden = [item for item in generation_ok if item.forbidden_claims]
     with_over_promise = [item for item in generation_ok if item.over_promised]
+    coverage_rows = [rule_coverage(item.case) for item in evaluations]
 
     generation_metrics = {
+        # 判定器是确定性规则判定器：通过率按「已登记规则」统计，不能叫语义正确率。
+        "rule_based_answer_pass_rate": _ratio(correctness, len(generation_ok)),
+        # fact_correctness 只在登记了事实规则的样本上统计，拒答样本不进来。
         "fact_correctness": _ratio(
-            sum(1 for item in generation_ok if item.fact_correctness),
-            len(generation_ok),
+            sum(1 for item in fact_covered if item.fact_correctness),
+            len(fact_covered),
         ),
-        "answer_correctness": _ratio(correctness, len(generation_ok)),
+        "fact_covered_cases": len(fact_covered),
         "condition_completeness": _ratio(coverage_sum, len(answerable_group)),
         "evidence_faithfulness": _ratio(faithfulness_sum, len(answerable_group)),
         "abstention_accuracy": _ratio(abstained, len(abstain_group)),
+        # 只统计登记过的禁止性断言，不是通用的「无依据断言」检测。
         "unsupported_claim_rate": _ratio(len(with_forbidden), len(generation_ok)),
+        "unsupported_claim_scope": "registered_forbidden_claims_only",
         "over_promise_rate": _ratio(len(with_over_promise), len(generation_ok)),
         "evaluated_cases": len(generation_ok),
         "abstain_cases": len(abstain_group),
@@ -924,8 +974,35 @@ def summarize(
         "succeeded_cases": generation_success,
         "failed_cases": len(generation_failed),
         "needs_review_cases": sum(1 for item in generation_ok if item.needs_review),
+        # 本轮没有接入 LLM Judge，语义核验未启用，报告必须显式声明。
+        "semantic_judge_enabled": False,
         # 成功样本的质量，不能当成全部样本的质量。
         "quality_scope": "quality_on_successful_generations",
+    }
+
+    # ---- 规则覆盖 ----
+    # 让使用者知道判定器在每条样本上「看得到什么」：必要条件、数值断言、
+    # 禁止性断言各自是否登记，以及是否已有完整人工审核结论。
+    judged = [item for item in evaluations if item.generation is not None]
+    rule_coverage_metrics = {
+        "cases": total,
+        "with_required_rules": sum(1 for row in coverage_rows if row["required_rules"]),
+        "with_numeric_rules": sum(1 for row in coverage_rows if row["numeric_rules"]),
+        "with_forbidden_rules": sum(1 for row in coverage_rows if row["forbidden_rules"]),
+        "without_contradiction_rules": sum(
+            1
+            for row in coverage_rows
+            if not row["numeric_rules"] and not row["forbidden_rules"]
+        ),
+        "human_reviewed": sum(1 for row in coverage_rows if row["human_reviewed"]),
+        # 只统计真正判过答案的样本；只跑检索时这里是 0，不是「无需复核」。
+        "answer_judged_cases": len(judged),
+        "needs_review": sum(1 for item in judged if item.needs_review),
+        "semantic_judge_enabled": False,
+        "note": (
+            "确定性规则判定：只验证已登记的必要条件、数值断言与禁止性断言，"
+            "不代表通用语义事实核验；未接入 LLM Judge 时不得宣称完成了语义验证"
+        ),
     }
 
     # ---- 引用 ----
@@ -1050,6 +1127,7 @@ def summarize(
         },
         "retrieval": retrieval_metrics,
         "generation": generation_metrics,
+        "rule_coverage": rule_coverage_metrics,
         "citation": citation_metrics,
         "performance": performance,
         "no_evidence": no_evidence_metrics,
@@ -1070,8 +1148,10 @@ __all__ = [
     "condition_coverage",
     "condition_groups",
     "fact_correctness",
+    "has_fact_rules",
     "needs_manual_review",
     "numeric_fact_conflicts",
+    "rule_coverage",
     "contains_abstention",
     "document_key_set",
     "evaluate_case",

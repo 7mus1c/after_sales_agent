@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Sequence
 from uuid import UUID
 
-from evaluation.rag.metrics import CaseEvaluation, summarize
+from evaluation.rag.metrics import CaseEvaluation, rule_coverage, summarize
 
 DEFAULT_OUTPUT_DIR = Path(__file__).with_name("reports")
 
@@ -45,6 +45,8 @@ CSV_FIELDS: tuple[str, ...] = (
     "total_latency_ms",
     "status",
     "result",
+    "failure_category",
+    "failure_error_type",
     "failure_reason",
 )
 
@@ -115,7 +117,14 @@ def case_detail(evaluation: CaseEvaluation, *, include_sensitive: bool = False) 
         },
         "status": evaluation.status,
         "result": _result(evaluation),
-        "failure_reason": evaluation.failure_reason,
+        # 默认只写稳定失败分类与异常类型；完整异常消息可能带 UUID、库地址、
+        # 密钥或用户输入，只在显式 --include-sensitive 的本地敏感报告里保留。
+        "failure_category": evaluation.failure_category,
+        "failure_error_type": evaluation.failure_error_type,
+        "failure_reason": (
+            evaluation.failure_reason if include_sensitive else None
+        ),
+        "rule_coverage": rule_coverage(case),
     }
 
 
@@ -185,6 +194,10 @@ def build_report(
             "mode": mode,
             "generation": generation_meta,
             "judge": judge_meta,
+            # 未接入 LLM Judge 时必须显式声明：规则判定通过 ≠ 语义验证通过。
+            "semantic_judge_enabled": bool(
+                judge_meta and judge_meta.get("enabled")
+            ),
             "git_commit": git_commit,
             "privacy": {
                 "include_sensitive": include_sensitive,
@@ -194,11 +207,12 @@ def build_report(
                     "actual_answer",
                     "cited_chunks",
                     "citation_excerpt",
+                    "failure_reason",
                 ],
                 "note": (
                     "本地敏感产物，禁止提交到 Git，禁止对外分享"
                     if include_sensitive
-                    else "安全口径报告：不含租户身份、答案原文与引用片段"
+                    else "安全口径报告：不含租户身份、答案原文、引用片段与异常原文"
                 ),
             },
         },
@@ -291,6 +305,9 @@ def write_reports(
                     "total_latency_ms": item["latency"]["total_ms"],
                     "status": item["status"],
                     "result": item["result"],
+                    "failure_category": item["failure_category"] or "",
+                    "failure_error_type": item["failure_error_type"] or "",
+                    # 与 JSON 同一脱敏规则：默认模式下为空字符串。
                     "failure_reason": item["failure_reason"] or "",
                 }
             )
@@ -303,6 +320,8 @@ def print_summary(report: dict, json_path: Path, csv_path: Path) -> None:
     summary = report["summary"]
     counts = summary["counts"]
     end_to_end = summary["end_to_end"]
+    generation = summary["generation"]
+    coverage = summary["rule_coverage"]
     lines = [
         f"样本 {counts['cases']} 条：完成 {counts['succeeded']}，失败 {counts['failed']}",
         f"端到端 success={_fmt(end_to_end['success_rate'])} "
@@ -310,12 +329,21 @@ def print_summary(report: dict, json_path: Path, csv_path: Path) -> None:
         f"检索 success={_fmt(summary['retrieval']['success_rate'])} "
         f"recall@5={_fmt(summary['retrieval']['recall@5'])} "
         f"mrr={_fmt(summary['retrieval']['mrr'])}",
-        f"生成 success={_fmt(summary['generation']['success_rate'])} "
-        f"answer_correctness(成功样本)={_fmt(summary['generation']['answer_correctness'])} "
-        f"abstention={_fmt(summary['generation']['abstention_accuracy'])}",
+        f"生成 success={_fmt(generation['success_rate'])} "
+        f"规则判定通过率={_fmt(generation['rule_based_answer_pass_rate'])} "
+        f"abstention={_fmt(generation['abstention_accuracy'])}",
         f"引用 accuracy={_fmt(summary['citation']['citation_document_accuracy'])} "
         f"invalid={_fmt(summary['citation']['invalid_citation_rate'])}",
     ]
+    if coverage["answer_judged_cases"]:
+        # 规则判定不是语义核验：未接 Judge、未人工审核时必须看得见。
+        lines.append(
+            f"判定器=确定性规则 semantic_judge_enabled={coverage['semantic_judge_enabled']} "
+            f"需人工复核 {coverage['needs_review']}/{coverage['answer_judged_cases']}"
+            f"（已人工审核 {coverage['human_reviewed']}）"
+        )
+    else:
+        lines.append("本次只跑了检索，没有答案判定结论，请勿据此评价生成质量")
     failed = [item for item in report["cases"] if item["status"] != "ok"]
     if failed:
         lines.append("失败样本：" + "、".join(item["question_id"] for item in failed))
