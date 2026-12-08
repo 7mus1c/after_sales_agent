@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.models.agent_run import AgentRunStatus
 from app.models.run_event import RunEventType
 from app.schemas.knowledge import Citation
+from app.services.trace_sanitizer import sanitize_text
 
 
 class AgentChatRequest(BaseModel):
@@ -106,3 +107,14 @@ class RunEventResponse(BaseModel):
         description="命中切片数；仅 knowledge_search_completed 事件有值",
     )
     created_at: datetime
+
+    @field_validator("error", mode="before")
+    @classmethod
+    def _sanitize_error(cls, value: str | None) -> str | None:
+        """错误文本可能夹带用户输入，统一在响应构造边界脱敏并限制长度。
+
+        历史事件查询和 SSE 推送都经过本模型，因此两边的展示结果必然一致；
+        只影响响应对象，数据库中的 RunEvent.error 原值保持不变。
+        """
+
+        return sanitize_text(value).preview

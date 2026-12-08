@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import AsyncSessionLocal
 from app.models.agent_run import AgentRunStatus
 from app.models.run_event import RunEvent
+from app.schemas.agents import RunEventResponse
 from app.services import agent_run_service, run_event_service
 
 POLL_INTERVAL = 0.5
@@ -52,27 +53,17 @@ def get_session_factory() -> SessionFactory:
 
 
 def format_event(event: RunEvent) -> str:
-    """把 ORM 事件转成完整 SSE 帧，字段稳定，不依赖 ORM 序列化。"""
+    """把 ORM 事件转成完整 SSE 帧，字段稳定，不依赖 ORM 序列化。
 
+    复用历史事件查询的 RunEventResponse：error 等自由文本的脱敏只在该响应
+    模型里实现一次，SSE 与历史 API 因此不会出现两套规则或两种结果。
+    帧结构、字段顺序与 created_at 文本格式保持原样。
+    """
+
+    response = RunEventResponse.model_validate(event)
     payload = {
         "run_id": str(event.run_id),
-        "seq": event.seq,
-        "event_type": event.event_type,
-        "status": event.status,
-        "attempt": event.attempt,
-        "error": event.error,
-        "step_id": str(event.step_id) if event.step_id else None,
-        "step_name": event.step_name,
-        "tool_id": str(event.tool_id) if event.tool_id else None,
-        "tool_name": event.tool_name,
-        "success": event.success,
-        "error_type": event.error_type,
-        "approval_id": str(event.approval_id) if event.approval_id else None,
-        # 知识检索事件的专属字段；其他事件为 null。
-        "knowledge_search_id": (
-            str(event.knowledge_search_id) if event.knowledge_search_id else None
-        ),
-        "hit_count": event.hit_count,
+        **response.model_dump(mode="json", exclude={"created_at"}),
         "created_at": event.created_at.isoformat(),
     }
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

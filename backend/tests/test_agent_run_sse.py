@@ -10,6 +10,7 @@ from app.core.security import create_access_token
 from app.models import Permission, Role, RolePermission, Tenant, User, UserRole
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.run_event import RunEvent, RunEventType
+from app.schemas.agents import RunEventResponse
 from app.services import agent_run_service, run_event_service
 from app.services import run_event_stream_service as stream_service
 from app.workers import agent_runs
@@ -845,3 +846,154 @@ async def test_sse_terminal_drain_includes_tool_events(client, test_token, test_
     ]
     assert len(tool_frames) == 4
     assert all(frame["data"]["tool_id"] for frame in tool_frames)
+
+
+# ---------------------------------------------------------------------------
+# 8.17 补丁：RunEvent.error 在统一响应边界脱敏，历史 API 与 SSE 结果一致
+# ---------------------------------------------------------------------------
+
+# 同时包含手机号与身份证号，且紧邻中文与标点。
+PII_ERROR = "下游失败：联系电话13812345678，身份证号11010119900101123X"
+PLAIN_ERROR = "模型调用超时，请稍后重试"
+
+
+async def _history_events(client, token, run_id):
+    """走真实历史事件 API，返回解析后的 JSON 列表。"""
+
+    response = await client.get(f"{RUNS_URL}/{run_id}/events", headers=_auth(token))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _sse_frames(client, token, run_id):
+    """走真实 SSE 路由，返回解析后的帧列表。"""
+
+    response = await client.get(_stream_url(run_id), headers=_auth(token))
+    assert response.status_code == 200, response.text
+    return [_parse(block) for block in _blocks(response.text)]
+
+
+async def test_history_events_sanitize_pii_error(client, test_token):
+    """1/2：历史事件 API 对手机号、身份证号脱敏，其余字段不变。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim(run_id), PII_ERROR)
+
+    events = await _history_events(client, test_token, run_id)
+    failed = [item for item in events if item["status"] == "failed"]
+    assert len(failed) == 1
+    event = failed[0]
+    assert "13812345678" not in event["error"]
+    assert "11010119900101123X" not in event["error"]
+    assert event["error"].startswith("下游失败")
+    assert event["event_type"] == "status_changed"
+    assert event["seq"] == 3
+    assert event["attempt"] == 1
+
+
+async def test_sse_events_sanitize_pii_error(client, test_token):
+    """3/4：SSE 推送对手机号、身份证号脱敏，帧的其他字段不变。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim(run_id), PII_ERROR)
+
+    frames = await _sse_frames(client, test_token, run_id)
+    failed = [frame["data"] for frame in frames if frame["data"]["status"] == "failed"]
+    assert len(failed) == 1
+    data = failed[0]
+    assert "13812345678" not in data["error"]
+    assert "11010119900101123X" not in data["error"]
+    assert data["error"].startswith("下游失败")
+    assert data["event_type"] == "status_changed"
+    assert data["seq"] == 3
+
+
+async def test_history_and_sse_agree_on_sanitized_error(client, test_token):
+    """5：同一条错误文本在历史 API 与 SSE 中的脱敏结果完全一致。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim(run_id), PII_ERROR)
+
+    history = {
+        item["seq"]: item["error"]
+        for item in await _history_events(client, test_token, run_id)
+    }
+    stream = {
+        frame["data"]["seq"]: frame["data"]["error"]
+        for frame in await _sse_frames(client, test_token, run_id)
+    }
+    assert history == stream
+    assert "13812345678" not in stream[3]
+    assert "11010119900101123X" not in stream[3]
+
+
+async def test_event_error_none_and_plain_text_unchanged(client, test_token):
+    """6/7：error 为 None 仍返回 null；普通错误文本保持原样可读。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim(run_id), PLAIN_ERROR)
+
+    expected = [None, None, PLAIN_ERROR]
+    history = await _history_events(client, test_token, run_id)
+    assert [item["error"] for item in history] == expected
+    frames = await _sse_frames(client, test_token, run_id)
+    assert [frame["data"]["error"] for frame in frames] == expected
+
+
+async def test_event_sanitization_keeps_raw_error_in_database_and_orm(
+    client, test_token
+):
+    """8/9：数据库与 ORM 上的 RunEvent.error 保持原始值，只有响应对象脱敏。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim(run_id), PII_ERROR)
+    await _history_events(client, test_token, run_id)
+    await _sse_frames(client, test_token, run_id)
+
+    async with TestSessionLocal() as db:
+        events = await run_event_service.list_run_events(db, UUID(run_id))
+        assert events[2].error == PII_ERROR
+        # 构造响应对象不会改写 ORM 实例，原值仍可再次读到。
+        response = RunEventResponse.model_validate(events[2])
+        assert response.error != PII_ERROR
+        assert events[2].error == PII_ERROR
+
+
+async def test_event_sanitization_keeps_protocol_structure(client, test_token):
+    """10：脱敏不改变事件顺序、SSE 帧结构与历史 API 字段集合。"""
+
+    run_id = await _submit(client, test_token)
+    await _fail(await _claim(run_id), PII_ERROR)
+
+    frames = await _sse_frames(client, test_token, run_id)
+    assert [frame["id"] for frame in frames] == [1, 2, 3]
+    assert all(frame["event"] == "run_event" for frame in frames)
+    assert set(frames[2]["data"]) == {
+        "run_id",
+        "seq",
+        "event_type",
+        "status",
+        "attempt",
+        "error",
+        "step_id",
+        "step_name",
+        "tool_id",
+        "tool_name",
+        "success",
+        "error_type",
+        "approval_id",
+        "knowledge_search_id",
+        "hit_count",
+        "created_at",
+    }
+    data = frames[2]["data"]
+    assert data["run_id"] == run_id
+    assert data["status"] == "failed"
+    assert data["attempt"] == 1
+    assert data["step_id"] is None
+    assert data["tool_id"] is None
+    assert data["created_at"]
+
+    history = await _history_events(client, test_token, run_id)
+    assert [item["seq"] for item in history] == [1, 2, 3]
+    assert set(history[2]) == set(frames[2]["data"]) - {"run_id"}
