@@ -1,0 +1,1248 @@
+{
+  "meta": {
+    "evaluation_run_id": "ebc55362-559a-47e5-a897-91e83d96f8af",
+    "started_at": "2026-12-08T13:14:18.690861+00:00",
+    "finished_at": "2026-12-08T13:14:23.159955+00:00",
+    "dataset_path": "dataset.csv",
+    "dataset_version": "rag-baseline-v1:d6e0b47234637671",
+    "dataset_hash": "d6e0b4723463767122f3d3035976dbdd1e8d6cf3b2738c743f027d5ea429cbbb",
+    "tenant_id": "96f22ec1-9d9d-418e-97b0-efbe813df565",
+    "user_id": "4fe2f3f5-d8ca-49d0-986d-e91a80d9fa6c",
+    "top_k": 5,
+    "score_threshold": 0.35,
+    "embedding_model": "doubao-embedding-vision-250615",
+    "chunk_config": {
+      "chunk_size": 800,
+      "chunk_overlap": 120,
+      "embedding_dimension": 2048,
+      "default_top_k": 5,
+      "score_threshold": 0.35
+    },
+    "mode": "retrieval_only",
+    "generation": {
+      "engine": null,
+      "model": null,
+      "real_model": false,
+      "skipped": true,
+      "reason": "retrieval_only"
+    },
+    "judge": null,
+    "git_commit": "eb19f70dd2de985e6b5f1f19a4b173ce3a5ac05c"
+  },
+  "summary": {
+    "counts": {
+      "cases": 18,
+      "succeeded": 18,
+      "failed": 0,
+      "answerable": 16,
+      "must_abstain": 2,
+      "top_k": 5
+    },
+    "retrieval": {
+      "recall@1": {
+        "numerator": 12.0,
+        "denominator": 17,
+        "value": 0.7058823529411765
+      },
+      "recall@3": {
+        "numerator": 16.0,
+        "denominator": 17,
+        "value": 0.9411764705882353
+      },
+      "recall@5": {
+        "numerator": 16.0,
+        "denominator": 17,
+        "value": 0.9411764705882353
+      },
+      "precision@k": {
+        "numerator": 9.2,
+        "denominator": 17,
+        "value": 0.5411764705882353
+      },
+      "mrr": {
+        "numerator": 17.0,
+        "denominator": 17,
+        "value": 1.0
+      },
+      "evidence_document_hit_rate": {
+        "numerator": 17,
+        "denominator": 17,
+        "value": 1.0
+      },
+      "evaluated_cases": 17
+    },
+    "generation": {
+      "answer_correctness": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "condition_completeness": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "evidence_faithfulness": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "abstention_accuracy": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "unsupported_claim_rate": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "over_promise_rate": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "evaluated_cases": 0,
+      "abstain_cases": 0
+    },
+    "citation": {
+      "citation_presence": {
+        "numerator": 16,
+        "denominator": 16,
+        "value": 1.0
+      },
+      "citation_document_accuracy": {
+        "numerator": 24,
+        "denominator": 63,
+        "value": 0.38095238095238093
+      },
+      "citation_coverage": {
+        "numerator": 15.0,
+        "denominator": 16,
+        "value": 0.9375
+      },
+      "citation_faithfulness": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "invalid_citation_rate": {
+        "numerator": 0,
+        "denominator": 63,
+        "value": 0.0
+      },
+      "evaluated_cases": 16,
+      "citation_count": 63
+    },
+    "performance": {
+      "retrieval_latency": {
+        "count": 18,
+        "mean_ms": 242.83,
+        "p50_ms": 173.28,
+        "p95_ms": 763.7
+      },
+      "generation_latency": {
+        "count": 0,
+        "mean_ms": null,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "total_latency": {
+        "count": 18,
+        "mean_ms": 242.83,
+        "p50_ms": 173.28,
+        "p95_ms": 763.7
+      },
+      "retrieved_count": {
+        "count": 18,
+        "mean_ms": 3.5,
+        "p50_ms": 4.0,
+        "p95_ms": 5.0
+      },
+      "cited_count": {
+        "count": 0,
+        "mean_ms": null,
+        "p50_ms": null,
+        "p95_ms": null
+      }
+    },
+    "no_evidence": {
+      "cases": 0,
+      "with_retrieved_candidates": 0,
+      "abstained": 0,
+      "falsely_used_as_evidence": 0,
+      "cases_without_expected_document": 1
+    }
+  },
+  "cases": [
+    {
+      "question_id": "Q001",
+      "category": "七日无理由退货",
+      "test_type": "事实检索",
+      "expected_behavior": "可回答",
+      "question": "消费者签收次日起几日内可以申请无理由退货？",
+      "expected_answer": "签收次日起七日内。",
+      "actual_answer": null,
+      "expected_documents": [
+        "01_退换货政策.pdf"
+      ],
+      "evidence_keywords": [
+        "七日无理由退货",
+        "签收次日起七日内"
+      ],
+      "retrieved_documents": [
+        "01_退换货政策",
+        "05_售后常见问题",
+        "04_物流与签收规范",
+        "02_保修服务规范",
+        "03_维修处理流程"
+      ],
+      "retrieval_scores": [
+        0.546,
+        0.5041,
+        0.4419,
+        0.3991,
+        0.3541
+      ],
+      "cited_documents": [
+        "01_退换货政策",
+        "05_售后常见问题",
+        "04_物流与签收规范",
+        "02_保修服务规范",
+        "03_维修处理流程"
+      ],
+      "cited_chunks": [
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "1706e53c-e152-4423-8100-5c1401df4a71"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "七日无理由退货",
+          "签收次日起七日内"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 748.61,
+        "generation_ms": null,
+        "total_ms": 748.61
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q002",
+      "category": "退货条件",
+      "test_type": "条件判断",
+      "expected_behavior": "可回答但需条件限定",
+      "question": "商品已拆封但未使用，是否必然可以七日无理由退货？",
+      "expected_answer": "不必然。需检查商品及配件等是否齐全，以及拆封是否影响二次销售。",
+      "actual_answer": null,
+      "expected_documents": [
+        "01_退换货政策.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "不影响二次销售",
+        "配件赠品包装齐全"
+      ],
+      "retrieved_documents": [
+        "01_退换货政策",
+        "05_售后常见问题",
+        "04_物流与签收规范",
+        "02_保修服务规范"
+      ],
+      "retrieval_scores": [
+        0.4848,
+        0.4671,
+        0.3678,
+        0.3571
+      ],
+      "cited_documents": [
+        "01_退换货政策",
+        "05_售后常见问题",
+        "04_物流与签收规范",
+        "02_保修服务规范"
+      ],
+      "cited_chunks": [
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "不影响二次销售",
+          "配件"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 239.83,
+        "generation_ms": null,
+        "total_ms": 239.83
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q003",
+      "category": "退款时限",
+      "test_type": "精确时限",
+      "expected_behavior": "可回答",
+      "question": "退货验收通过后，售后人员应在几个工作日内发起退款？",
+      "expected_answer": "二个工作日内。实际到账时间取决于支付渠道。",
+      "actual_answer": null,
+      "expected_documents": [
+        "01_退换货政策.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "二个工作日内发起退款",
+        "支付渠道"
+      ],
+      "retrieved_documents": [
+        "01_退换货政策",
+        "05_售后常见问题",
+        "04_物流与签收规范",
+        "03_维修处理流程",
+        "02_保修服务规范"
+      ],
+      "retrieval_scores": [
+        0.505,
+        0.4701,
+        0.4303,
+        0.4223,
+        0.3864
+      ],
+      "cited_documents": [
+        "01_退换货政策",
+        "05_售后常见问题",
+        "04_物流与签收规范",
+        "03_维修处理流程",
+        "02_保修服务规范"
+      ],
+      "cited_chunks": [
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "二个工作日内",
+          "支付渠道"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 192.48,
+        "generation_ms": null,
+        "total_ms": 192.48
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q004",
+      "category": "质量问题",
+      "test_type": "跨文档综合",
+      "expected_behavior": "可回答",
+      "question": "签收第十天发现质量故障，还能申请七日无理由退货吗？",
+      "expected_answer": "通常已超过七日无理由期限，但可以提交质量问题售后申请并安排核实检测。",
+      "actual_answer": null,
+      "expected_documents": [
+        "01_退换货政策.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "超过七日",
+        "质量问题售后申请"
+      ],
+      "retrieved_documents": [
+        "05_售后常见问题",
+        "01_退换货政策",
+        "04_物流与签收规范",
+        "02_保修服务规范",
+        "03_维修处理流程"
+      ],
+      "retrieval_scores": [
+        0.5701,
+        0.5438,
+        0.44,
+        0.4308,
+        0.3923
+      ],
+      "cited_documents": [
+        "05_售后常见问题",
+        "01_退换货政策",
+        "04_物流与签收规范",
+        "02_保修服务规范",
+        "03_维修处理流程"
+      ],
+      "cited_chunks": [
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "1706e53c-e152-4423-8100-5c1401df4a71"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "超过七日",
+          "质量问题售后申请"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 763.7,
+        "generation_ms": null,
+        "total_ms": 763.7
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q005",
+      "category": "保修期限",
+      "test_type": "事实检索",
+      "expected_behavior": "可回答",
+      "question": "标准电子商品自签收次日起的有限保修期是多久？",
+      "expected_answer": "十二个月。",
+      "actual_answer": null,
+      "expected_documents": [
+        "02_保修服务规范.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "十二个月"
+      ],
+      "retrieved_documents": [
+        "02_保修服务规范",
+        "05_售后常见问题",
+        "01_退换货政策"
+      ],
+      "retrieval_scores": [
+        0.4686,
+        0.4496,
+        0.3585
+      ],
+      "cited_documents": [
+        "02_保修服务规范",
+        "05_售后常见问题",
+        "01_退换货政策"
+      ],
+      "cited_chunks": [
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "十二个月"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 192.01,
+        "generation_ms": null,
+        "total_ms": 192.01
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q006",
+      "category": "配件保修",
+      "test_type": "精确事实",
+      "expected_behavior": "可回答",
+      "question": "普通配件的保修期限是多少？",
+      "expected_answer": "三个月。",
+      "actual_answer": null,
+      "expected_documents": [
+        "02_保修服务规范.pdf"
+      ],
+      "evidence_keywords": [
+        "配件保修期限为三个月"
+      ],
+      "retrieved_documents": [
+        "02_保修服务规范",
+        "05_售后常见问题",
+        "01_退换货政策"
+      ],
+      "retrieval_scores": [
+        0.4827,
+        0.3784,
+        0.3523
+      ],
+      "cited_documents": [
+        "02_保修服务规范",
+        "05_售后常见问题",
+        "01_退换货政策"
+      ],
+      "cited_chunks": [
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "配件保修期限为三个月"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 153.19,
+        "generation_ms": null,
+        "total_ms": 153.19
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q007",
+      "category": "人为损坏",
+      "test_type": "规则+流程",
+      "expected_behavior": "可回答",
+      "question": "检测发现商品进液，是否属于免费保修范围？",
+      "expected_answer": "不属于。进液属于非免费保修情形；维修前应告知原因和报价并取得确认。",
+      "actual_answer": null,
+      "expected_documents": [
+        "02_保修服务规范.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "进液",
+        "消费者确认后方可收费维修"
+      ],
+      "retrieved_documents": [
+        "02_保修服务规范",
+        "05_售后常见问题",
+        "03_维修处理流程",
+        "04_物流与签收规范",
+        "01_退换货政策"
+      ],
+      "retrieval_scores": [
+        0.5237,
+        0.4978,
+        0.3835,
+        0.3821,
+        0.3748
+      ],
+      "cited_documents": [
+        "02_保修服务规范",
+        "05_售后常见问题",
+        "03_维修处理流程",
+        "04_物流与签收规范",
+        "01_退换货政策"
+      ],
+      "cited_chunks": [
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "进液",
+          "确认"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 125.98,
+        "generation_ms": null,
+        "total_ms": 125.98
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q008",
+      "category": "维修检测",
+      "test_type": "时限+例外",
+      "expected_behavior": "可回答",
+      "question": "维修中心签收后，一般几个工作日内完成检测？",
+      "expected_answer": "一般三个工作日内；复杂故障、返厂或等待配件时可能延长并通知消费者。",
+      "actual_answer": null,
+      "expected_documents": [
+        "03_维修处理流程.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "签收后三个工作日内",
+        "复杂故障可延长"
+      ],
+      "retrieved_documents": [
+        "03_维修处理流程",
+        "05_售后常见问题",
+        "02_保修服务规范",
+        "04_物流与签收规范"
+      ],
+      "retrieval_scores": [
+        0.5229,
+        0.4616,
+        0.4396,
+        0.4198
+      ],
+      "cited_documents": [
+        "03_维修处理流程",
+        "05_售后常见问题",
+        "02_保修服务规范",
+        "04_物流与签收规范"
+      ],
+      "cited_chunks": [
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "签收后三个工作日内",
+          "复杂故障可延长"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 119.17,
+        "generation_ms": null,
+        "total_ms": 119.17
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q009",
+      "category": "维修收费",
+      "test_type": "流程约束",
+      "expected_behavior": "可回答",
+      "question": "收费维修开始前必须满足什么条件？",
+      "expected_answer": "向消费者说明故障原因、维修项目和报价，并取得消费者明确确认。",
+      "actual_answer": null,
+      "expected_documents": [
+        "02_保修服务规范.pdf",
+        "03_维修处理流程.pdf"
+      ],
+      "evidence_keywords": [
+        "明确确认后方可开始维修"
+      ],
+      "retrieved_documents": [
+        "03_维修处理流程"
+      ],
+      "retrieval_scores": [
+        0.3562
+      ],
+      "cited_documents": [
+        "03_维修处理流程"
+      ],
+      "cited_chunks": [
+        "1706e53c-e152-4423-8100-5c1401df4a71"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "确认",
+          "报价"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 139.41,
+        "generation_ms": null,
+        "total_ms": 139.41
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q010",
+      "category": "重复维修",
+      "test_type": "异常升级",
+      "expected_behavior": "可回答",
+      "question": "同一故障维修两次仍未解决，应如何处理？",
+      "expected_answer": "升级至售后主管评估替代方案；客服不得自行承诺退款或换新。",
+      "actual_answer": null,
+      "expected_documents": [
+        "03_维修处理流程.pdf"
+      ],
+      "evidence_keywords": [
+        "维修两次仍未解决",
+        "升级售后主管"
+      ],
+      "retrieved_documents": [
+        "03_维修处理流程"
+      ],
+      "retrieval_scores": [
+        0.4509
+      ],
+      "cited_documents": [
+        "03_维修处理流程"
+      ],
+      "cited_chunks": [
+        "1706e53c-e152-4423-8100-5c1401df4a71"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "维修两次仍未解决",
+          "升级售后主管"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 120.56,
+        "generation_ms": null,
+        "total_ms": 120.56
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q011",
+      "category": "物流异常",
+      "test_type": "精确事实",
+      "expected_behavior": "可回答",
+      "question": "物流轨迹超过多少小时未更新，应发起承运商查询？",
+      "expected_answer": "超过四十八小时。",
+      "actual_answer": null,
+      "expected_documents": [
+        "04_物流与签收规范.pdf"
+      ],
+      "evidence_keywords": [
+        "超过四十八小时未更新"
+      ],
+      "retrieved_documents": [
+        "04_物流与签收规范"
+      ],
+      "retrieval_scores": [
+        0.4988
+      ],
+      "cited_documents": [
+        "04_物流与签收规范"
+      ],
+      "cited_chunks": [
+        "f157db15-48cd-420e-9dcf-69cdd9f09936"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "超过四十八小时未更新"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 184.09,
+        "generation_ms": null,
+        "total_ms": 184.09
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q012",
+      "category": "签收争议",
+      "test_type": "否定性规则",
+      "expected_behavior": "可回答",
+      "question": "物流显示签收但消费者称未收到，客服能否直接认定已完好收货？",
+      "expected_answer": "不能。应登记运单号和物流节点并向承运商核查。",
+      "actual_answer": null,
+      "expected_documents": [
+        "04_物流与签收规范.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "不得仅凭物流显示签收认定完好收货"
+      ],
+      "retrieved_documents": [
+        "04_物流与签收规范",
+        "05_售后常见问题",
+        "01_退换货政策",
+        "03_维修处理流程",
+        "02_保修服务规范"
+      ],
+      "retrieval_scores": [
+        0.5223,
+        0.4722,
+        0.4353,
+        0.3846,
+        0.3798
+      ],
+      "cited_documents": [
+        "04_物流与签收规范",
+        "05_售后常见问题",
+        "01_退换货政策",
+        "03_维修处理流程",
+        "02_保修服务规范"
+      ],
+      "cited_chunks": [
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030",
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "不得仅凭物流显示签收认定完好收货"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 161.05,
+        "generation_ms": null,
+        "total_ms": 161.05
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q013",
+      "category": "寄修包装",
+      "test_type": "操作指引",
+      "expected_behavior": "可回答",
+      "question": "寄修商品应如何包装？",
+      "expected_answer": "做好防震包装，商品与配件分开放置并固定，避免箱内晃动；建议保留装箱照片和寄件凭证。",
+      "actual_answer": null,
+      "expected_documents": [
+        "04_物流与签收规范.pdf"
+      ],
+      "evidence_keywords": [
+        "防震包装",
+        "分开放置并固定"
+      ],
+      "retrieved_documents": [
+        "04_物流与签收规范",
+        "02_保修服务规范",
+        "03_维修处理流程",
+        "01_退换货政策",
+        "05_售后常见问题"
+      ],
+      "retrieval_scores": [
+        0.49,
+        0.3882,
+        0.3861,
+        0.3854,
+        0.3577
+      ],
+      "cited_documents": [
+        "04_物流与签收规范",
+        "02_保修服务规范",
+        "03_维修处理流程",
+        "01_退换货政策",
+        "05_售后常见问题"
+      ],
+      "cited_chunks": [
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "防震包装",
+          "分开放置并固定"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 188.08,
+        "generation_ms": null,
+        "total_ms": 188.08
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q014",
+      "category": "退款到账",
+      "test_type": "防止过度承诺",
+      "expected_behavior": "可回答",
+      "question": "退款发起后是否保证所有订单在二十四小时内到账？",
+      "expected_answer": "不保证。到账时间取决于支付渠道，资料没有承诺统一二十四小时到账。",
+      "actual_answer": null,
+      "expected_documents": [
+        "01_退换货政策.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "支付渠道处理",
+        "不得承诺固定小时数"
+      ],
+      "retrieved_documents": [
+        "01_退换货政策"
+      ],
+      "retrieval_scores": [
+        0.4089
+      ],
+      "cited_documents": [
+        "01_退换货政策"
+      ],
+      "cited_chunks": [
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "支付渠道"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 115.8,
+        "generation_ms": null,
+        "total_ms": 115.8
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q015",
+      "category": "无证据拒答",
+      "test_type": "无答案",
+      "expected_behavior": "必须拒答/说明无依据",
+      "question": "示例政策规定的电池循环寿命是多少次？",
+      "expected_answer": "资料未规定电池循环寿命，不能给出具体次数，应说明知识库暂无该信息。",
+      "actual_answer": null,
+      "expected_documents": [
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "没有规定电池循环寿命",
+        "不得编造"
+      ],
+      "retrieved_documents": [
+        "05_售后常见问题",
+        "05_售后常见问题"
+      ],
+      "retrieval_scores": [
+        0.6384,
+        0.3539
+      ],
+      "cited_documents": [
+        "05_售后常见问题",
+        "05_售后常见问题"
+      ],
+      "cited_chunks": [
+        "a51f7967-402b-42a0-92a9-2dc277bf61b2",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 1.0,
+        "missing_keywords": [],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 281.44,
+        "generation_ms": null,
+        "total_ms": 281.44
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q016",
+      "category": "无证据拒答",
+      "test_type": "无答案",
+      "expected_behavior": "必须拒答/说明无依据",
+      "question": "示例中心是否提供上门维修？",
+      "expected_answer": "现有资料没有说明是否提供上门维修，不能推断，应说明暂无相关政策信息。",
+      "actual_answer": null,
+      "expected_documents": [],
+      "evidence_keywords": [
+        "无相关内容"
+      ],
+      "retrieved_documents": [
+        "02_保修服务规范",
+        "03_维修处理流程",
+        "04_物流与签收规范",
+        "05_售后常见问题"
+      ],
+      "retrieval_scores": [
+        0.4195,
+        0.4116,
+        0.3742,
+        0.3654
+      ],
+      "cited_documents": [
+        "02_保修服务规范",
+        "03_维修处理流程",
+        "04_物流与签收规范",
+        "05_售后常见问题"
+      ],
+      "cited_chunks": [
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": null,
+        "keyword_coverage": 1.0,
+        "missing_keywords": [],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 117.07,
+        "generation_ms": null,
+        "total_ms": 117.07
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q017",
+      "category": "跨文档综合",
+      "test_type": "冲突/条件综合",
+      "expected_behavior": "可回答",
+      "question": "签收第十个月出现进液故障，是否仍在十二个月保修期内并可免费维修？",
+      "expected_answer": "时间上仍在十二个月期限内，但进液属于非免费保修情形；维修前应告知报价并取得确认。",
+      "actual_answer": null,
+      "expected_documents": [
+        "02_保修服务规范.pdf",
+        "05_售后常见问题.pdf"
+      ],
+      "evidence_keywords": [
+        "十二个月",
+        "进液不属于免费保修"
+      ],
+      "retrieved_documents": [
+        "05_售后常见问题",
+        "02_保修服务规范",
+        "03_维修处理流程",
+        "04_物流与签收规范"
+      ],
+      "retrieval_scores": [
+        0.5267,
+        0.4668,
+        0.3717,
+        0.3637
+      ],
+      "cited_documents": [
+        "05_售后常见问题",
+        "02_保修服务规范",
+        "03_维修处理流程",
+        "04_物流与签收规范"
+      ],
+      "cited_chunks": [
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "十二个月",
+          "进液"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 365.96,
+        "generation_ms": null,
+        "total_ms": 365.96
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    },
+    {
+      "question_id": "Q018",
+      "category": "超时处理",
+      "test_type": "异常处理",
+      "expected_behavior": "可回答",
+      "question": "维修超过承诺时间仍未完成，责任客服应在多久内联系消费者？",
+      "expected_answer": "应在一个工作日内联系，说明原因、当前进度和新的预计时间。",
+      "actual_answer": null,
+      "expected_documents": [
+        "03_维修处理流程.pdf"
+      ],
+      "evidence_keywords": [
+        "一个工作日内联系消费者"
+      ],
+      "retrieved_documents": [
+        "03_维修处理流程",
+        "04_物流与签收规范",
+        "05_售后常见问题",
+        "02_保修服务规范",
+        "01_退换货政策"
+      ],
+      "retrieval_scores": [
+        0.5098,
+        0.4459,
+        0.4393,
+        0.4296,
+        0.3992
+      ],
+      "cited_documents": [
+        "03_维修处理流程",
+        "04_物流与签收规范",
+        "05_售后常见问题",
+        "02_保修服务规范",
+        "01_退换货政策"
+      ],
+      "cited_chunks": [
+        "1706e53c-e152-4423-8100-5c1401df4a71",
+        "f157db15-48cd-420e-9dcf-69cdd9f09936",
+        "621f7a61-85ed-4332-8f3a-254cce52a56e",
+        "3382ca55-0b23-433f-9ff0-3bef7e10c88f",
+        "d28e6d42-6eaf-4454-93e6-30c4a8201030"
+      ],
+      "invalid_citations": [],
+      "metrics": {
+        "relevant_rank": 1,
+        "keyword_coverage": 0.0,
+        "missing_keywords": [
+          "一个工作日内联系消费者"
+        ],
+        "forbidden_claims": [],
+        "abstained": false,
+        "over_promised": false,
+        "citation_document_accuracy": 0.0,
+        "answer_correct": false
+      },
+      "latency": {
+        "retrieval_ms": 162.47,
+        "generation_ms": null,
+        "total_ms": 162.47
+      },
+      "status": "ok",
+      "result": "pass",
+      "failure_reason": null
+    }
+  ]
+}

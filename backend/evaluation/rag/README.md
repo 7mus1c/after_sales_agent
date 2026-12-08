@@ -1,0 +1,106 @@
+# RAG 评测体系（第一版基准集）
+
+本目录是售后 Agent 知识库问答的可复现评测入口。评测只读取生产链路的事实输出，不改写任何业务行为。
+
+## 目录
+
+| 文件 | 职责 |
+| --- | --- |
+| `dataset.csv` | 18 条正式基准样本（Q001–Q018），原始标注原样保存 |
+| `dataset.py` | CSV 加载、字段校验、多值拆分、无证据规范化 |
+| `metrics.py` | 检索/生成/引用/性能指标与逐样本判定口径 |
+| `generation.py` | 生产答案生成链路适配器（`run_ticket_agent`） |
+| `runner.py` | 统一执行入口与 CLI |
+| `report.py` | `report.json` 与 `report.csv` 生成 |
+| `reports/` | 评测报告输出目录（每次运行一个文件，不覆盖） |
+
+## 执行方法
+
+```bash
+cd backend
+
+# 只跑检索与引用（不需要真实 LLM）
+python -m evaluation.rag.runner \
+  --tenant-id <UUID> --user-id <UUID> --retrieval-only
+
+# 完整 RAG 评测：真实检索 + 真实 DeepSeek 生成 + 真实引用
+python -m evaluation.rag.runner \
+  --tenant-id <UUID> --user-id <UUID> --top-k 5
+```
+
+常用参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--tenant-id` / `--user-id` | 必填；必须同租户且具备 `knowledge:read` |
+| `--top-k` | 检索 Top-K，缺省取 `KNOWLEDGE_TOP_K_DEFAULT` |
+| `--score-threshold` | 相似度阈值，缺省取 `KNOWLEDGE_SCORE_THRESHOLD` |
+| `--dataset` | 数据集路径，缺省 `dataset.csv` |
+| `--retrieval-only` | 只跑检索与引用，不调用生成 |
+| `--output-dir` | 报告目录，缺省 `reports/` |
+
+退出码：`0` 全部样本成功；`1` 存在失败样本；`2` 数据集校验失败；`3` 权限不足。
+
+## 评测链路
+
+1. 加载并校验 `dataset.csv`（18 条、字段齐全、ID 唯一、枚举合法）；
+2. 检查租户/用户 `knowledge:read` 权限，权限不足直接终止；
+3. 每条问题调用真实 `knowledge_retrieval_service.search()`；
+4. 需要时调用生产生成入口 `run_ticket_agent()`（与 `POST /agent/chat` 同一条链路），
+   答案由 `extract_agent_response()` 提取，引用取自 `TicketAgentContext.knowledge_citations`；
+5. 引用再按数据库当前授权状态复核，越权/失效引用计入 `invalid_citation_rate`；
+6. 计算四组指标并写出报告。
+
+## 指标口径（确定性规则）
+
+- 检索：`recall@1/3/5`、`precision@k`、`mrr`、`evidence_document_hit_rate`；
+  多文档样本按「期望文档集合」计算，不是只判断第一份文档。
+- 生成：`answer_correctness`、`condition_completeness`（必要条件分组覆盖，同义表达任选其一）、
+  `evidence_faithfulness`（引用片段对必要条件的支撑度）、`abstention_accuracy`、
+  `unsupported_claim_rate`、`over_promise_rate`。判定前统一数字写法与标点，否定词按小句
+  （含后置否定）判断，避免「7 日内 / 七日内」「24 小时内到账没有依据」这类误判。
+- 引用：`citation_presence`、`citation_document_accuracy`、`citation_coverage`、
+  `citation_faithfulness`、`invalid_citation_rate`。
+- 性能：`retrieval_latency`、`generation_latency`、`total_latency` 的 mean/p50/p95。
+
+所有指标输出 `numerator`/`denominator`/`value`，没有分母时 `value` 为 `null`，不写 0 充数。
+
+口径补充：
+
+- 文档标题匹配忽略空白、大小写与扩展名：标注写 `01_退换货政策.pdf`，库里 title 常是
+  `01_退换货政策`，两者视为同一文档；明细里展示真实检索到的标题。
+- 引用指标的分母是「需要证据且检索有候选」的样本，无答案样本不进这个分母。
+- 「无答案样本」按 `expected_behavior=必须拒答/说明无依据` 统计，检索有候选不算错，
+  只看最终是否拒答、是否把无关候选当证据引用。
+- 只跑检索时 `generation` 为 `null`，引用来自 `resolve_citations()` 的复核结果，
+  生成耗时统计的 `count` 为 0。
+
+## 报告
+
+每次运行输出两个文件：
+
+- `reports/rag_eval_<时间戳>_<run_id>.json`：元信息 + 四组指标 + 逐样本明细；
+- `reports/rag_eval_<时间戳>_<run_id>.csv`：逐样本扁平明细，UTF-8（带 BOM 便于 Excel 打开）。
+
+口径补充：
+
+- 文档标题匹配忽略空白、大小写与扩展名：标注写 `01_退换货政策.pdf`，库里 title 常是
+  `01_退换货政策`，两者视为同一文档；明细里展示真实检索到的标题。
+- 引用指标的分母是「需要证据且检索有候选」的样本，无答案样本不进这个分母。
+- 「无答案样本」按 `expected_behavior=必须拒答/说明无依据` 统计，检索有候选不算错，
+  只看最终是否拒答、是否把无关候选当证据引用。
+- 只跑检索时 `generation` 为 `null`，引用来自 `resolve_citations()` 的复核结果，
+  生成耗时统计的 `count` 为 0。
+
+元信息包含 `evaluation_run_id`、起止时间、`dataset_version`/`dataset_hash`、租户、用户、
+`embedding_model`、`meta.generation.model`、`top_k`、`score_threshold`、chunk 配置、
+judge（本轮为 `null`）与 Git 提交号。**Fake LLM 运行时 `real_model=false`**，不得据此
+声称真实生成质量已达标。
+
+## 诚实性约定
+
+- 生成质量只认真实生成结果；Fake LLM 只能用于验证评测逻辑，报告里
+  `meta.generation.real_model=false` 会明确标注，不得据此声称真实生成质量已达标。
+- LLM Judge 本轮未启用，`meta.judge` 为 `null`；确定性规则作为基础门禁。
+- 单条样本异常会以 `retrieval_failed` / `generation_failed` / `citation_failed`
+  记入报告，CLI 返回非 0，不会出现「跳过失败仍宣称全部成功」。
