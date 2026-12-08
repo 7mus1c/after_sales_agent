@@ -138,7 +138,11 @@ class ToolCallDetail(BaseModel):
     )
     input_summary: Any | None = Field(description="脱敏后的输入摘要")
     output_summary: Any | None = Field(description="脱敏后的输出摘要")
-    redacted_fields: int
+    redacted_fields: int = Field(description="被脱敏的字段/取值数量")
+    hidden_fields: int = Field(
+        default=0,
+        description="因不在展示白名单而被隐藏的字段数量",
+    )
     truncated: bool
     error_type: str | None
     error: str | None
@@ -201,6 +205,10 @@ class RunApprovalDetail(BaseModel):
     decided_at: datetime | None
     payload_summary: Any | None = Field(description="脱敏后的参数快照摘要")
     redacted_fields: int
+    hidden_fields: int = Field(
+        default=0,
+        description="因不在展示白名单而被隐藏的字段数量",
+    )
     truncated: bool
 
 

@@ -44,7 +44,12 @@ from app.schemas.trace import (
     TraceTotals,
 )
 from app.services import agent_run_service, knowledge_retrieval_service
-from app.services.trace_sanitizer import sanitize_arguments, sanitize_value
+from app.services.trace_sanitizer import (
+    FieldPolicy,
+    sanitize_arguments,
+    sanitize_text,
+    sanitize_value,
+)
 
 # 轨迹详情与 Checkpoint 原始状态使用两个独立权限：
 # 普通 Run 查看权限（ticket:read）不足以读取 Checkpoint 原始状态摘要。
@@ -184,123 +189,135 @@ def _model_pairs(calls: list[ModelCall]) -> list[tuple[datetime | None, datetime
     return [(call.started_at, call.finished_at) for call in calls]
 
 
-def _tool_pairs(
-    events: list[RunEvent], executions: list[ToolExecution]
-) -> list[tuple[datetime | None, datetime | None]]:
-    """Tool 耗时：优先用同一 tool_id 的开始/结束事件，缺失时结合执行记录。"""
+def _interval_statements(
+    run_id: UUID,
+    id_column,
+    start_types: frozenset[RunEventType],
+    end_types: frozenset[RunEventType],
+):
+    """构造「按事件 ID 配对开始/结束时间」的数据库聚合查询。
 
-    executions_by_tool = {
-        execution.tool_id: execution
+    统计耗时不需要把整条 Run 的事件读进内存：在每个 Attempt 内按 step_id /
+    tool_id / knowledge_search_id 分组，用 FILTER 聚合取开始与结束时间。
+    """
+
+    return (
+        select(
+            RunEvent.attempt,
+            id_column.label("item_id"),
+            func.min(RunEvent.created_at)
+            .filter(RunEvent.event_type.in_(start_types))
+            .label("started_at"),
+            func.max(RunEvent.created_at)
+            .filter(RunEvent.event_type.in_(end_types))
+            .label("finished_at"),
+        )
+        .where(RunEvent.run_id == run_id, id_column.is_not(None))
+        .group_by(RunEvent.attempt, id_column)
+    )
+
+
+async def _interval_rows(
+    db: AsyncSession,
+    run_id: UUID,
+    id_column,
+    start_types: frozenset[RunEventType],
+    end_types: frozenset[RunEventType],
+) -> list:
+    statement = _interval_statements(run_id, id_column, start_types, end_types)
+    return list((await db.execute(statement)).mappings().all())
+
+
+def _group_pairs(
+    rows: list,
+) -> dict[int, list[tuple[datetime | None, datetime | None]]]:
+    """把聚合行按 Attempt 分组为（开始, 结束）时间对。"""
+
+    grouped: dict[int, list[tuple[datetime | None, datetime | None]]] = (
+        defaultdict(list)
+    )
+    for row in rows:
+        grouped[row["attempt"]].append((row["started_at"], row["finished_at"]))
+    return grouped
+
+
+async def _step_interval_rows(db: AsyncSession, run_id: UUID) -> list:
+    return await _interval_rows(
+        db, run_id, RunEvent.step_id, frozenset({RunEventType.STEP_STARTED}),
+        _STEP_TERMINAL_EVENTS,
+    )
+
+
+async def _knowledge_interval_rows(db: AsyncSession, run_id: UUID) -> list:
+    return await _interval_rows(
+        db,
+        run_id,
+        RunEvent.knowledge_search_id,
+        frozenset({RunEventType.KNOWLEDGE_SEARCH_STARTED}),
+        _KNOWLEDGE_TERMINAL_EVENTS,
+    )
+
+
+async def _tool_interval_rows(db: AsyncSession, run_id: UUID) -> list:
+    return await _interval_rows(
+        db,
+        run_id,
+        RunEvent.tool_id,
+        frozenset({RunEventType.TOOL_STARTED}),
+        frozenset({
+            RunEventType.TOOL_COMPLETED,
+            RunEventType.TOOL_FAILED,
+        }),
+    )
+
+
+def _tool_pairs_and_ids(
+    tool_rows: list, executions: list[ToolExecution]
+) -> tuple[
+    dict[int, list[tuple[datetime | None, datetime | None]]],
+    dict[int, set[UUID]],
+]:
+    """Tool 耗时优先用同一 tool_id 的开始/结束事件，缺失时结合执行记录。"""
+
+    executions_by_key = {
+        (execution.attempt, execution.tool_id): execution
         for execution in executions
         if execution.tool_id is not None
     }
-    starts: dict[UUID, RunEvent] = {}
-    ends: dict[UUID, RunEvent] = {}
-    for event in events:
-        if event.tool_id is None:
-            continue
-        if event.event_type == RunEventType.TOOL_STARTED:
-            starts.setdefault(event.tool_id, event)
-        elif event.event_type in (
-            RunEventType.TOOL_COMPLETED,
-            RunEventType.TOOL_FAILED,
-        ):
-            ends[event.tool_id] = event
-
-    pairs: list[tuple[datetime | None, datetime | None]] = []
-    for tool_id in set(starts) | set(ends) | set(executions_by_tool):
-        start_event = starts.get(tool_id)
-        end_event = ends.get(tool_id)
-        execution = executions_by_tool.get(tool_id)
-        start = (
-            start_event.created_at
-            if start_event is not None
-            else (execution.started_at if execution is not None else None)
+    pairs: dict[int, list[tuple[datetime | None, datetime | None]]] = (
+        defaultdict(list)
+    )
+    tool_ids: dict[int, set[UUID]] = defaultdict(set)
+    for row in tool_rows:
+        attempt = row["attempt"]
+        tool_id = row["item_id"]
+        execution = executions_by_key.get((attempt, tool_id))
+        start = row["started_at"] or (
+            execution.started_at if execution is not None else None
         )
-        end = (
-            end_event.created_at
-            if end_event is not None
-            else (execution.finished_at if execution is not None else None)
+        end = row["finished_at"] or (
+            execution.finished_at if execution is not None else None
         )
-        pairs.append((start, end))
-    return pairs
+        pairs[attempt].append((start, end))
+        tool_ids[attempt].add(tool_id)
+    return pairs, tool_ids
 
 
-def _step_pairs(events: list[RunEvent]) -> list[tuple[datetime | None, datetime | None]]:
-    starts: dict[UUID, RunEvent] = {}
-    ends: dict[UUID, RunEvent] = {}
-    for event in events:
-        if event.step_id is None:
-            continue
-        if event.event_type == RunEventType.STEP_STARTED:
-            starts.setdefault(event.step_id, event)
-        elif event.event_type in _STEP_TERMINAL_EVENTS:
-            ends[event.step_id] = event
-    return [
-        (
-            starts[step_id].created_at if step_id in starts else None,
-            ends[step_id].created_at if step_id in ends else None,
-        )
-        for step_id in set(starts) | set(ends)
-    ]
 
-
-def _knowledge_pairs(
-    events: list[RunEvent],
-) -> list[tuple[datetime | None, datetime | None]]:
-    starts: dict[UUID, RunEvent] = {}
-    ends: dict[UUID, RunEvent] = {}
-    for event in events:
-        if event.knowledge_search_id is None:
-            continue
-        if event.event_type == RunEventType.KNOWLEDGE_SEARCH_STARTED:
-            starts.setdefault(event.knowledge_search_id, event)
-        elif event.event_type in _KNOWLEDGE_TERMINAL_EVENTS:
-            ends[event.knowledge_search_id] = event
-    return [
-        (
-            starts[search_id].created_at if search_id in starts else None,
-            ends[search_id].created_at if search_id in ends else None,
-        )
-        for search_id in set(starts) | set(ends)
-    ]
-
-
-def _attempt_terminal_event(events: list[RunEvent]) -> RunEvent | None:
+def _terminal_status_event(events: list[RunEvent]) -> RunEvent | None:
     for event in reversed(events):
-        if (
-            event.event_type == RunEventType.STATUS_CHANGED
-            and event.status in TERMINAL_STATUSES
-        ):
+        if event.status in TERMINAL_STATUSES:
             return event
     return None
 
 
-def _attempt_status(events: list[RunEvent]) -> str | None:
-    """优先返回该 Attempt 的终态，否则返回最后一个状态事件。
-
-    失败尝试被重试时，retry 会追加一条属于同一 attempt 的 queued 事件；
-    它表示「等待重试」，不能把已经失败的尝试改写成 queued。
-    """
-
-    terminal = _attempt_terminal_event(events)
-    if terminal is not None:
-        return terminal.status
-    for event in reversed(events):
-        if event.event_type == RunEventType.STATUS_CHANGED:
-            return event.status
-    return None
-
-
-def _attempts_from(
-    events: list[RunEvent],
+def _attempt_numbers(
+    stats: dict[int, dict],
     executions: list[ToolExecution],
     calls: list[ModelCall],
     approvals: list[Approval],
 ) -> list[int]:
-    attempts: set[int] = set()
-    for event in events:
-        attempts.add(event.attempt)
+    attempts: set[int] = set(stats)
     for execution in executions:
         attempts.add(execution.attempt)
     for call in calls:
@@ -314,25 +331,29 @@ def _attempts_from(
 def _build_attempt(
     attempt: int,
     *,
-    events: list[RunEvent],
-    executions: list[ToolExecution],
+    stats: dict | None,
+    status_events: list[RunEvent],
     calls: list[ModelCall],
     approvals: list[Approval],
+    step_pairs: list[tuple[datetime | None, datetime | None]],
+    tool_pairs: list[tuple[datetime | None, datetime | None]],
+    tool_ids: set[UUID],
+    knowledge_pairs: list[tuple[datetime | None, datetime | None]],
+    knowledge_count: int,
     next_attempt: int | None,
 ) -> AttemptSummary:
-    status_events = [
-        event
-        for event in events
-        if event.event_type == RunEventType.STATUS_CHANGED
-    ]
-    started_at = events[0].created_at if events else None
-    terminal = _attempt_terminal_event(events)
-    finished_at = terminal.created_at if terminal is not None else None
-    status = _attempt_status(events)
-    # 失败原因取终态事件；重试会追加 queued 事件，不能用它覆盖失败原因。
+    # 终态优先：失败尝试被重试时会追加 queued 事件，不能覆盖失败结论与原因。
+    terminal = _terminal_status_event(status_events)
+    status = terminal.status if terminal is not None else (
+        status_events[-1].status if status_events else None
+    )
     error_event = terminal if terminal is not None else (
         status_events[-1] if status_events else None
     )
+    started_at = stats["started_at"] if stats is not None else None
+    if started_at is None and status_events:
+        started_at = status_events[0].created_at
+    finished_at = terminal.created_at if terminal is not None else None
 
     return AttemptSummary(
         attempt=attempt,
@@ -340,56 +361,73 @@ def _build_attempt(
         started_at=started_at,
         finished_at=finished_at,
         error=error_event.error if error_event is not None else None,
-        event_count=len(events),
-        has_approval_wait=any(
-            event.status == AgentRunStatus.WAITING_APPROVAL
-            for event in status_events
-        )
-        or any(
-            event.event_type == RunEventType.APPROVAL_REQUESTED
-            for event in events
+        event_count=int(stats["event_count"]) if stats is not None else len(
+            status_events
         ),
-        recovered=any(
-            event.status == AgentRunStatus.RECOVERING for event in status_events
+        has_approval_wait=bool(
+            stats
+            and (stats["waited"] or stats["approval_requested"])
         ),
+        recovered=bool(stats and stats["recovered"]),
         retried=next_attempt is not None,
         superseded_by=next_attempt,
         duration=_window(started_at, finished_at),
         tokens=_token_usage(calls),
-        step_count=len(_step_pairs(events)),
-        step_duration=_aggregate(_step_pairs(events)),
+        step_count=len(step_pairs),
+        step_duration=_aggregate(step_pairs),
         model_call_count=len(calls),
         model_duration=_aggregate(_model_pairs(calls)),
-        tool_call_count=len(
-            {
-                event.tool_id
-                for event in events
-                if event.tool_id is not None
-            }
-            | {
-                execution.tool_id
-                for execution in executions
-                if execution.tool_id is not None
-            }
-        ),
-        tool_duration=_aggregate(_tool_pairs(events, executions)),
-        knowledge_search_count=len(
-            {
-                event.knowledge_search_id
-                for event in events
-                if event.knowledge_search_id is not None
-            }
-        ),
-        knowledge_duration=_aggregate(_knowledge_pairs(events)),
+        tool_call_count=len(tool_ids),
+        tool_duration=_aggregate(tool_pairs),
+        knowledge_search_count=knowledge_count,
+        knowledge_duration=_aggregate(knowledge_pairs),
         approval_count=len(approvals),
     )
 
 
-async def _run_events(db: AsyncSession, run_id: UUID) -> list[RunEvent]:
+async def _attempt_event_stats(db: AsyncSession, run_id: UUID) -> dict[int, dict]:
+    """Attempt 级事件聚合：事件数、开始时间与审批/恢复标记。"""
+
+    rows = (
+        await db.execute(
+            select(
+                RunEvent.attempt,
+                func.count().label("event_count"),
+                func.min(RunEvent.created_at).label("started_at"),
+                func.bool_or(
+                    RunEvent.event_type == RunEventType.APPROVAL_REQUESTED
+                ).label("approval_requested"),
+                func.bool_or(
+                    RunEvent.status == AgentRunStatus.WAITING_APPROVAL
+                ).label("waited"),
+                func.bool_or(
+                    RunEvent.status == AgentRunStatus.RECOVERING
+                ).label("recovered"),
+            )
+            .where(RunEvent.run_id == run_id)
+            .group_by(RunEvent.attempt)
+        )
+    ).mappings().all()
+    return {row["attempt"]: dict(row) for row in rows}
+
+
+async def _status_events_by_attempt(
+    db: AsyncSession, run_id: UUID
+) -> dict[int, list[RunEvent]]:
+    """只读取状态事件（每个 Attempt 数条），用于推导状态、终态与失败原因。"""
+
     events = await db.scalars(
-        select(RunEvent).where(RunEvent.run_id == run_id).order_by(RunEvent.seq)
+        select(RunEvent)
+        .where(
+            RunEvent.run_id == run_id,
+            RunEvent.event_type == RunEventType.STATUS_CHANGED,
+        )
+        .order_by(RunEvent.seq)
     )
-    return list(events)
+    grouped: dict[int, list[RunEvent]] = defaultdict(list)
+    for event in events:
+        grouped[event.attempt].append(event)
+    return grouped
 
 
 async def _tool_executions(
@@ -447,20 +485,32 @@ def run_info(run: AgentRun) -> TraceRunInfo:
 
 
 async def get_overview(db: AsyncSession, run: AgentRun) -> TraceOverview:
-    """Run 轨迹总览：基本信息 + Attempt 列表 + 全局 token/耗时。"""
+    """Run 轨迹总览：基本信息 + Attempt 列表 + 全局 token/耗时。
 
-    events = await _run_events(db, run.id)
+    统计不在内存中加载完整事件表：
+    - 事件数、开始时间、审批/恢复标记由数据库分组聚合；
+    - Step / Tool / Knowledge 耗时按事件 ID 在数据库中配对；
+    - 只额外读取状态事件、ToolExecution、ModelCall 与 Approval 这些
+      本身按 Run 规模受限的记录，避免 N+1 与全量事件反序列化。
+    """
+
+    stats = await _attempt_event_stats(db, run.id)
+    status_events = await _status_events_by_attempt(db, run.id)
+    step_rows = await _step_interval_rows(db, run.id)
+    tool_rows = await _tool_interval_rows(db, run.id)
+    knowledge_rows = await _knowledge_interval_rows(db, run.id)
     executions = await _tool_executions(db, run.id)
     calls = await _model_calls(db, run.id)
     approvals = await _run_approvals(db, run.tenant_id, run.id)
 
-    attempts = _attempts_from(events, executions, calls, approvals)
-    events_by_attempt: dict[int, list[RunEvent]] = defaultdict(list)
-    for event in events:
-        events_by_attempt[event.attempt].append(event)
-    executions_by_attempt: dict[int, list[ToolExecution]] = defaultdict(list)
-    for execution in executions:
-        executions_by_attempt[execution.attempt].append(execution)
+    step_pairs = _group_pairs(step_rows)
+    knowledge_pairs = _group_pairs(knowledge_rows)
+    tool_pairs, tool_ids = _tool_pairs_and_ids(tool_rows, executions)
+
+    knowledge_counts: dict[int, int] = defaultdict(int)
+    for row in knowledge_rows:
+        knowledge_counts[row["attempt"]] += 1
+
     calls_by_attempt: dict[int, list[ModelCall]] = defaultdict(list)
     for call in calls:
         calls_by_attempt[call.attempt].append(call)
@@ -469,13 +519,19 @@ async def get_overview(db: AsyncSession, run: AgentRun) -> TraceOverview:
         if approval.attempt is not None:
             approvals_by_attempt[approval.attempt].append(approval)
 
+    attempts = _attempt_numbers(stats, executions, calls, approvals)
     summaries = [
         _build_attempt(
             attempt,
-            events=events_by_attempt.get(attempt, []),
-            executions=executions_by_attempt.get(attempt, []),
+            stats=stats.get(attempt),
+            status_events=status_events.get(attempt, []),
             calls=calls_by_attempt.get(attempt, []),
             approvals=approvals_by_attempt.get(attempt, []),
+            step_pairs=step_pairs.get(attempt, []),
+            tool_pairs=tool_pairs.get(attempt, []),
+            tool_ids=tool_ids.get(attempt, set()),
+            knowledge_pairs=knowledge_pairs.get(attempt, []),
+            knowledge_count=knowledge_counts.get(attempt, 0),
             next_attempt=(
                 attempts[index + 1] if index + 1 < len(attempts) else None
             ),
@@ -483,37 +539,31 @@ async def get_overview(db: AsyncSession, run: AgentRun) -> TraceOverview:
         for index, attempt in enumerate(attempts)
     ]
 
+    all_step_pairs = [pair for pairs in step_pairs.values() for pair in pairs]
+    all_tool_pairs = [pair for pairs in tool_pairs.values() for pair in pairs]
+    all_knowledge_pairs = [
+        pair for pairs in knowledge_pairs.values() for pair in pairs
+    ]
+    all_tool_ids = {
+        (attempt, tool_id)
+        for attempt, ids in tool_ids.items()
+        for tool_id in ids
+    }
+
     return TraceOverview(
         run=run_info(run),
         attempts=summaries,
         totals=TraceTotals(
             run_duration=_window(run.started_at, run.finished_at),
             tokens=_token_usage(calls),
-            steps=len(_step_pairs(events)),
-            step_duration=_aggregate(_step_pairs(events)),
+            steps=len(step_rows),
+            step_duration=_aggregate(all_step_pairs),
             model_calls=len(calls),
             model_duration=_aggregate(_model_pairs(calls)),
-            tool_calls=len(
-                {
-                    event.tool_id
-                    for event in events
-                    if event.tool_id is not None
-                }
-                | {
-                    execution.tool_id
-                    for execution in executions
-                    if execution.tool_id is not None
-                }
-            ),
-            tool_duration=_aggregate(_tool_pairs(events, executions)),
-            knowledge_searches=len(
-                {
-                    event.knowledge_search_id
-                    for event in events
-                    if event.knowledge_search_id is not None
-                }
-            ),
-            knowledge_duration=_aggregate(_knowledge_pairs(events)),
+            tool_calls=len(all_tool_ids),
+            tool_duration=_aggregate(all_tool_pairs),
+            knowledge_searches=len(knowledge_rows),
+            knowledge_duration=_aggregate(all_knowledge_pairs),
             approvals=len(approvals),
             citations=len(run.citations or []),
         ),
@@ -556,7 +606,18 @@ def _tool_status(
     execution: ToolExecution | None,
     end_event: RunEvent | None,
 ) -> tuple[str, bool | None]:
-    """给出 Tool 调用状态与业务 success，明确区分四类结果。"""
+    """给出 Tool 调用状态与业务 success。
+
+    RunEvent 终态事件优先；只有缺少关联终态事件时才降级使用 ToolExecution：
+
+    | ToolExecution | output.success | 结果           |
+    |---------------|----------------|----------------|
+    | SUCCEEDED     | true           | succeeded      |
+    | SUCCEEDED     | false          | business_failed|
+    | SUCCEEDED     | 缺失/非法       | unknown_result |
+    | FAILED        | 任意           | failed         |
+    | RUNNING       | 任意           | running        |
+    """
 
     if end_event is not None:
         if end_event.event_type == RunEventType.TOOL_FAILED:
@@ -570,11 +631,17 @@ def _tool_status(
 
     if execution is not None:
         if execution.status == ToolExecutionStatus.SUCCEEDED:
-            output = execution.output_snapshot or {}
-            return "succeeded", output.get("success") is True
+            output = execution.output_snapshot
+            success = output.get("success") if isinstance(output, dict) else None
+            if success is True:
+                return "succeeded", True
+            if success is False:
+                return "business_failed", False
+            return "unknown_result", None
         if execution.status == ToolExecutionStatus.FAILED:
-            output = execution.output_snapshot or {}
-            return "failed", output.get("success") is False
+            return "failed", None
+        if execution.status == ToolExecutionStatus.RUNNING:
+            return "running", None
     return "running", None
 
 
@@ -608,12 +675,22 @@ def _tool_call_detail(
         if execution is not None and execution.output_snapshot is not None
         else None
     )
-    redacted = (input_sanitized.redacted_fields if input_sanitized else 0) + (
-        output_sanitized.redacted_fields if output_sanitized else 0
+    # 工具失败信息同样可能夹带用户输入，统一脱敏与截断。
+    error_sanitized = sanitize_text(
+        end_event.error if end_event is not None else None
+    )
+    redacted = (
+        (input_sanitized.redacted_fields if input_sanitized else 0)
+        + (output_sanitized.redacted_fields if output_sanitized else 0)
+        + error_sanitized.redacted_fields
+    )
+    hidden = (input_sanitized.hidden_fields if input_sanitized else 0) + (
+        output_sanitized.hidden_fields if output_sanitized else 0
     )
     truncated = bool(
         (input_sanitized and input_sanitized.truncated)
         or (output_sanitized and output_sanitized.truncated)
+        or error_sanitized.truncated
     )
 
     return ToolCallDetail(
@@ -629,9 +706,10 @@ def _tool_call_detail(
         input_summary=input_sanitized.preview if input_sanitized else None,
         output_summary=output_sanitized.preview if output_sanitized else None,
         redacted_fields=redacted,
+        hidden_fields=hidden,
         truncated=truncated,
         error_type=end_event.error_type if end_event is not None else None,
-        error=end_event.error if end_event is not None else None,
+        error=error_sanitized.preview,
         seq_started=start_event.seq if start_event is not None else None,
         seq_finished=end_event.seq if end_event is not None else None,
     )
@@ -640,15 +718,76 @@ def _tool_call_detail(
 async def list_tool_calls(
     db: AsyncSession, run: AgentRun, attempt: int, page: int, page_size: int
 ) -> ToolCallPage:
-    """返回一次 Attempt 的 Tool 调用详情（含脱敏快照与真实耗时）。"""
+    """返回一次 Attempt 的 Tool 调用详情（含脱敏快照与真实耗时）。
+
+    分页在数据库层完成：
+    1. 先按 tool_id 聚合出该 Attempt 的工具调用顺序与总数；
+    2. 只取当前页 tool_id 对应的事件与执行记录；
+    3. tool_id 为空的执行记录（事件流登记超时）单独分页追加。
+
+    这样无需先加载整条 Run 的事件或全部 ToolExecution，也不产生 N+1。
+    """
 
     validate_attempt(run, attempt)
-    events = [
-        event
-        for event in await _run_events(db, run.id)
-        if event.attempt == attempt
-    ]
-    executions = await _tool_executions(db, run.id, attempt)
+    tool_filter = (
+        RunEvent.run_id == run.id,
+        RunEvent.attempt == attempt,
+        RunEvent.tool_id.is_not(None),
+    )
+    tool_total = await db.scalar(
+        select(func.count(func.distinct(RunEvent.tool_id))).where(*tool_filter)
+    ) or 0
+    loose_filter = (
+        ToolExecution.run_id == run.id,
+        ToolExecution.attempt == attempt,
+        ToolExecution.tool_id.is_(None),
+    )
+    loose_total = await db.scalar(
+        select(func.count()).select_from(ToolExecution).where(*loose_filter)
+    ) or 0
+    total = tool_total + loose_total
+
+    offset = (page - 1) * page_size
+    ordered_ids: list[UUID] = []
+    if offset < tool_total:
+        rows = (
+            await db.execute(
+                select(RunEvent.tool_id)
+                .where(*tool_filter)
+                .group_by(RunEvent.tool_id)
+                .order_by(func.min(RunEvent.seq), RunEvent.tool_id)
+                .offset(offset)
+                .limit(min(page_size, tool_total - offset))
+            )
+        ).scalars().all()
+        ordered_ids = [tool_id for tool_id in rows if tool_id is not None]
+
+    events: list[RunEvent] = []
+    executions_by_tool: dict[UUID, ToolExecution] = {}
+    if ordered_ids:
+        events = list(
+            await db.scalars(
+                select(RunEvent)
+                .where(
+                    RunEvent.run_id == run.id,
+                    RunEvent.attempt == attempt,
+                    RunEvent.tool_id.in_(ordered_ids),
+                )
+                .order_by(RunEvent.seq)
+            )
+        )
+        executions = await db.scalars(
+            select(ToolExecution).where(
+                ToolExecution.run_id == run.id,
+                ToolExecution.attempt == attempt,
+                ToolExecution.tool_id.in_(ordered_ids),
+            )
+        )
+        executions_by_tool = {
+            execution.tool_id: execution
+            for execution in executions
+            if execution.tool_id is not None
+        }
 
     starts: dict[UUID, RunEvent] = {}
     ends: dict[UUID, RunEvent] = {}
@@ -665,52 +804,39 @@ async def list_tool_calls(
         ):
             ends[event.tool_id] = event
 
-    executions_by_tool: dict[UUID, ToolExecution] = {}
-    loose_executions: list[ToolExecution] = []
-    for execution in executions:
-        if execution.tool_id is None:
-            loose_executions.append(execution)
-        else:
-            executions_by_tool[execution.tool_id] = execution
+    details: list[ToolCallDetail] = [
+        _tool_call_detail(
+            tool_id,
+            executions_by_tool.get(tool_id),
+            starts.get(tool_id),
+            ends.get(tool_id),
+            names.get(tool_id)
+            or (
+                executions_by_tool[tool_id].tool_name
+                if tool_id in executions_by_tool
+                else "unknown"
+            ),
+        )
+        for tool_id in ordered_ids
+    ]
 
-    details: list[ToolCallDetail] = []
-    ordered_ids = sorted(
-        set(starts) | set(ends) | set(executions_by_tool),
-        key=lambda tool_id: (
-            (starts.get(tool_id) or ends.get(tool_id)).seq
-            if (starts.get(tool_id) or ends.get(tool_id)) is not None
-            else 0,
-            str(tool_id),
-        ),
-    )
-    for tool_id in ordered_ids:
-        execution = executions_by_tool.get(tool_id)
-        details.append(
-            _tool_call_detail(
-                tool_id,
-                execution,
-                starts.get(tool_id),
-                ends.get(tool_id),
-                names.get(tool_id)
-                or (execution.tool_name if execution is not None else "unknown"),
-            )
+    # 没有关联到 tool_id 的执行记录仍然展示（明确标注快照与事件不可关联）。
+    loose_limit = page_size - len(ordered_ids)
+    if loose_limit > 0 and offset + len(ordered_ids) >= tool_total:
+        loose_executions = await db.scalars(
+            select(ToolExecution)
+            .where(*loose_filter)
+            .order_by(ToolExecution.started_at.asc(), ToolExecution.id.asc())
+            .offset(max(0, offset - tool_total))
+            .limit(loose_limit)
+        )
+        details.extend(
+            _tool_call_detail(None, execution, None, None, execution.tool_name)
+            for execution in loose_executions
         )
 
-    # 没有关联到 tool_id 的执行记录仍然展示，但明确标注快照与事件不可关联。
-    for execution in loose_executions:
-        details.append(
-            _tool_call_detail(
-                None, execution, None, None, execution.tool_name
-            )
-        )
-
-    total = len(details)
-    start_index = (page - 1) * page_size
     return ToolCallPage(
-        items=details[start_index : start_index + page_size],
-        total=total,
-        page=page,
-        page_size=page_size,
+        items=details, total=total, page=page, page_size=page_size
     )
 
 
@@ -723,11 +849,18 @@ async def get_knowledge_trace(
     """返回一次 Attempt 的知识检索记录与当前仍可访问的引用。"""
 
     validate_attempt(run, attempt)
-    events = [
-        event
-        for event in await _run_events(db, run.id)
-        if event.attempt == attempt and event.knowledge_search_id is not None
-    ]
+    # 直接在数据库按 run_id + attempt 过滤，只读取知识检索事件。
+    events = list(
+        await db.scalars(
+            select(RunEvent)
+            .where(
+                RunEvent.run_id == run.id,
+                RunEvent.attempt == attempt,
+                RunEvent.knowledge_search_id.is_not(None),
+            )
+            .order_by(RunEvent.seq)
+        )
+    )
 
     starts: dict[UUID, RunEvent] = {}
     ends: dict[UUID, RunEvent] = {}
@@ -850,26 +983,48 @@ async def _citation_traces(
 
 
 def _approval_detail(approval: Approval) -> RunApprovalDetail:
+    """审批详情：自由文本与参数快照统一走安全摘要。
+
+    标题、描述、拒绝原因都可能包含用户提供的自由文本，不能无条件返回：
+    统一做 PII 脱敏与长度上限，并把脱敏/隐藏/截断状态透传给前端。
+    审批状态与业务数据本身不做任何修改。
+    """
+
+    title = sanitize_text(approval.title, FieldPolicy.LABEL)
+    description = sanitize_text(approval.description)
+    rejection_reason = sanitize_text(approval.rejection_reason)
     payload = sanitize_arguments(approval.payload_snapshot)
+
     return RunApprovalDetail(
         approval_id=approval.id,
         attempt=approval.attempt,
         tool_name=approval.tool_name,
         tool_call_id=approval.tool_call_id,
         approval_type=approval.approval_type,
-        title=approval.title,
-        description=approval.description,
+        title=title.preview or "",
+        description=description.preview,
         status=approval.status,
         decision=approval.decision,
         requested_by=approval.requested_by,
         decided_by=approval.decided_by,
-        rejection_reason=approval.rejection_reason,
+        rejection_reason=rejection_reason.preview,
         created_at=approval.created_at,
         expires_at=approval.expires_at,
         decided_at=approval.decided_at,
         payload_summary=payload.preview,
-        redacted_fields=payload.redacted_fields,
-        truncated=payload.truncated,
+        redacted_fields=(
+            payload.redacted_fields
+            + title.redacted_fields
+            + description.redacted_fields
+            + rejection_reason.redacted_fields
+        ),
+        hidden_fields=payload.hidden_fields,
+        truncated=(
+            payload.truncated
+            or title.truncated
+            or description.truncated
+            or rejection_reason.truncated
+        ),
     )
 
 

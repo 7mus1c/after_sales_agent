@@ -121,6 +121,11 @@ function ToolPanel({ tool, index }: { tool: ToolCallDetail; index: number }) {
         已脱敏 {tool.redacted_fields} 个敏感字段
       </div>
     )}
+    {tool.hidden_fields > 0 && (
+      <div className="notice notice-muted" data-testid={`trace-tool-hidden-${index}`}>
+        {tool.hidden_fields} 个字段不在展示白名单内，已隐藏
+      </div>
+    )}
     {tool.truncated && (
       <div className="notice notice-warn" data-testid={`trace-tool-truncated-${index}`}>
         快照内容过长，已截断展示
@@ -637,6 +642,16 @@ export function TraceConsolePage() {
               </div>
               {approval.redacted_fields > 0 && (
                 <div className="notice notice-warn">已脱敏 {approval.redacted_fields} 个敏感字段</div>
+              )}
+              {approval.hidden_fields > 0 && (
+                <div className="notice notice-muted" data-testid={`trace-approval-hidden-${index}`}>
+                  {approval.hidden_fields} 个字段不在展示白名单内，已隐藏
+                </div>
+              )}
+              {approval.truncated && (
+                <div className="notice notice-warn" data-testid={`trace-approval-truncated-${index}`}>
+                  审批文本过长，已截断展示
+                </div>
               )}
             </div>
           ))}

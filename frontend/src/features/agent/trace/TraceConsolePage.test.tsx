@@ -139,6 +139,7 @@ function toolOf(overrides: Partial<ToolCallDetail> = {}): ToolCallDetail {
     input_summary: { title: '打印机故障' },
     output_summary: { success: true },
     redacted_fields: 0,
+    hidden_fields: 0,
     truncated: false,
     error_type: null,
     error: null,
@@ -266,6 +267,7 @@ function approvalOf(overrides: Partial<RunApprovalDetail> = {}): RunApprovalDeta
     decided_at: '2026-12-08T09:10:00Z',
     payload_summary: { tool_name: 'create_ticket_tool' },
     redacted_fields: 0,
+    hidden_fields: 0,
     truncated: false,
     ...overrides,
   }
@@ -429,7 +431,7 @@ describe('TraceConsolePage 总览', () => {
 describe('TraceConsolePage 详情', () => {
   it('Tool 详情：有快照展示脱敏摘要，只读工具明确提示不可用', async () => {
     mocks.listAttemptTools.mockResolvedValue(toolPage([
-      toolOf(),
+      toolOf({ hidden_fields: 2 }),
       toolOf({
         tool_id: 'tool-2',
         tool_call_id: null,
@@ -450,6 +452,7 @@ describe('TraceConsolePage 详情', () => {
     await click('trace-tool-toggle-0')
     expect(screen.getByTestId('trace-tool-input-0').textContent).toContain('打印机故障')
     expect(screen.getByTestId('trace-tool-status-0').textContent).toContain('执行成功')
+    expect(screen.getByTestId('trace-tool-hidden-0').textContent).toContain('2 个字段不在展示白名单内')
 
     await click('trace-tool-toggle-1')
     expect(screen.getByTestId('trace-tool-unavailable-1').textContent).toContain('不展示伪造的输入输出')
@@ -493,13 +496,14 @@ describe('TraceConsolePage 详情', () => {
     mocks.getRunTrace.mockResolvedValue(overviewOf({
       run: { ...overviewOf().run, status: 'waiting_approval', finished_at: null },
     }))
-    mocks.listAttemptApprovals.mockResolvedValue([approvalOf()])
+    mocks.listAttemptApprovals.mockResolvedValue([approvalOf({ hidden_fields: 1 })])
     renderPage()
 
     expect((await screen.findByTestId('trace-run-status')).textContent).toContain('等待审批')
     await screen.findByTestId('trace-attempt-detail')
     expect(screen.getByTestId('trace-approval-status-0').textContent).toContain('已批准')
     expect(screen.getByTestId('trace-approval-0').textContent).toContain('agent-1')
+    expect(screen.getByTestId('trace-approval-hidden-0').textContent).toContain('1 个字段不在展示白名单内')
     expect(screen.getByTestId('trace-run-status').textContent).not.toContain('已完成')
   })
 

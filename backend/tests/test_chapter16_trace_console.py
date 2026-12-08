@@ -23,7 +23,7 @@ from app.core.config import settings
 from app.core.security import create_access_token, hash_password
 from app.knowledge.embedding import FakeEmbeddingProvider
 from app.models.agent_run import AgentRun, AgentRunStatus
-from app.models.approval import ApprovalStatus
+from app.models.approval import Approval, ApprovalStatus
 from app.models.knowledge import (
     Document,
     DocumentChunk,
@@ -35,7 +35,9 @@ from app.models.model_call import ModelCall, ModelCallStatus
 from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
+from app.models.run_event import RunEvent, RunEventType
 from app.models.tenant import Tenant
+from app.models.tool_execution import ToolExecution, ToolExecutionStatus
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services import (
@@ -553,21 +555,336 @@ async def test_approval_and_side_effect_tool_snapshot_link_to_timeline(
 
 
 def test_sanitizer_redacts_sensitive_fields_and_truncates():
-    """脱敏：敏感字段、超长字符串、深层嵌套与超长列表都被处理。"""
+    """脱敏：敏感字段名、未知字段与超长文本都按白名单策略处理。"""
 
     payload = {
         "title": "正常标题",
         "api_key": "sk-secret",
-        "nested": {"password": "p@ss", "items": list(range(50))},
-        "long": "x" * 500,
+        "description": "x" * 500,
+        "internal": {"password": "p@ss"},
     }
     result = sanitize_value(payload)
+    assert result.preview["title"] == "正常标题"
     assert result.preview["api_key"] == "***"
-    assert result.preview["nested"]["password"] == "***"
-    assert result.redacted_fields == 2
+    assert "internal" not in result.preview
+    assert result.hidden_fields == 1
+    assert result.redacted_fields == 1
     assert result.truncated is True
-    assert len(result.preview["long"]) <= 201
-    assert len(result.preview["nested"]["items"]) == 5
+    assert result.preview["description"].endswith("…")
+
+
+def test_sanitizer_unknown_fields_are_hidden():
+    """未知字段默认隐藏，不进入摘要也不泄露字段内容。"""
+
+    result = sanitize_value({
+        "title": "打印机故障",
+        "internal_debug_blob": "secret-token-value",
+        "customer_profile": {"nickname": "不应展示"},
+    })
+    assert result.preview == {"title": "打印机故障"}
+    assert result.hidden_fields == 2
+    assert "secret-token-value" not in str(result.preview)
+    assert "customer_profile" not in str(result.preview)
+
+
+def test_sanitizer_masks_common_personal_information():
+    """手机号、邮箱、身份证号、银行卡号与地址在自由文本中都被脱敏。"""
+
+    text = (
+        "联系 13812345678 或 user@example.com，身份证 11010119900101123X，"
+        "卡号 6222020200112233445，收货地址：北京市朝阳区测试路 1 号"
+    )
+    result = sanitize_value({"description": text})
+    preview = result.preview["description"]
+    for raw in (
+        "13812345678",
+        "user@example.com",
+        "11010119900101123X",
+        "6222020200112233445",
+        "北京市朝阳区测试路 1 号",
+    ):
+        assert raw not in preview
+    assert "***@***" in preview
+    assert result.redacted_fields >= 4
+
+
+def test_sanitizer_nested_object_and_array_follow_whitelist():
+    """嵌套对象与数组同样逐字段走白名单，未知字段不泄露。"""
+
+    result = sanitize_value({
+        "ticket": {
+            "title": "工单",
+            "description": "描述",
+            "phone": "13812345678",
+            "internal_note": "内部备注",
+        },
+        "items": [
+            {"sku": "SKU-1", "name": "商品", "secret_note": "不应展示"},
+            {"sku": "SKU-2"},
+        ],
+    })
+    ticket = result.preview["ticket"]
+    assert ticket["title"] == "工单"
+    assert ticket["phone"] == "***"
+    assert "internal_note" not in ticket
+    assert result.preview["items"][0]["sku"] == "SKU-1"
+    # 敏感字段名优先于白名单：保留键名但值被替换为掩码。
+    assert result.preview["items"][0]["secret_note"] == "***"
+    assert result.redacted_fields == 2
+    assert result.hidden_fields == 1
+
+
+def test_sanitizer_free_text_never_returns_full_business_text():
+    """自由文本有长度上限，不把完整业务文本无条件返回。"""
+
+    long_text = "退款原因说明" * 100
+    result = sanitize_value({"description": long_text})
+    preview = result.preview["description"]
+    assert result.truncated is True
+    assert preview.endswith("…")
+    assert len(preview) <= 161
+    assert long_text not in preview
+
+
+def test_sanitizer_cannot_bypass_via_nested_fields():
+    """敏感值不能通过改名或嵌套结构绕过白名单。"""
+
+    result = sanitize_value({
+        "arguments": {
+            "order_id": "order-1",
+            "meta": {"password": "p@ss", "email": "a@b.com"},
+        },
+        "payload": {
+            "token": "raw-token",
+            "user_profile": {"id_card": "110101199001011234"},
+        },
+    })
+    text = str(result.preview)
+    assert "p@ss" not in text
+    assert "a@b.com" not in text
+    assert "raw-token" not in text
+    assert "110101199001011234" not in text
+    assert result.preview["arguments"]["order_id"] == "order-1"
+
+
+def test_sanitizer_keeps_legitimate_summary():
+    """合法的工具输出摘要仍能正常展示。"""
+
+    result = sanitize_value({
+        "success": True,
+        "ticket": {
+            "id": "ticket-1",
+            "title": "打印机故障",
+            "status": "open",
+            "priority": "high",
+        },
+    })
+    assert result.preview == {
+        "success": True,
+        "ticket": {
+            "id": "ticket-1",
+            "title": "打印机故障",
+            "status": "open",
+            "priority": "high",
+        },
+    }
+    assert result.redacted_fields == 0
+    assert result.hidden_fields == 0
+    assert result.truncated is False
+
+
+def _fake_execution(
+    status: str, output: dict | None
+) -> ToolExecution:
+    """构造未落库的 ToolExecution，用于状态降级判断的单元测试。"""
+
+    return ToolExecution(
+        tool_call_id="tc-status",
+        tool_name="create_ticket_tool",
+        status=status,
+        input_snapshot={},
+        output_snapshot=output,
+        attempt=1,
+    )
+
+
+def _fake_tool_end_event(event_type: RunEventType, success: bool | None):
+    return RunEvent(
+        seq=2,
+        event_type=event_type,
+        success=success,
+        attempt=1,
+        tool_id=uuid.uuid4(),
+        tool_name="create_ticket_tool",
+    )
+
+
+@pytest.mark.parametrize(
+    ("execution_status", "output", "expected"),
+    [
+        (ToolExecutionStatus.SUCCEEDED, {"success": True}, ("succeeded", True)),
+        (
+            ToolExecutionStatus.SUCCEEDED,
+            {"success": False},
+            ("business_failed", False),
+        ),
+        (
+            ToolExecutionStatus.SUCCEEDED,
+            {"success": "yes"},
+            ("unknown_result", None),
+        ),
+        (ToolExecutionStatus.SUCCEEDED, None, ("unknown_result", None)),
+        (ToolExecutionStatus.FAILED, {"success": True}, ("failed", None)),
+        (ToolExecutionStatus.RUNNING, {}, ("running", None)),
+    ],
+)
+def test_tool_status_degrades_from_execution(
+    execution_status, output, expected
+):
+    """缺少终态事件时，按 ToolExecution + output.success 降级判断。"""
+
+    execution = _fake_execution(execution_status, output)
+    assert trace_service._tool_status(execution, None) == expected
+    # 完全没有执行记录也没有终态事件：只能视为执行中。
+    assert trace_service._tool_status(None, None) == ("running", None)
+
+
+def test_tool_status_prefers_terminal_event():
+    """RunEvent 终态事件优先，忽略与之冲突的 ToolExecution 状态。"""
+
+    execution = _fake_execution(
+        ToolExecutionStatus.SUCCEEDED, {"success": False}
+    )
+
+    completed = _fake_tool_end_event(RunEventType.TOOL_COMPLETED, True)
+    assert trace_service._tool_status(execution, completed) == (
+        "succeeded",
+        True,
+    )
+
+    unknown = _fake_tool_end_event(RunEventType.TOOL_COMPLETED, None)
+    assert trace_service._tool_status(execution, unknown) == (
+        "unknown_result",
+        None,
+    )
+
+    failed = _fake_tool_end_event(RunEventType.TOOL_FAILED, None)
+    assert trace_service._tool_status(execution, failed) == ("failed", None)
+
+
+def _fake_approval(**overrides) -> Approval:
+    """构造未落库的审批单，用于审批自由文本脱敏的单元测试。"""
+
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    values = {
+        "id": uuid.uuid4(),
+        "tenant_id": uuid.uuid4(),
+        "run_id": uuid.uuid4(),
+        "attempt": 1,
+        "tool_call_id": "tc-approval",
+        "tool_name": "create_refund_tool",
+        "business_type": None,
+        "business_id": None,
+        "status": ApprovalStatus.PENDING,
+        "approval_type": "tool_call",
+        "title": "高风险工具待审批：create_refund_tool",
+        "description": None,
+        "payload_snapshot": {
+            "tool_name": "create_refund_tool",
+            "arguments": {"order_id": "order-1", "amount": 99},
+            "business_snapshot": {"refund_id": "refund-1", "amount": 99},
+        },
+        "requested_by": uuid.uuid4(),
+        "decided_by": None,
+        "decision": None,
+        "rejection_reason": None,
+        "expires_at": now + timedelta(minutes=30),
+        "decided_at": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    values.update(overrides)
+    return Approval(**values)
+
+
+def test_approval_detail_sanitizes_free_text():
+    """审批标题/描述/拒绝原因中的个人信息被脱敏，状态与业务数据不变。"""
+
+    description = (
+        "申请人电话 13812345678，邮箱 user@example.com，"
+        "身份证 11010119900101123X，请尽快处理。"
+    )
+    rejection_reason = "资料不全，请联系 13900001111 补充。"
+    decided_at = _now()
+    approval = _fake_approval(
+        status=ApprovalStatus.REJECTED,
+        decision="rejected",
+        description=description,
+        rejection_reason=rejection_reason,
+        decided_at=decided_at,
+    )
+
+    detail = trace_service._approval_detail(approval)
+
+    assert "13812345678" not in detail.description
+    assert "user@example.com" not in detail.description
+    assert "11010119900101123X" not in detail.description
+    assert "13900001111" not in detail.rejection_reason
+    assert "***@***" in detail.description
+    assert detail.redacted_fields >= 3
+    # 审批状态、决定与原始快照都保持原样，只影响展示。
+    assert detail.status == ApprovalStatus.REJECTED
+    assert detail.decision == "rejected"
+    assert detail.decided_at == decided_at
+    assert approval.description == description
+    assert approval.rejection_reason == rejection_reason
+
+
+def test_approval_detail_truncates_long_free_text():
+    """超长审批文本被截断并标记，不把完整业务文本透传给前端。"""
+
+    long_description = "退款原因说明" * 500
+    approval = _fake_approval(
+        description=long_description,
+        title="高风险工具待审批：" + "很长的标题" * 100,
+    )
+
+    detail = trace_service._approval_detail(approval)
+
+    assert detail.truncated is True
+    assert len(detail.description) <= 161
+    assert detail.description.endswith("…")
+    assert long_description not in detail.description
+    assert len(detail.title) <= 121
+
+
+def test_approval_detail_keeps_normal_text():
+    """普通审批文本正常展示，不被误判为敏感或截断。"""
+
+    approval = _fake_approval(
+        description="工具 create_refund_tool 请求执行，参数快照已记录。",
+    )
+
+    detail = trace_service._approval_detail(approval)
+
+    assert detail.title == "高风险工具待审批：create_refund_tool"
+    assert detail.description == (
+        "工具 create_refund_tool 请求执行，参数快照已记录。"
+    )
+    assert detail.rejection_reason is None
+    assert detail.redacted_fields == 0
+    assert detail.hidden_fields == 0
+    assert detail.truncated is False
+    assert detail.payload_summary["tool_name"] == "create_refund_tool"
+    assert detail.payload_summary["arguments"]["order_id"] == "order-1"
+
+
+def _now():
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC)
 
 
 async def test_model_call_tokens_unavailable_and_duplicate_dedup(

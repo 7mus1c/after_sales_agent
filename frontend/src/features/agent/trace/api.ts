@@ -108,6 +108,7 @@ export interface ToolCallDetail {
   input_summary: unknown
   output_summary: unknown
   redacted_fields: number
+  hidden_fields: number
   truncated: boolean
   error_type: string | null
   error: string | null
@@ -168,6 +169,7 @@ export interface RunApprovalDetail {
   decided_at: string | null
   payload_summary: unknown
   redacted_fields: number
+  hidden_fields: number
   truncated: boolean
 }
 
