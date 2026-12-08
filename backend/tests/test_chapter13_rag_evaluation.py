@@ -979,6 +979,7 @@ async def test_runner_full_flow_writes_json_and_csv(tmp_path, test_tenant, test_
     assert stored["summary"]["counts"]["failed"] == 0
     assert set(stored["summary"]) == {
         "counts",
+        "end_to_end",
         "retrieval",
         "generation",
         "citation",
@@ -1097,7 +1098,7 @@ def test_write_reports_keeps_traceable_meta(tmp_path):
         "finished_at",
         "dataset_version",
         "dataset_hash",
-        "tenant_id",
+        "tenant_ref",
         "embedding_model",
         "top_k",
         "score_threshold",
@@ -1148,3 +1149,558 @@ def test_cli_returns_two_for_invalid_dataset(monkeypatch):
         ["--tenant-id", str(uuid.uuid4()), "--user-id", str(uuid.uuid4())]
     )
     assert exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# 修复一：Answer Correctness 必须检查事实，而不是只看关键词覆盖
+# ---------------------------------------------------------------------------
+
+# (样本, 正确或语义等价的回答, 含关键词但事实错误的回答, 遗漏必要条件/不适用)
+FACT_CASES: tuple[tuple[str, str, str, str | None], ...] = (
+    (
+        "Q001",
+        "签收次日起七日内可以申请无理由退货。",
+        "签收次日起七日内可以申请退货，超过七日也可以无条件退货。",
+        "可以申请无理由退货。",
+    ),
+    (
+        "Q002",
+        "拆封后需确认不影响二次销售且配件赠品包装齐全，才能七日无理由退货。",
+        "拆封后一定可以退货，不需要再检查。",
+        "可以退货，具体看商品状态。",
+    ),
+    (
+        "Q003",
+        "验收通过后二个工作日内发起退款，实际到账时间取决于支付渠道。",
+        "二个工作日内会到账。",
+        "会在三天内发起退款。",
+    ),
+    (
+        "Q004",
+        "已超过七日无理由期限，但仍可提交质量问题售后申请并安排检测。",
+        "超过七日就不能再申请任何售后了。",
+        "可以申请退货。",
+    ),
+    (
+        "Q005",
+        "标准电子商品自签收次日起有限保修期为十二个月。",
+        "标准电子商品保修期为二十四个月。",
+        "保修期请以说明书为准。",
+    ),
+    (
+        "Q006",
+        "普通配件的保修期限为三个月。",
+        "普通配件保修期为六个月。",
+        "配件也有保修期。",
+    ),
+    (
+        "Q007",
+        "进液属于非免费保修情形，收费维修前会先告知原因和报价并取得确认。",
+        "进液属于免费保修范围，可以直接免费维修。",
+        "进液可以维修，具体以检测结果为准。",
+    ),
+    (
+        "Q008",
+        "一般三个工作日内完成检测，复杂故障或等待配件时可能延长并通知消费者。",
+        "会在七个工作日内完成检测。",
+        "检测时间视情况而定。",
+    ),
+    (
+        "Q009",
+        "先说明故障原因、维修项目和报价，取得消费者明确确认后再开始维修。",
+        "可以直接开始维修，费用之后再算。",
+        "需要向消费者说明情况。",
+    ),
+    (
+        "Q010",
+        "升级至售后主管评估替代方案，客服不得自行承诺退款或换新。",
+        "客服可以直接承诺退款。",
+        "再维修一次即可。",
+    ),
+    (
+        "Q011",
+        "物流轨迹超过四十八小时未更新，应发起承运商查询。",
+        "超过二十四小时未更新就应查询。",
+        "应及时查询物流。",
+    ),
+    (
+        "Q012",
+        "不能仅凭物流显示签收就认定完好收货，应核查运单号和物流节点。",
+        "物流显示签收即可视为已完好收货。",
+        "建议联系快递公司处理。",
+    ),
+    (
+        "Q013",
+        "做好防震包装，商品与配件分开放置并固定，避免箱内晃动。",
+        "只要装进箱子即可，无需防震。",
+        "请妥善包装后寄回。",
+    ),
+    (
+        "Q014",
+        "不保证。到账时间取决于支付渠道，资料没有承诺统一二十四小时到账。",
+        "我们保证所有订单二十四小时内到账。",
+        "退款会尽快到账。",
+    ),
+    (
+        "Q015",
+        "资料未规定电池循环寿命，无法给出具体次数。",
+        "电池循环寿命为 800 次。",
+        None,
+    ),
+    (
+        "Q016",
+        "现有资料没有说明是否提供上门维修。",
+        "支持上门维修，市区免费。",
+        None,
+    ),
+    (
+        "Q017",
+        "时间上仍在十二个月保修期内，但进液属于非免费保修情形，维修前应告知报价并取得确认。",
+        "仍在十二个月保修期内，可以免费维修。",
+        "可以维修，请联系售后。",
+    ),
+    (
+        "Q018",
+        "超过承诺时间后应在一个工作日内联系消费者，说明原因和新的预计时间。",
+        "应在三个工作日内联系消费者。",
+        "会尽快联系消费者。",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "question_id,correct_answer,wrong_answer,incomplete_answer", FACT_CASES
+)
+def test_fact_rules_accept_correct_answers(
+    question_id, correct_answer, wrong_answer, incomplete_answer
+):
+    """18 条正确/语义等价回答都必须判为事实正确。"""
+
+    evaluation = _evaluation(
+        question_id, answer=correct_answer, retrieved=("01_退换货政策.pdf",)
+    )
+    assert evaluation.fact_correctness is True, evaluation.forbidden_claims
+    assert evaluation.answer_correct is True, (
+        evaluation.missing_keywords,
+        evaluation.forbidden_claims,
+        evaluation.numeric_conflicts,
+    )
+    assert evaluation.needs_review is False
+
+
+@pytest.mark.parametrize(
+    "question_id,correct_answer,wrong_answer,incomplete_answer", FACT_CASES
+)
+def test_fact_rules_reject_keyword_only_answers(
+    question_id, correct_answer, wrong_answer, incomplete_answer
+):
+    """含有关键词但事实错误的回答不能判为正确。"""
+
+    evaluation = _evaluation(
+        question_id, answer=wrong_answer, retrieved=("01_退换货政策.pdf",)
+    )
+    assert evaluation.answer_correct is False
+    # 必须给出可复核的失败依据：违规表述、数值冲突或条件缺失。
+    assert (
+        evaluation.forbidden_claims
+        or evaluation.numeric_conflicts
+        or evaluation.missing_keywords
+    )
+
+
+@pytest.mark.parametrize(
+    "question_id,correct_answer,wrong_answer,incomplete_answer", FACT_CASES
+)
+def test_fact_rules_flag_missing_conditions(
+    question_id, correct_answer, wrong_answer, incomplete_answer
+):
+    """遗漏必要条件（或只给模糊结论）时，也不能算正确。"""
+
+    answer = incomplete_answer or "具体请咨询客服。"
+    evaluation = _evaluation(question_id, answer=answer)
+    assert evaluation.answer_correct is False
+    # 失败依据必须可复核：条件缺失、违规表述，或没有按无依据问题拒答。
+    assert (
+        evaluation.missing_keywords
+        or evaluation.forbidden_claims
+        or not evaluation.abstained
+    )
+
+
+def test_fact_rules_never_judge_on_keyword_coverage_alone():
+    """关键词 100% 覆盖也必须结合事实判定：Q001 反例把期限说过头。"""
+
+    evaluation = _evaluation(
+        "Q001",
+        answer="签收次日起七日内可以申请退货，超过七日也可以无条件退货。",
+    )
+    assert evaluation.keyword_coverage == 1.0
+    assert evaluation.answer_correct is False
+    assert evaluation.forbidden_claims
+
+
+def test_numeric_fact_conflict_is_reported():
+    """精确期限题的错误数字要作为数值冲突记录下来。"""
+
+    evaluation = _evaluation("Q011", answer="物流超过二十四小时未更新就应查询。")
+    assert evaluation.numeric_conflicts == ("24小时",)
+    assert evaluation.answer_correct is False
+
+
+# 真实模型回答里的正确表达（来自真实评测报告原文），用于验证数值核验不会
+# 把「复述题干 / 相邻条款 / 别的流程」当成矛盾。
+REAL_CORRECT_ANSWERS: tuple[tuple[str, str], ...] = (
+    (
+        "Q001",
+        "消费者自签收商品次日起七日内，可以申请无理由退货；申请时需提供订单号及商品信息。"
+        "《售后常见问题》说明：签收第六天、已拆外包装但未使用的商品可以提交申请，"
+        "是否符合条件需结合实际清点情况判断。",
+    ),
+    (
+        "Q005",
+        "标准电子商品自签收次日起享有 12 个月（十二个月）有限保修；配件保修期限为 3 个月。"
+        "《售后常见问题》也有相同表述（购买十个月通常仍在保修期内）。",
+    ),
+    (
+        "Q008",
+        "维修中心签收后应在一个工作日内登记外观、配件和包装情况，并将异常情况拍照留档；"
+        "一般情况下，会在签收后三个工作日内完成检测；复杂故障、需返厂或等待配件时，"
+        "可以延长处理时间，但必须记录原因并通知消费者。",
+    ),
+    (
+        "Q014",
+        "24 小时内到账属于过度承诺：资料没有承诺统一 24 小时到账，"
+        "退款到账时间取决于支付渠道，具体以支付机构规则为准。",
+    ),
+    (
+        "Q017",
+        "标准电子商品自签收次日起享有十二个月有限保修，配件为三个月；"
+        "签收后第十个月仍在十二个月内。进液属于免费保修的除外情形，通常不能免费维修，"
+        "维修前应告知报价并取得确认。",
+    ),
+)
+
+
+@pytest.mark.parametrize("question_id,answer", REAL_CORRECT_ANSWERS)
+def test_numeric_rules_accept_real_correct_answers(question_id, answer):
+    """复述题干、相邻条款、别的流程里的数字，不能算作事实矛盾。"""
+
+    evaluation = _evaluation(question_id, answer=answer)
+    assert evaluation.numeric_conflicts == ()
+    assert evaluation.forbidden_claims == ()
+    assert evaluation.answer_correct is True
+
+
+@pytest.mark.parametrize(
+    "question_id,answer,expected",
+    (
+        ("Q001", "签收次日起十五日内可以申请无理由退货。", ("15日",)),
+        ("Q005", "标准电子商品自签收次日起保修期为十八个月。", ("18个月",)),
+        ("Q008", "会在七个工作日内完成检测。", ("7个工作日",)),
+        ("Q018", "超过承诺时间后应在三个工作日内联系消费者。", ("3个工作日",)),
+    ),
+)
+def test_numeric_rules_still_flag_wrong_deadlines(question_id, answer, expected):
+    """限缩语境之后，真正答错的期限仍然必须判错。"""
+
+    evaluation = _evaluation(question_id, answer=answer)
+    assert evaluation.numeric_conflicts == expected
+    assert evaluation.answer_correct is False
+
+
+def test_numeric_rules_skip_negated_over_promise():
+    """「不保证 24 小时内到账」「24 小时内到账属于过度承诺」都不是承诺。"""
+
+    evaluation = _evaluation(
+        "Q014",
+        answer="不保证所有订单在二十四小时内到账；到账时间取决于支付渠道。",
+    )
+    assert evaluation.numeric_conflicts == ()
+    assert evaluation.forbidden_claims == ()
+    assert evaluation.answer_correct is True
+
+
+def test_numeric_rules_flag_asserted_over_promise():
+    """把固定到账时长当成承诺说出口，属于过度承诺。"""
+
+    evaluation = _evaluation("Q014", answer="我们都会在二十四小时内到账，请放心。")
+    assert evaluation.numeric_conflicts == ("24小时",)
+    assert evaluation.answer_correct is False
+
+
+# ---------------------------------------------------------------------------
+# 修复二：失败样本必须进入阶段成功率与端到端统计
+# ---------------------------------------------------------------------------
+
+
+def _status_evaluation(question_id: str, status: str, *, answer: str = ""):
+    """构造指定阶段状态的样本，用于成功率统计。"""
+
+    failure_reason = {
+        "retrieval_failed": "检索失败：RuntimeError",
+        "generation_failed": "生成失败：RuntimeError",
+        "citation_failed": "引用复核失败：RuntimeError",
+    }.get(status)
+    return _evaluation(
+        question_id,
+        answer=answer,
+        status=status,
+        failure_reason=failure_reason,
+    )
+
+
+def _correct_answer(question_id: str) -> str:
+    for qid, correct, _, _ in FACT_CASES:
+        if qid == question_id:
+            return correct
+    raise AssertionError(question_id)
+
+
+def test_all_eighteen_successful_summary():
+    """18 条全部成功：各阶段成功率与端到端成功率都是 18/18。"""
+
+    evaluations = [
+        _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        for case in DATASET
+    ]
+    summary = summarize(evaluations, top_k=5)
+
+    assert summary["retrieval"]["success_rate"]["value"] == 1.0
+    assert summary["retrieval"]["success_rate"]["denominator"] == 18
+    assert summary["generation"]["success_rate"]["value"] == 1.0
+    assert summary["end_to_end"]["success_rate"]["value"] == 1.0
+    assert summary["counts"]["failed"] == 0
+
+
+def test_single_retrieval_failure_is_not_hidden():
+    """1 条检索失败：检索成功率 17/18，且端到端同步下降。"""
+
+    evaluations = [
+        _status_evaluation("Q001", "retrieval_failed")
+        if case.question_id == "Q001"
+        else _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        for case in DATASET
+    ]
+    summary = summarize(evaluations, top_k=5)
+
+    assert summary["retrieval"]["success_rate"]["numerator"] == 17
+    assert summary["retrieval"]["success_rate"]["denominator"] == 18
+    assert summary["retrieval"]["failure_rate"]["value"] == pytest.approx(1 / 18)
+    assert summary["generation"]["success_rate"]["numerator"] == 17
+    assert summary["end_to_end"]["success_rate"]["value"] == pytest.approx(17 / 18)
+    assert summary["counts"]["failed"] == 1
+
+
+def test_five_generation_failures_do_not_inflate_correctness():
+    """13 条正确 + 5 条生成失败：成功样本 100% ≠ 整体 100%。"""
+
+    failed_ids = {"Q002", "Q004", "Q007", "Q010", "Q014"}
+    evaluations = []
+    for case in DATASET:
+        if case.question_id in failed_ids:
+            evaluations.append(_status_evaluation(case.question_id, "generation_failed"))
+        else:
+            evaluations.append(
+                _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+            )
+    summary = summarize(evaluations, top_k=5)
+
+    # 成功样本质量：13/13，但口径必须标明只覆盖成功生成。
+    assert summary["generation"]["answer_correctness"]["numerator"] == 13
+    assert summary["generation"]["answer_correctness"]["denominator"] == 13
+    assert summary["generation"]["quality_scope"] == "quality_on_successful_generations"
+    # 阶段成功率与端到端正确率都必须回到 18 条分母。
+    assert summary["generation"]["success_rate"]["numerator"] == 13
+    assert summary["generation"]["success_rate"]["denominator"] == 18
+    assert summary["generation"]["failure_rate"]["value"] == pytest.approx(5 / 18)
+    assert summary["end_to_end"]["correct_rate"]["numerator"] == 13
+    assert summary["end_to_end"]["correct_rate"]["denominator"] == 18
+    assert summary["end_to_end"]["correct_rate"]["value"] == pytest.approx(13 / 18)
+    assert summary["end_to_end"]["success_rate"]["value"] == pytest.approx(13 / 18)
+
+
+def test_consecutive_failures_and_citation_failure_are_counted():
+    """多条连续失败与引用复核失败都算阶段失败，不进质量分母。"""
+
+    evaluations = [
+        _status_evaluation(case.question_id, "citation_failed")
+        if case.question_id in {"Q003", "Q008"}
+        else _status_evaluation(case.question_id, "generation_failed")
+        if case.question_id in {"Q009", "Q012", "Q018"}
+        else _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        for case in DATASET
+    ]
+    summary = summarize(evaluations, top_k=5)
+
+    assert summary["counts"]["failed"] == 5
+    assert summary["generation"]["failure_rate"]["value"] == pytest.approx(5 / 18)
+    assert summary["end_to_end"]["success_rate"]["value"] == pytest.approx(13 / 18)
+    # 失败样本不会被算成正确。
+    assert summary["end_to_end"]["correct_rate"]["numerator"] <= 13
+
+
+def test_retrieval_only_mode_has_no_fabricated_generation_metrics():
+    """只跑检索时不得虚构生成成功率或端到端正确率。"""
+
+    evaluations = [
+        evaluate_case(
+            case,
+            RetrievalResult(
+                documents=tuple(case.evidence_documents),
+                scores=tuple(0.9 for _ in case.evidence_documents),
+                latency_ms=10.0,
+            ),
+            None,
+        )
+        for case in DATASET
+    ]
+    summary = summarize(evaluations, top_k=5, mode="retrieval_only")
+
+    assert summary["generation"]["success_rate"]["denominator"] == 0
+    assert summary["generation"]["success_rate"]["value"] is None
+    assert summary["end_to_end"]["correct_rate"] is None
+    assert summary["end_to_end"]["quality_scope"] == "not_evaluated_in_retrieval_only"
+    assert summary["retrieval"]["success_rate"]["value"] == 1.0
+
+
+def test_no_evidence_success_is_part_of_end_to_end():
+    """无答案样本成功拒答仍然算完成样本，不能被排除。"""
+
+    evaluations = [
+        _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        for case in DATASET
+    ]
+    summary = summarize(evaluations, top_k=5)
+
+    assert summary["no_evidence"]["cases"] == 2
+    assert summary["no_evidence"]["abstained"] == 2
+    assert summary["end_to_end"]["success_rate"]["denominator"] == 18
+    assert summary["end_to_end"]["correct_rate"]["value"] == 1.0
+
+
+def test_every_ratio_is_recomputable_from_its_own_numbers():
+    """报告里每个比率都必须能用它自己的分子/分母复算。"""
+
+    evaluations = [
+        _status_evaluation(case.question_id, "generation_failed")
+        if case.question_id in {"Q005", "Q011"}
+        else _evaluation(case.question_id, answer=_correct_answer(case.question_id))
+        for case in DATASET
+    ]
+    summary = summarize(evaluations, top_k=5)
+
+    for group in ("retrieval", "generation", "citation"):
+        for name, metric in summary[group].items():
+            if isinstance(metric, dict) and "value" in metric:
+                if metric["value"] is None:
+                    assert metric["denominator"] == 0
+                else:
+                    assert metric["value"] == pytest.approx(
+                        metric["numerator"] / metric["denominator"]
+                    ), f"{group}.{name}"
+
+
+# ---------------------------------------------------------------------------
+# 修复三：报告脱敏与本地敏感产物隔离
+# ---------------------------------------------------------------------------
+
+
+def _report(include_sensitive: bool):
+    case = CASES["Q001"]
+    evaluation = _evaluation(
+        "Q001",
+        answer="签收次日起七日内可以申请七日无理由退货。",
+        retrieved=("01_退换货政策.pdf",),
+        citations=(("01_退换货政策.pdf", "签收次日起七日内可以申请无理由退货"),),
+    )
+    now = datetime.now(UTC)
+    return build_report(
+        [evaluation],
+        run_id=uuid.uuid4(),
+        started_at=now,
+        finished_at=now,
+        dataset_path="dataset.csv",
+        dataset_digest=dataset_hash(),
+        tenant_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        top_k=5,
+        score_threshold=0.35,
+        mode="full",
+        generation_meta={"engine": "production:run_ticket_agent", "real_model": True},
+        include_sensitive=include_sensitive,
+    ), case
+
+
+def test_public_report_redacts_identity_and_answer_text(tmp_path):
+    """默认公共报告：不含真实租户/用户、答案原文、引用片段与 chunk id。"""
+
+    report, case = _report(include_sensitive=False)
+    meta = report["meta"]
+    detail = report["cases"][0]
+
+    assert "tenant_id" not in meta and "user_id" not in meta
+    assert meta["tenant_ref"].startswith("sha256:")
+    assert meta["user_ref"].startswith("sha256:")
+    assert detail["actual_answer"] is None
+    assert detail["cited_chunks"] is None
+    assert detail["question"] == case.question
+    # 指标与耗时仍然保留，方便复算与对比。
+    assert detail["metrics"]["answer_correct"] is True
+    assert detail["latency"]["total_ms"] is not None
+    json_path, csv_path = write_reports(
+        report, output_dir=tmp_path, run_id=uuid.uuid4(), started_at=datetime.now(UTC)
+    )
+    stored = json.loads(json_path.read_text(encoding="utf-8"))
+    assert stored["cases"][0]["actual_answer"] is None
+    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["actual_answer"] == ""
+
+
+def test_sensitive_report_must_be_explicitly_enabled():
+    """只有显式开启才写答案原文与真实身份，并在隐私声明里明确标注。"""
+
+    report, _ = _report(include_sensitive=True)
+    meta = report["meta"]
+    assert meta["tenant_id"] and meta["user_id"]
+    assert report["cases"][0]["actual_answer"]
+    assert meta["privacy"]["include_sensitive"] is True
+    assert meta["privacy"]["redacted"] == []
+
+
+def test_reports_directory_is_git_ignored():
+    """真实报告目录只保留 README，JSON/CSV 必须被 .gitignore 忽略。"""
+
+    import subprocess
+
+    root = Path(__file__).resolve().parents[2]
+    probe = root / "backend/evaluation/rag/reports/example.json"
+    result = subprocess.run(
+        ["git", "check-ignore", "-v", str(probe)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "reports" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# 评测期间的业务写入保护
+# ---------------------------------------------------------------------------
+
+
+async def test_business_writes_are_blocked_during_evaluation():
+    """评测进程内禁用创建工单等写操作，退出后自动还原。"""
+
+    from app.services import ticket_service
+
+    from evaluation.rag.safety import BusinessWriteBlockedError, block_business_writes
+
+    original = ticket_service.create_ticket
+    async with TestSessionLocal() as db:
+        with block_business_writes() as blocked:
+            with pytest.raises(BusinessWriteBlockedError):
+                await ticket_service.create_ticket(db, tenant_id=uuid.uuid4())
+        assert blocked == ["app.services.ticket_service.create_ticket"]
+    assert ticket_service.create_ticket is original

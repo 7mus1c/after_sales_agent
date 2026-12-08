@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import sys
 from datetime import datetime
@@ -52,8 +53,12 @@ def _joined(values: Sequence[str]) -> str:
     return ";".join(values)
 
 
-def case_detail(evaluation: CaseEvaluation) -> dict:
-    """单条样本的完整明细（JSON 结构）。"""
+def case_detail(evaluation: CaseEvaluation, *, include_sensitive: bool = False) -> dict:
+    """单条样本的明细。
+
+    ``include_sensitive=False``（默认）是安全口径：不写模型答案原文、
+    不写引用片段与内部 chunk id，只保留可复算的指标、文档标题与耗时。
+    """
 
     case = evaluation.case
     retrieval = evaluation.retrieval
@@ -70,7 +75,10 @@ def case_detail(evaluation: CaseEvaluation) -> dict:
         "expected_behavior": case.expected_behavior,
         "question": case.question,
         "expected_answer": case.expected_answer,
-        "actual_answer": generation.answer if generation else None,
+        # 答案原文默认不落公开报告，内部排查时用 --include-sensitive 显式开启。
+        "actual_answer": (generation.answer if generation else None)
+        if include_sensitive
+        else None,
         "expected_documents": list(case.evidence_documents),
         "evidence_keywords": list(case.evidence_keywords),
         "retrieved_documents": list(retrieval.documents) if retrieval else [],
@@ -78,12 +86,13 @@ def case_detail(evaluation: CaseEvaluation) -> dict:
         if retrieval
         else [],
         "cited_documents": list(evaluation.citation_documents),
-        "cited_chunks": [citation.chunk_id for citation in evaluation.citations],
-        "invalid_citations": [
-            citation.chunk_id
-            for citation in evaluation.citations
-            if not citation.valid
-        ],
+        "citation_count": len(evaluation.citations),
+        "invalid_citation_count": sum(
+            1 for citation in evaluation.citations if not citation.valid
+        ),
+        "cited_chunks": [citation.chunk_id for citation in evaluation.citations]
+        if include_sensitive
+        else None,
         "metrics": {
             "relevant_rank": evaluation.relevant_rank,
             "keyword_coverage": round(evaluation.keyword_coverage, 4),
@@ -94,7 +103,10 @@ def case_detail(evaluation: CaseEvaluation) -> dict:
             "citation_document_accuracy": (
                 round(citation_accuracy, 4) if citation_accuracy is not None else None
             ),
+            "fact_correctness": evaluation.fact_correctness,
+            "numeric_conflicts": list(evaluation.numeric_conflicts),
             "answer_correct": evaluation.answer_correct,
+            "needs_review": evaluation.needs_review,
         },
         "latency": {
             "retrieval_ms": round(retrieval.latency_ms, 2) if retrieval else None,
@@ -140,10 +152,15 @@ def build_report(
     generation_meta: dict,
     judge_meta: dict | None = None,
     git_commit: str | None = None,
+    include_sensitive: bool = False,
 ) -> dict:
-    """组装完整报告：元信息 + 四组指标 + 逐样本明细。"""
+    """组装完整报告：元信息 + 各阶段指标 + 逐样本明细。
 
-    cases = [case_detail(item) for item in evaluations]
+    默认走安全口径：对外报告用不可逆引用代替 tenant_id / user_id，
+    不含答案原文与引用片段。
+    """
+
+    cases = [case_detail(item, include_sensitive=include_sensitive) for item in evaluations]
     return {
         "meta": {
             "evaluation_run_id": str(run_id),
@@ -152,8 +169,15 @@ def build_report(
             "dataset_path": dataset_path,
             "dataset_version": f"rag-baseline-v1:{dataset_digest[:16]}",
             "dataset_hash": dataset_digest,
-            "tenant_id": str(tenant_id),
-            "user_id": str(user_id),
+            # 默认不暴露真实身份，只保留可对照的不可逆引用。
+            **(
+                {"tenant_id": str(tenant_id), "user_id": str(user_id)}
+                if include_sensitive
+                else {
+                    "tenant_ref": _identity_ref(tenant_id),
+                    "user_ref": _identity_ref(user_id),
+                }
+            ),
             "top_k": top_k,
             "score_threshold": score_threshold,
             "embedding_model": _embedding_model(),
@@ -162,10 +186,32 @@ def build_report(
             "generation": generation_meta,
             "judge": judge_meta,
             "git_commit": git_commit,
+            "privacy": {
+                "include_sensitive": include_sensitive,
+                "redacted": [] if include_sensitive else [
+                    "tenant_id",
+                    "user_id",
+                    "actual_answer",
+                    "cited_chunks",
+                    "citation_excerpt",
+                ],
+                "note": (
+                    "本地敏感产物，禁止提交到 Git，禁止对外分享"
+                    if include_sensitive
+                    else "安全口径报告：不含租户身份、答案原文与引用片段"
+                ),
+            },
         },
-        "summary": summarize(evaluations, top_k=top_k),
+        "summary": summarize(evaluations, top_k=top_k, mode=mode),
         "cases": cases,
     }
+
+
+def _identity_ref(value: UUID) -> str:
+    """把租户/用户 ID 变成不可逆短引用，仍可用于对照同一次评测。"""
+
+    digest = hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+    return f"sha256:{digest[:12]}"
 
 
 def _embedding_model() -> str:
@@ -256,11 +302,16 @@ def print_summary(report: dict, json_path: Path, csv_path: Path) -> None:
 
     summary = report["summary"]
     counts = summary["counts"]
+    end_to_end = summary["end_to_end"]
     lines = [
-        f"样本 {counts['cases']} 条：成功 {counts['succeeded']}，失败 {counts['failed']}",
-        f"检索 recall@5={_fmt(summary['retrieval']['recall@5'])} "
+        f"样本 {counts['cases']} 条：完成 {counts['succeeded']}，失败 {counts['failed']}",
+        f"端到端 success={_fmt(end_to_end['success_rate'])} "
+        f"correct={_fmt(end_to_end['correct_rate'])}",
+        f"检索 success={_fmt(summary['retrieval']['success_rate'])} "
+        f"recall@5={_fmt(summary['retrieval']['recall@5'])} "
         f"mrr={_fmt(summary['retrieval']['mrr'])}",
-        f"生成 answer_correctness={_fmt(summary['generation']['answer_correctness'])} "
+        f"生成 success={_fmt(summary['generation']['success_rate'])} "
+        f"answer_correctness(成功样本)={_fmt(summary['generation']['answer_correctness'])} "
         f"abstention={_fmt(summary['generation']['abstention_accuracy'])}",
         f"引用 accuracy={_fmt(summary['citation']['citation_document_accuracy'])} "
         f"invalid={_fmt(summary['citation']['invalid_citation_rate'])}",

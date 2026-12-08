@@ -42,6 +42,7 @@ from evaluation.rag.metrics import (
     evaluate_case,
 )
 from evaluation.rag.report import DEFAULT_OUTPUT_DIR, build_report, print_summary, write_reports
+from evaluation.rag.safety import block_business_writes
 
 # 失败原因只保留一段可读文本，避免把整段堆栈塞进报告。
 MAX_FAILURE_REASON = 500
@@ -230,8 +231,13 @@ async def run_evaluation(
     session_factory=AsyncSessionLocal,
     provider=None,
     run_id: UUID | None = None,
+    include_sensitive: bool = False,
 ) -> dict:
-    """跑完整评测并落盘报告，返回报告字典。"""
+    """跑完整评测并落盘报告，返回报告字典。
+
+    生成阶段会临时禁用业务写工具（工单 / 退款 / 换货 / 投诉），
+    保证评测不会在业务库里留下真实单据。
+    """
 
     cases = load_dataset(dataset_path)
     evaluation_run_id = run_id or uuid4()
@@ -250,24 +256,26 @@ async def run_evaluation(
         )
 
     evaluations: list[CaseEvaluation] = []
+    blocked_writes: list[str] = []
     async with session_factory() as db:  # type: AsyncSession
         # 权限不足时直接抛 KnowledgePermissionError，评测一条都不跑。
         await knowledge_retrieval_service.ensure_read_permission(
             db, tenant_id=tenant_id, user_id=user_id
         )
-        for case in cases:
-            evaluations.append(
-                await evaluate_case_live(
-                    db,
-                    case,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    top_k=effective_top_k,
-                    score_threshold=threshold,
-                    provider=provider,
-                    generator=generator,
+        with block_business_writes() as blocked_writes:
+            for case in cases:
+                evaluations.append(
+                    await evaluate_case_live(
+                        db,
+                        case,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        top_k=effective_top_k,
+                        score_threshold=threshold,
+                        provider=provider,
+                        generator=generator,
+                    )
                 )
-            )
 
     finished_at = datetime.now(UTC)
     generation_meta = (
@@ -286,6 +294,9 @@ async def run_evaluation(
             "reason": "retrieval_only",
         }
     )
+    # 写保护是评测可信度的一部分：拦截过几次必须看得见。
+    generation_meta["business_writes_blocked"] = len(blocked_writes)
+    generation_meta["blocked_write_targets"] = sorted(set(blocked_writes))
 
     report = build_report(
         evaluations,
@@ -301,6 +312,7 @@ async def run_evaluation(
         mode="retrieval_only" if retrieval_only else "full",
         generation_meta=generation_meta,
         git_commit=_git_commit(),
+        include_sensitive=include_sensitive,
     )
     json_path, csv_path = write_reports(
         report,
@@ -329,6 +341,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--output-dir", default=str(DEFAULT_OUTPUT_DIR), help="报告输出目录"
     )
+    parser.add_argument(
+        "--include-sensitive",
+        action="store_true",
+        help="本地敏感产物：报告里保留答案原文与真实租户/用户 ID（禁止提交 Git）",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -341,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
                 score_threshold=args.score_threshold,
                 retrieval_only=args.retrieval_only,
                 output_dir=args.output_dir,
+                include_sensitive=args.include_sensitive,
             )
         )
     except DatasetError as error:

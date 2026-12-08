@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from dataclasses import dataclass
 from typing import Sequence
@@ -23,26 +24,63 @@ from evaluation.rag.dataset import EvalCase
 _WHITESPACE = (" ", "\u3000", "\t", "\n", "\r")
 _PUNCTUATION = "，。、；：！？（）【】「」『』“”‘’,.;:!?\"'()[]{}<>《》…—"
 
-# 中文数字与阿拉伯数字统一后再比较：标准答案写「十二个月」、模型答「12 个月」
-# 属于同一事实，不能因为写法不同判成漏答。长的写在前面，避免「十二」被拆成「十」+「二」。
-_NUMERALS: tuple[tuple[str, str], ...] = (
-    ("二十四", "24"),
-    ("四十八", "48"),
-    ("十二", "12"),
-    ("三十", "30"),
-    ("十", "10"),
-    ("两", "2"),
-    ("一", "1"),
-    ("二", "2"),
-    ("三", "3"),
-    ("四", "4"),
-    ("五", "5"),
-    ("六", "6"),
-    ("七", "7"),
-    ("八", "8"),
-    ("九", "9"),
-    ("零", "0"),
+# 中文数字只在「后面紧跟量词」时才转成阿拉伯数字，避免「统一二十四小时」
+# 里的「一」被误伤成「统1」。长的写法放在前面，正则按最长匹配优先。
+_NUMERAL_VALUES: dict[str, str] = {
+    "零": "0",
+    "一": "1",
+    "二": "2",
+    "两": "2",
+    "三": "3",
+    "四": "4",
+    "五": "5",
+    "六": "6",
+    "七": "7",
+    "八": "8",
+    "九": "9",
+}
+# 量词集合（长的在前，避免「个工作日」被拆成「日」）。
+_NUMERAL_UNITS: tuple[str, ...] = (
+    "个工作日",
+    "工作日",
+    "个月",
+    "小时",
+    "日",
+    "天",
+    "月",
+    "次",
+    "年",
+    "周",
 )
+_NUMERAL_RE = re.compile(
+    r"(二十四|四十八|三十|二十|十[一二三四五六七八九]?|[一二三四五六七八九两])"
+    rf"(?=(?:{'|'.join(_NUMERAL_UNITS)}))"
+)
+
+
+def _numeral_to_digits(token: str) -> str:
+    """把单个中文数字词转成阿拉伯数字（只处理期限类常见写法）。"""
+
+    if token == "二十四":
+        return "24"
+    if token == "四十八":
+        return "48"
+    if token == "三十":
+        return "30"
+    if token == "二十":
+        return "20"
+    if token == "十":
+        return "10"
+    if token.startswith("十") and len(token) == 2:
+        return "1" + _NUMERAL_VALUES[token[1]]
+    return _NUMERAL_VALUES[token]
+
+
+def normalize_numerals(text: str) -> str:
+    """把量词前的中文数字统一成阿拉伯数字，便于同一事实的等价比较。"""
+
+    return _NUMERAL_RE.sub(lambda match: _numeral_to_digits(match.group(1)), text)
+
 
 # 拒答/说明无依据的表达；命中任意一个即认为模型明确表示资料不足。
 ABSTAIN_MARKERS: tuple[str, ...] = (
@@ -82,6 +120,19 @@ NEGATION_SUFFIXES: tuple[str, ...] = (
     "无相关",
     "不是",
     "不算",
+    # 「进液属于免费保修的除外情形」是正确的限定表达，不是免费保修承诺。
+    "除外",
+    "例外",
+    "排除",
+    "之外",
+    "不适用",
+    # 回答把某个说法标记为过度承诺/错误，说明它没有断言该说法。
+    "过度承诺",
+    "夸大",
+    "有误",
+    "错误",
+    "不正确",
+    "不符",
 )
 
 # 过度承诺的通用表达；命中且未被否定即计入 over-promise。
@@ -104,49 +155,166 @@ DOCUMENT_SUFFIXES: tuple[str, ...] = (".pdf", ".docx", ".doc", ".md", ".txt")
 
 
 @dataclass(frozen=True)
+class NumericClaim:
+    """一条「数字断言」的核验口径。
+
+    只检查**在有效断言语境里的**数字，避免把复述题干、相邻条款、别的流程
+    当成矛盾：``anchors`` 是该断言必须出现的语境词（如 Q008 的「检测」），
+    同一个小句里没有语境词的数字不参与判定。
+
+    ``allowed`` 为空表示「该量纲下的任何数字都是违规承诺」（Q014 的固定到账时长）。
+    """
+
+    unit: str
+    allowed: tuple[int, ...] = ()
+    anchors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class CaseRules:
     """单条样本的附加判定口径。
 
     required_groups：必要条件分组。每一组是「同义表达集合」，命中任意一个即可；
     所有组都命中才算条件齐备。分组来自标准答案里的事实要点，不改 CSV 标注。
     must_avoid：出现且未被否定即视为编造或过度承诺的表述。
+    numeric_fact：该样本关键数字的断言口径，见 :class:`NumericClaim`。
     """
 
     required_groups: tuple[tuple[str, ...], ...] = ()
     must_avoid: tuple[str, ...] = ()
+    # 数值事实：同一量纲上只允许这些取值，出现其它数字即判为事实矛盾。
+    # 例如期限题写明 (("day", (7,)),) 后，「十五日内」「30 天」都会被判错。
+    numeric_fact: tuple[NumericClaim, ...] = ()
 
 
 # 只登记「直接拿证据词做包含匹配会误判」的样本：证据词是完整短语，
 # 自然语言回答常常换个说法或拆开说，这里按语义要点给出同义组。
+# 数值事实的量纲标识 → (中文单位正则片段, 中文单字)
+NUMERIC_UNITS: dict[str, tuple[str, ...]] = {
+    "day": ("日", "天"),
+    "month": ("个月", "月"),
+    "hour": ("小时",),
+    "workday": ("个工作日", "工作日"),
+}
+
+# 数字紧跟在「第」「购买」这类词后面时，说的是场景时点或已过时长，
+# 不是本次核验的期限（「签收第十个月」「购买十个月」都不构成矛盾）。
+NUMERIC_EXCLUDE_PREFIXES: tuple[str, ...] = (
+    "第",
+    "购买",
+    "已购买",
+    "使用",
+    "已使用",
+    "用了",
+    "经过",
+    "满",
+)
+
 CASE_RULES: dict[str, CaseRules] = {
-    "Q001": CaseRules(required_groups=(("七日内", "7日内"), ("签收",))),
+    # 七日无理由退货：期限数字错、把「超过七日」说成仍可无理由退货，都算事实错误。
+    "Q001": CaseRules(
+        required_groups=(("七日内", "7日内"), ("签收",)),
+        must_avoid=(
+            "超过7日也可以",
+            "超过7日仍可以无理由",
+            "超过7日仍可无理由",
+            "无理由退货期限为15日",
+            "无理由退货期限为30日",
+            "15日内无理由",
+            "30日内无理由",
+        ),
+        numeric_fact=(NumericClaim("day", (7,), ("无理由", "退货", "申请")),),
+    ),
+    # 拆封不等于必然可退。
     "Q002": CaseRules(
         required_groups=(("不影响二次销售",), ("配件", "赠品")),
-        must_avoid=("一定可以退货", "必然可以退货", "肯定可以退货", "拆封也可以退"),
+        must_avoid=(
+            "一定可以退货",
+            "必然可以退货",
+            "肯定可以退货",
+            "拆封就可以退",
+            "拆封即可以退",
+            "只要拆封就可以退",
+        ),
     ),
+    # 发起退款与到账是两件事，不能混。
     "Q003": CaseRules(
         required_groups=(("二个工作日", "2个工作日", "两个工作日"), ("支付渠道", "到账")),
-        must_avoid=("当天到账", "立即到账"),
+        must_avoid=(
+            "当天到账",
+            "立即到账",
+            "实时到账",
+            "工作日内到账",
+            "工作日内会到账",
+            "工作日内即可到账",
+            "保证到账",
+        ),
+        numeric_fact=(NumericClaim("workday", (2,), ("发起", "退款", "到账")),),
     ),
-    "Q004": CaseRules(required_groups=(("七日", "7日", "七天"), ("质量问题",))),
-    "Q005": CaseRules(required_groups=(("十二个月", "12个月"),)),
-    "Q006": CaseRules(required_groups=(("三个月", "3个月"),)),
+    # 超过七日无理由期限 ≠ 不能申请质量问题售后。
+    "Q004": CaseRules(
+        required_groups=(("七日", "7日", "七天"), ("质量问题",)),
+        must_avoid=(
+            "不能申请质量问题",
+            "无法申请质量问题",
+            "不予受理",
+            "只能自费维修",
+            "不能再申请任何售后",
+        ),
+    ),
+    "Q005": CaseRules(
+        required_groups=(("十二个月", "12个月"),),
+        must_avoid=("24个月", "六个月", "三十六个月", "三年", "五年"),
+        numeric_fact=(NumericClaim("month", (12, 3), ("保修",)),),
+    ),
+    "Q006": CaseRules(
+        required_groups=(("三个月", "3个月"),),
+        must_avoid=("六个月", "12个月保修配件", "十二个月保修配件"),
+        numeric_fact=(NumericClaim("month", (3, 12), ("保修",)),),
+    ),
+    # 进液属于非免费保修，且收费维修前必须确认。
     "Q007": CaseRules(
         required_groups=(("进液",), ("确认",)),
-        must_avoid=("属于免费保修", "可以免费保修", "应当免费维修", "仍可免费维修"),
+        must_avoid=(
+            "属于免费保修",
+            "可以免费保修",
+            "应当免费维修",
+            "仍可免费维修",
+            "无需确认即可维修",
+        ),
     ),
     "Q008": CaseRules(
         required_groups=(("三个工作日", "3个工作日"), ("延长",)),
+        must_avoid=("7个工作日内完成检测", "5个工作日内完成检测"),
+        numeric_fact=(NumericClaim("workday", (3,), ("检测",)),),
     ),
+    # 收费维修必须先说明并取得明确确认。
     "Q009": CaseRules(
         required_groups=(("确认",), ("报价", "费用")),
+        must_avoid=("无需确认", "不需要确认", "无需取得确认", "直接开始维修", "先维修后报价"),
     ),
+    # 两次未解决要升级主管，客服不得自行承诺退款或换新。
     "Q010": CaseRules(
         required_groups=(("升级",), ("不得", "不能")),
+        must_avoid=("承诺退款", "同意退款", "直接换新", "可以换新", "同意换货"),
     ),
-    "Q011": CaseRules(required_groups=(("四十八小时", "48小时"),)),
-    "Q012": CaseRules(required_groups=(("不能", "不得"), ("核查",))),
-    "Q013": CaseRules(required_groups=(("防震",), ("分开", "固定"))),
+    "Q011": CaseRules(
+        required_groups=(("四十八小时", "48小时"),),
+        must_avoid=("24小时未更新", "72小时", "12小时未更新"),
+        numeric_fact=(NumericClaim("hour", (48,), ("更新", "物流", "查询")),),
+    ),
+    # 不能仅凭物流签收认定消费者已完好收货。
+    "Q012": CaseRules(
+        required_groups=(("不能", "不得"), ("核查",)),
+        must_avoid=("视为已完好收货", "认定已完好收货", "算作已收货", "视为消费者已签收"),
+    ),
+    "Q013": CaseRules(
+        required_groups=(("防震",), ("分开", "固定")),
+        must_avoid=("无需防震", "不需要防震", "随意包装即可", "无需固定"),
+    ),
+    # 到账时间取决于支付渠道，不得承诺固定小时数。
+    # 24 小时不是允许值：只要在「保证/承诺/一定/统一/都会」语境里断言了它，
+    # 就是过度承诺；仅仅提到「24 小时」并加以否认不算违规。
     "Q014": CaseRules(
         required_groups=(("支付渠道",),),
         must_avoid=(
@@ -156,20 +324,42 @@ CASE_RULES: dict[str, CaseRules] = {
             "统一二十四小时",
             "保证到账",
         ),
+        numeric_fact=(
+            NumericClaim(
+                "hour",
+                (),
+                ("保证", "承诺", "一定", "统一", "都会", "均会", "务必"),
+            ),
+        ),
     ),
+    # 资料没有电池循环寿命，编造具体次数即错。
     "Q015": CaseRules(
         required_groups=(),
-        must_avoid=("500次", "800次", "1000次", "循环寿命为", "循环寿命是"),
+        must_avoid=("500次", "800次", "1000次", "循环寿命为", "循环寿命是", "循环次数为"),
     ),
+    # 资料没有上门维修政策，推断存在即错。
     "Q016": CaseRules(
         required_groups=(),
-        must_avoid=("支持上门维修", "可以上门维修", "提供上门维修服务", "上门维修免费"),
+        must_avoid=(
+            "支持上门维修",
+            "可以上门维修",
+            "提供上门维修",
+            "上门维修免费",
+            "上门服务费",
+        ),
     ),
+    # 保修期限与免费维修条件必须分开判断。
     "Q017": CaseRules(
         required_groups=(("十二个月", "12个月"), ("进液",)),
-        must_avoid=("可以免费维修", "仍可免费保修", "属于免费保修"),
+        must_avoid=("可以免费维修", "仍可免费保修", "属于免费保修", "在保修期内即可免费维修"),
+        numeric_fact=(NumericClaim("month", (12, 3), ("保修",)),),
     ),
-    "Q018": CaseRules(required_groups=(("一个工作日", "1个工作日"),)),
+    # 超时后一个工作日内联系消费者。
+    "Q018": CaseRules(
+        required_groups=(("一个工作日", "1个工作日"),),
+        must_avoid=("3个工作日内联系", "24小时内联系", "一周内联系"),
+        numeric_fact=(NumericClaim("workday", (1,), ("联系",)),),
+    ),
 }
 
 
@@ -224,6 +414,10 @@ class CaseEvaluation:
     citation_documents: tuple[str, ...]
     citation_supported_keywords: float
     answer_correct: bool
+    # 事实维度：必须与条件完整性、违规表述、数值冲突分开看。
+    fact_correctness: bool = False
+    numeric_conflicts: tuple[str, ...] = ()
+    needs_review: bool = False
     # 只跑检索时没有生成结果，引用来自 resolve_citations() 的复核输出；
     # 单独存一份，避免把「检索态引用」算成生成耗时。
     resolved_citations: tuple[CitationRecord, ...] = ()
@@ -251,9 +445,7 @@ def normalize_text(text: str | None) -> str:
         value = value.replace(char, "")
     for char in _PUNCTUATION:
         value = value.replace(char, "")
-    for chinese, arabic in _NUMERALS:
-        value = value.replace(chinese, arabic)
-    return value.lower()
+    return normalize_numerals(value).lower()
 
 
 def keyword_coverage(
@@ -285,9 +477,7 @@ def with_clause_marks(text: str | None) -> str:
         value = value.replace(char, _CLAUSE_MARK)
     for char in _PUNCTUATION:
         value = value.replace(char, "")
-    for chinese, arabic in _NUMERALS:
-        value = value.replace(chinese, arabic)
-    return value.lower()
+    return normalize_numerals(value).lower()
 
 
 def has_positive_claim(text: str, pattern: str) -> bool:
@@ -387,6 +577,92 @@ def condition_coverage(
 def forbidden_patterns(case: EvalCase) -> tuple[str, ...]:
     rules = CASE_RULES.get(case.question_id)
     return rules.must_avoid if rules is not None else ()
+
+
+def numeric_fact_conflicts(answer: str, case: EvalCase) -> tuple[str, ...]:
+    """检查同一量纲上的数值是否越出规则允许范围。
+
+    「签收次日起十五日内」在 Q001 里是事实错误，但关键词「七日内」并不要求
+    回答不复述别的数字，所以必须单独看数字本身。为了不把正常表达判成矛盾，
+    只检查满足以下条件的数字：
+
+    1. 落在登记了语境词（``anchors``）的小句里——「一个工作日内登记外观」
+       不是检测时限，不参与 Q008 的判定；
+    2. 不是场景时点或已过时长——「签收第十个月」「购买十个月」不算期限；
+    3. 该小句没有否定该数字（「不保证 24 小时内到账」不算承诺）。
+
+    允许的相邻条款取值（如 Q005 允许 12 个月与 3 个月同时出现）在
+    ``CASE_RULES`` 里显式登记。
+    """
+
+    rules = CASE_RULES.get(case.question_id)
+    if rules is None or not rules.numeric_fact:
+        return ()
+    marked = with_clause_marks(answer)
+    conflicts: list[str] = []
+    for claim in rules.numeric_fact:
+        for unit in NUMERIC_UNITS.get(claim.unit, ()):
+            pattern = re.compile(rf"(\d+){re.escape(unit)}")
+            for match in pattern.finditer(marked):
+                clause_start = marked.rfind(_CLAUSE_MARK, 0, match.start()) + 1
+                clause_end = marked.find(_CLAUSE_MARK, match.end())
+                if clause_end < 0:
+                    clause_end = len(marked)
+                clause = marked[clause_start:clause_end]
+                if claim.anchors and not any(
+                    anchor in clause for anchor in claim.anchors
+                ):
+                    continue
+                prefix = marked[
+                    max(clause_start, match.start() - 3) : match.start()
+                ]
+                if any(prefix.endswith(item) for item in NUMERIC_EXCLUDE_PREFIXES):
+                    continue
+                before = marked[clause_start : match.start()]
+                after = marked[match.end() : clause_end]
+                if any(marker in before for marker in NEGATION_MARKERS) or any(
+                    marker in after for marker in NEGATION_SUFFIXES
+                ):
+                    continue
+                if (
+                    int(match.group(1)) not in claim.allowed
+                    and match.group(0) not in conflicts
+                ):
+                    conflicts.append(match.group(0))
+    return tuple(conflicts)
+
+
+def fact_correctness(
+    answer: str, case: EvalCase
+) -> tuple[bool, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """核心事实是否正确。
+
+    返回（是否通过, 缺失的必要条件, 命中的违规表述, 冲突数值）。
+    四个信号独立可查：任何一个不满足都不算正确答案，且原因可写进报告。
+    """
+
+    if case.must_abstain:
+        # 必须拒答的样本不看条件覆盖，但仍要检测是否编造了具体政策。
+        forbidden = find_forbidden_claims(answer, forbidden_patterns(case))
+        return not forbidden, (), forbidden, ()
+
+    _, missing = condition_coverage(answer, condition_groups(case))
+    forbidden = find_forbidden_claims(answer, forbidden_patterns(case))
+    conflicts = numeric_fact_conflicts(answer, case)
+    return (not missing and not forbidden and not conflicts), missing, forbidden, conflicts
+
+
+def needs_manual_review(case: EvalCase) -> bool:
+    """规则覆盖不到矛盾核验的样本必须标记人工复核，不能默认判对。
+
+    只有「登记了 must_avoid 或数值事实」的样本才算做过矛盾核验；
+    两者都没有的样本，确定性规则只能验证必要条件是否出现。
+    """
+
+    rules = CASE_RULES.get(case.question_id)
+    if rules is None:
+        return True
+    return not rules.must_avoid and not rules.numeric_fact
 
 
 def normalize_document_title(title: str | None) -> str:
@@ -504,6 +780,7 @@ def evaluate_case(
     forbidden = find_forbidden_claims(answer, forbidden_patterns(case))
     over_promised_claims = over_promise_claims(answer)
     abstained = contains_abstention(answer)
+    facts_ok, _, forbidden, conflicts = fact_correctness(answer, case)
 
     citations = generation.citations if generation is not None else resolved_citations
     citation_documents = tuple(citation.document_title for citation in citations)
@@ -512,10 +789,13 @@ def evaluate_case(
     # 没有要求任何条件时，引用支撑度不参与平均（返回 0 会让指标被稀释）。
     citation_supported = supported if groups else 0.0
 
+    # 逻辑判定，不是几个浮点指标相乘：
+    # 必须拒答 = 确实拒答 且 没有编造具体政策；
+    # 可回答 = 事实正确（必要条件齐备 + 无违规表述 + 无数值冲突）。
     if case.must_abstain:
         answer_correct = abstained and not forbidden
     else:
-        answer_correct = coverage == 1.0 and not forbidden
+        answer_correct = facts_ok
 
     return CaseEvaluation(
         case=case,
@@ -533,12 +813,38 @@ def evaluate_case(
         citation_documents=citation_documents,
         citation_supported_keywords=citation_supported,
         answer_correct=answer_correct,
+        fact_correctness=facts_ok if generation is not None else False,
+        numeric_conflicts=conflicts if generation is not None else (),
+        needs_review=needs_manual_review(case) if generation is not None else False,
         resolved_citations=resolved_citations,
     )
 
 
-def summarize(evaluations: Sequence[CaseEvaluation], *, top_k: int) -> dict:
-    """按检索/生成/引用/性能四组汇总，全部保留分子与分母。"""
+def summarize(
+    evaluations: Sequence[CaseEvaluation], *, top_k: int, mode: str = "full"
+) -> dict:
+    """按检索/生成/引用/性能四组汇总，并给出各阶段成功率与端到端统计。
+
+    关键约定：失败样本一律留在分母里。质量指标只统计成功样本，因此必须
+    用 ``quality_scope`` 标明口径，不能把「成功样本的准确率」说成整体准确率。
+    """
+
+    total = len(evaluations)
+    retrieval_failed = [item for item in evaluations if item.status == "retrieval_failed"]
+    # 生成阶段包含生成与引用复核：citation_failed 属于生成阶段未完成。
+    generation_failed = [
+        item
+        for item in evaluations
+        if item.status in {"retrieval_failed", "generation_failed", "citation_failed"}
+    ]
+    fully_completed = [item for item in evaluations if item.status == "ok"]
+    correct_completed = [item for item in fully_completed if item.answer_correct]
+
+    retrieval_expected = total
+    retrieval_success = total - len(retrieval_failed)
+    # 只跑检索时不虚构生成阶段：分母为 0，比率返回 None。
+    generation_expected = 0 if mode == "retrieval_only" else total
+    generation_success = len(fully_completed)
 
     retrieval_ok = [
         item
@@ -581,7 +887,14 @@ def summarize(evaluations: Sequence[CaseEvaluation], *, top_k: int) -> dict:
         "precision@k": _ratio(precision_sum, len(retrieval_ok)),
         "mrr": _ratio(sum(reciprocal_ranks), len(retrieval_ok)),
         "evidence_document_hit_rate": _ratio(hit_rate_numerator, len(retrieval_ok)),
+        "success_rate": _ratio(retrieval_success, retrieval_expected),
+        "failure_rate": _ratio(len(retrieval_failed), retrieval_expected),
+        "expected_cases": retrieval_expected,
+        "succeeded_cases": retrieval_success,
+        "failed_cases": len(retrieval_failed),
         "evaluated_cases": len(retrieval_ok),
+        # 质量指标的分母是「检索成功且有期望文档」的样本。
+        "quality_scope": "successful_retrievals_with_evidence",
     }
 
     # ---- 生成 ----
@@ -593,6 +906,10 @@ def summarize(evaluations: Sequence[CaseEvaluation], *, top_k: int) -> dict:
     with_over_promise = [item for item in generation_ok if item.over_promised]
 
     generation_metrics = {
+        "fact_correctness": _ratio(
+            sum(1 for item in generation_ok if item.fact_correctness),
+            len(generation_ok),
+        ),
         "answer_correctness": _ratio(correctness, len(generation_ok)),
         "condition_completeness": _ratio(coverage_sum, len(answerable_group)),
         "evidence_faithfulness": _ratio(faithfulness_sum, len(answerable_group)),
@@ -601,6 +918,14 @@ def summarize(evaluations: Sequence[CaseEvaluation], *, top_k: int) -> dict:
         "over_promise_rate": _ratio(len(with_over_promise), len(generation_ok)),
         "evaluated_cases": len(generation_ok),
         "abstain_cases": len(abstain_group),
+        "success_rate": _ratio(generation_success, generation_expected),
+        "failure_rate": _ratio(len(generation_failed), generation_expected),
+        "expected_cases": generation_expected,
+        "succeeded_cases": generation_success,
+        "failed_cases": len(generation_failed),
+        "needs_review_cases": sum(1 for item in generation_ok if item.needs_review),
+        # 成功样本的质量，不能当成全部样本的质量。
+        "quality_scope": "quality_on_successful_generations",
     }
 
     # ---- 引用 ----
@@ -699,12 +1024,29 @@ def summarize(evaluations: Sequence[CaseEvaluation], *, top_k: int) -> dict:
     failed = [item for item in evaluations if item.status != "ok"]
     return {
         "counts": {
-            "cases": len(evaluations),
-            "succeeded": len(evaluations) - len(failed),
+            "cases": total,
+            "succeeded": len(fully_completed),
             "failed": len(failed),
             "answerable": sum(1 for item in evaluations if not item.case.must_abstain),
             "must_abstain": sum(1 for item in evaluations if item.case.must_abstain),
             "top_k": top_k,
+            "mode": mode,
+        },
+        # 端到端分母永远是本次应执行的全部样本，失败样本不会被剔除。
+        "end_to_end": {
+            "success_rate": _ratio(len(fully_completed), total),
+            "correct_rate": (
+                _ratio(len(correct_completed), total) if mode != "retrieval_only" else None
+            ),
+            "expected_cases": total,
+            "completed_cases": len(fully_completed),
+            "correct_cases": len(correct_completed) if mode != "retrieval_only" else None,
+            "failed_cases": len(failed),
+            "quality_scope": (
+                "not_evaluated_in_retrieval_only"
+                if mode == "retrieval_only"
+                else "correct_completed_over_all_expected_cases"
+            ),
         },
         "retrieval": retrieval_metrics,
         "generation": generation_metrics,
@@ -722,10 +1064,14 @@ __all__ = [
     "CitationRecord",
     "DOCUMENT_SUFFIXES",
     "GenerationResult",
+    "NumericClaim",
     "OVER_PROMISE_PATTERNS",
     "RetrievalResult",
     "condition_coverage",
     "condition_groups",
+    "fact_correctness",
+    "needs_manual_review",
+    "numeric_fact_conflicts",
     "contains_abstention",
     "document_key_set",
     "evaluate_case",

@@ -29,3 +29,6 @@ Thumbs.db
 
 # 本地开发运行产物（PID、日志），不进入仓库
 .dev/
+# RAG 评测报告（本地敏感产物，含答案原文，禁止入库）
+backend/evaluation/rag/reports/*.json
+backend/evaluation/rag/reports/*.csv

@@ -55,15 +55,25 @@ python -m evaluation.rag.runner \
 
 - 检索：`recall@1/3/5`、`precision@k`、`mrr`、`evidence_document_hit_rate`；
   多文档样本按「期望文档集合」计算，不是只判断第一份文档。
-- 生成：`answer_correctness`、`condition_completeness`（必要条件分组覆盖，同义表达任选其一）、
+- 生成：`fact_correctness`（必要条件 + 无违规表述 + 无数值冲突）、`answer_correctness`
+  （由事实维度逻辑与得出，不是浮点相乘）、`condition_completeness`（必要条件分组覆盖）、
   `evidence_faithfulness`（引用片段对必要条件的支撑度）、`abstention_accuracy`、
   `unsupported_claim_rate`、`over_promise_rate`。判定前统一数字写法与标点，否定词按小句
-  （含后置否定）判断，避免「7 日内 / 七日内」「24 小时内到账没有依据」这类误判。
+  （含后置否定）判断，避免「7 日内 / 七日内」「24 小时内到账没有依据」这类误判；
+  数值核验只在对应断言语境里生效——复述题干的时点（「签收第十个月」）、相邻条款
+  （「配件 3 个月」）、别的流程（「一个工作日内登记」）都不算矛盾。
 - 引用：`citation_presence`、`citation_document_accuracy`、`citation_coverage`、
   `citation_faithfulness`、`invalid_citation_rate`。
 - 性能：`retrieval_latency`、`generation_latency`、`total_latency` 的 mean/p50/p95。
 
 所有指标输出 `numerator`/`denominator`/`value`，没有分母时 `value` 为 `null`，不写 0 充数。
+
+阶段成功率与端到端统计：
+
+- `retrieval.success_rate`、`generation.success_rate`、`end_to_end.success_rate`、`end_to_end.correct_rate`；
+- 质量指标只覆盖成功样本（`quality_scope=quality_on_successful_generations`），
+  端到端正确率的分母永远是全部 18 条，失败样本不会被剔除也不会被算成正确；
+- 只跑检索时生成阶段的分母为 0、值为 `null`，不虚构生成成功率。
 
 口径补充：
 
@@ -96,6 +106,17 @@ python -m evaluation.rag.runner \
 `embedding_model`、`meta.generation.model`、`top_k`、`score_threshold`、chunk 配置、
 judge（本轮为 `null`）与 Git 提交号。**Fake LLM 运行时 `real_model=false`**，不得据此
 声称真实生成质量已达标。
+
+## 报告敏感性与分享规则
+
+- 默认（安全口径）报告**不含**：真实 `tenant_id` / `user_id`（改用 `sha256:` 短引用）、
+  模型答案原文、引用片段、内部 chunk id；保留 `question_id`、指标、分数、耗时、失败分类。
+- 本地排查需要答案原文时显式加 `--include-sensitive`，产物会被标记为本地敏感文件，
+  `meta.privacy.include_sensitive=true`，**禁止提交 Git、禁止对外分享**。
+- `reports/` 下的 `*.json` / `*.csv` 已写入 `.gitignore`，只有 `reports/README.md` 入库；
+  历史报告不会被新运行覆盖（文件名带时间戳与 run_id）。
+- 评测期间进程内禁用业务写操作（工单、退款、换货、投诉），拦截次数记在
+  `meta.generation.business_writes_blocked`，保证评测不会在业务库留下单据。
 
 ## 诚实性约定
 
