@@ -354,13 +354,17 @@ def _build_attempt(
     if started_at is None and status_events:
         started_at = status_events[0].created_at
     finished_at = terminal.created_at if terminal is not None else None
+    # 失败原因是异常信息，可能夹带用户输入；只脱敏后展示，不回流数据库。
+    error = sanitize_text(
+        error_event.error if error_event is not None else None
+    )
 
     return AttemptSummary(
         attempt=attempt,
         status=status,
         started_at=started_at,
         finished_at=finished_at,
-        error=error_event.error if error_event is not None else None,
+        error=error.preview,
         event_count=int(stats["event_count"]) if stats is not None else len(
             status_events
         ),
@@ -468,16 +472,22 @@ async def _run_approvals(
 
 
 def run_info(run: AgentRun) -> TraceRunInfo:
+    """Run 基本信息；message / error 是自由文本，统一走安全摘要再返回。"""
+
+    # 用户原始消息与失败原因都可能夹带手机号、证件号等个人信息，
+    # 展示前必须脱敏并限制长度；数据库中的原值保持不变。
+    message = sanitize_text(run.message)
+    error = sanitize_text(run.error)
     return TraceRunInfo(
         run_id=run.id,
         status=run.status,
-        message=run.message,
+        message=message.preview or "",
         attempt=run.attempt,
         created_at=run.created_at,
         started_at=run.started_at,
         finished_at=run.finished_at,
         ticket_id=run.ticket_id,
-        error=run.error,
+        error=error.preview,
         result_available=bool(run.result),
         citations_count=len(run.citations or []),
         thread_id=agent_run_service.langgraph_thread_id(run),
@@ -891,6 +901,10 @@ async def get_knowledge_trace(
             status = "failed"
         start = start_event.created_at if start_event is not None else None
         end = end_event.created_at if end_event is not None else None
+        # 检索失败原因来自外部检索组件，同样按自由文本脱敏后展示。
+        search_error = sanitize_text(
+            end_event.error if end_event is not None else None
+        )
         searches.append(
             KnowledgeSearchDetail(
                 knowledge_search_id=search_id,
@@ -899,7 +913,7 @@ async def get_knowledge_trace(
                 finished_at=end,
                 duration=_window(start, end),
                 hit_count=end_event.hit_count if end_event is not None else None,
-                error=end_event.error if end_event is not None else None,
+                error=search_error.preview,
             )
         )
 
@@ -955,6 +969,19 @@ async def _citation_traces(
         except (TypeError, ValueError):
             chunk_id = None
         accessible = chunk_id is not None and chunk_id in allowed
+        # 文档标题与引用片段都来自知识文档正文，属于自由文本：展示前统一脱敏并
+        # 限制长度；无权访问时保持 None，不返回任何文档内容。
+        document_title = (
+            sanitize_text(item.get("document_title"), FieldPolicy.LABEL)
+            if accessible
+            else None
+        )
+        section_title = (
+            sanitize_text(item.get("section_title"), FieldPolicy.LABEL)
+            if accessible
+            else None
+        )
+        excerpt = sanitize_text(item.get("excerpt")) if accessible else None
         traces.append(
             CitationTrace(
                 citation_id=str(item.get("citation_id") or ""),
@@ -970,13 +997,13 @@ async def _citation_traces(
                 ),
                 chunk_id=str(chunk_id) if accessible and chunk_id else None,
                 document_title=(
-                    item.get("document_title") if accessible else None
+                    document_title.preview if document_title else None
                 ),
                 page_number=item.get("page_number") if accessible else None,
                 section_title=(
-                    item.get("section_title") if accessible else None
+                    section_title.preview if section_title else None
                 ),
-                excerpt=item.get("excerpt") if accessible else None,
+                excerpt=excerpt.preview if excerpt else None,
             )
         )
     return traces

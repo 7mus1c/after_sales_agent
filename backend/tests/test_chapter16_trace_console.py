@@ -9,6 +9,7 @@
 """
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -16,7 +17,7 @@ import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.core.config import settings
@@ -46,7 +47,7 @@ from app.services import (
     recovery_task_service,
     trace_service,
 )
-from app.services.trace_sanitizer import sanitize_value
+from app.services.trace_sanitizer import sanitize_text, sanitize_value
 from app.workers import agent_runs
 
 from tests.agents.ticket_agent.conftest import FakeChatModel
@@ -608,6 +609,63 @@ def test_sanitizer_masks_common_personal_information():
     assert result.redacted_fields >= 4
 
 
+def test_sanitizer_masks_phone_next_to_chinese():
+    """中文紧邻手机号也能脱敏：中文与数字之间没有单词边界，不能依赖边界断言。"""
+
+    result = sanitize_text("联系电话13812345678")
+    assert result.preview == "联系电话1**********"
+    assert "13812345678" not in result.preview
+    assert result.redacted_fields == 1
+
+
+def test_sanitizer_masks_id_card_next_to_chinese():
+    """中文紧邻身份证号也能脱敏，末位 X 同样被遮住。"""
+
+    result = sanitize_text("身份证号11010119900101123X")
+    assert result.preview == "身份证号******"
+    assert "11010119900101123X" not in result.preview
+    assert result.redacted_fields == 1
+
+
+def test_sanitizer_masks_bank_card_next_to_chinese():
+    """中文紧邻银行卡号也能脱敏。"""
+
+    result = sanitize_text("银行卡号6222020200112233445")
+    assert result.preview == "银行卡号****"
+    assert "6222020200112233445" not in result.preview
+    assert result.redacted_fields == 1
+
+
+def test_sanitizer_masks_pii_surrounded_by_space_and_punctuation():
+    """空格、括号、标点包围的个人信息同样被脱敏。"""
+
+    text = "手机 13812345678，备用(13900001111)；卡号[6222020200112233445]。"
+    result = sanitize_text(text)
+    for raw in ("13812345678", "13900001111", "6222020200112233445"):
+        assert raw not in result.preview
+    assert result.preview.count("1**********") == 2
+    assert result.redacted_fields == 3
+
+
+def test_sanitizer_does_not_cut_pii_out_of_longer_digits():
+    """更长数字串里的片段不能被截取局部脱敏，避免破坏业务编号。"""
+
+    text = "订单号 1381234567890，流水 62220202001122334455"
+    result = sanitize_text(text)
+    assert result.preview == text
+    assert result.redacted_fields == 0
+
+
+def test_sanitizer_keeps_plain_error_text_readable():
+    """普通错误文本不做任何变形，仍保持可读。"""
+
+    text = "模型调用超时，请稍后重试（第 2 次尝试）。"
+    result = sanitize_text(text)
+    assert result.preview == text
+    assert result.redacted_fields == 0
+    assert result.truncated is False
+
+
 def test_sanitizer_nested_object_and_array_follow_whitelist():
     """嵌套对象与数组同样逐字段走白名单，未知字段不泄露。"""
 
@@ -881,6 +939,93 @@ def test_approval_detail_keeps_normal_text():
     assert detail.payload_summary["arguments"]["order_id"] == "order-1"
 
 
+def _fake_run(**overrides) -> AgentRun:
+    """构造未落库的 Run，用于 Run 级自由文本脱敏的单元测试。"""
+
+    values = {
+        "id": uuid.uuid4(),
+        "tenant_id": uuid.uuid4(),
+        "user_id": uuid.uuid4(),
+        "message": "查询我的工单",
+        "status": AgentRunStatus.FAILED,
+        "attempt": 1,
+        "execution_token": 1,
+        "thread_id": f"run-{uuid.uuid4().hex}",
+        "ticket_id": None,
+        "result": None,
+        "citations": None,
+        "error": None,
+        "created_at": datetime.now(UTC),
+        "started_at": None,
+        "finished_at": None,
+        "deadline_at": None,
+    }
+    values.update(overrides)
+    return AgentRun(**values)
+
+
+def test_run_info_sanitizes_message_and_error():
+    """Run 的用户消息与失败原因在展示前脱敏，ORM 原始值不被修改。"""
+
+    message = "我的手机号13812345678，邮箱 user@example.com，帮我查工单"
+    error = "下游校验失败：身份证号11010119900101123X 不合法"
+    run = _fake_run(message=message, error=error)
+
+    info = trace_service.run_info(run)
+
+    assert "13812345678" not in info.message
+    assert "user@example.com" not in info.message
+    assert "***@***" in info.message
+    assert "11010119900101123X" not in info.error
+    assert info.error.startswith("下游校验失败")
+    # 脱敏只作用于展示层：原始 ORM 对象保持原样。
+    assert run.message == message
+    assert run.error == error
+
+
+def test_run_info_keeps_empty_error_semantics():
+    """允许为空的 error 保持 None，普通消息不被误伤。"""
+
+    info = trace_service.run_info(_fake_run(message="查询我的工单", error=None))
+
+    assert info.error is None
+    assert info.message == "查询我的工单"
+
+
+def test_attempt_summary_sanitizes_error():
+    """Attempt 失败原因脱敏后展示，状态事件对象本身不被改写。"""
+
+    error = "工具执行异常：联系人 13900001111，卡号 6222020200112233445"
+    event = RunEvent(
+        seq=3,
+        event_type=RunEventType.STATUS_CHANGED,
+        status=AgentRunStatus.FAILED,
+        attempt=1,
+        error=error,
+        created_at=datetime.now(UTC),
+    )
+
+    summary = trace_service._build_attempt(
+        1,
+        stats=None,
+        status_events=[event],
+        calls=[],
+        approvals=[],
+        step_pairs=[],
+        tool_pairs=[],
+        tool_ids=set(),
+        knowledge_pairs=[],
+        knowledge_count=0,
+        next_attempt=None,
+    )
+
+    assert summary.status == AgentRunStatus.FAILED
+    assert "13900001111" not in summary.error
+    assert "6222020200112233445" not in summary.error
+    assert summary.error.startswith("工具执行异常")
+    assert event.error == error
+
+
 def _now():
     from datetime import UTC, datetime
 
@@ -1058,6 +1203,62 @@ async def test_knowledge_trace_citations_reauthorized(
     assert revoked["excerpt"] is None
     assert revoked["document_title"] is None
     assert revoked["chunk_id"] is None
+
+
+async def test_knowledge_search_error_is_sanitized(client, test_token):
+    """Knowledge Search 失败原因脱敏后返回，RunEvent 原始值不被修改。"""
+
+    run_id = await _submit(client, test_token, "帮我查一下退款政策")
+    await _claim()
+    search_id = uuid.uuid4()
+    error = "检索服务异常：用户电话13812345678，身份证11010119900101123X"
+
+    async with TestSessionLocal.begin() as db:
+        last_seq = await db.scalar(
+            select(func.max(RunEvent.seq)).where(RunEvent.run_id == run_id)
+        )
+        base_seq = last_seq or 0
+        db.add(
+            RunEvent(
+                run_id=run_id,
+                seq=base_seq + 1,
+                event_type=RunEventType.KNOWLEDGE_SEARCH_STARTED,
+                attempt=1,
+                knowledge_search_id=search_id,
+            )
+        )
+        db.add(
+            RunEvent(
+                run_id=run_id,
+                seq=base_seq + 2,
+                event_type=RunEventType.KNOWLEDGE_SEARCH_FAILED,
+                attempt=1,
+                knowledge_search_id=search_id,
+                error=error,
+            )
+        )
+
+    response = await _trace(client, test_token, run_id, 1, "knowledge-searches")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["searches"]) == 1
+    search = body["searches"][0]
+    assert search["status"] == "failed"
+    assert "13812345678" not in search["error"]
+    assert "11010119900101123X" not in search["error"]
+    assert search["error"].startswith("检索服务异常")
+
+    # 原始事件仍保留未脱敏文本：脱敏只发生在展示层。
+    async with TestSessionLocal() as db:
+        stored = await db.scalar(
+            select(RunEvent).where(
+                RunEvent.run_id == run_id,
+                RunEvent.event_type == RunEventType.KNOWLEDGE_SEARCH_FAILED,
+            )
+        )
+    assert stored is not None
+    assert stored.error == error
+    assert (await _run_row(run_id)).message == "帮我查一下退款政策"
 
 
 async def test_checkpoint_trace_is_readonly_and_permission_guarded(
