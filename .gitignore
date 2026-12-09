@@ -33,3 +33,6 @@ Thumbs.db
 backend/evaluation/rag/reports/*.json
 backend/evaluation/rag/reports/*.csv
 backend/evaluation/multi_agent/reports/*.json
+# Agent 业务评估报告（本地敏感产物，默认脱敏但仍是运行数据，禁止入库）
+backend/evaluation/agent/reports/*.json
+backend/evaluation/agent/reports/*.csv
