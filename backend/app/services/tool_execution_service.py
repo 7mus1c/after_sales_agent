@@ -15,9 +15,15 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit_log import AuditResult
 from app.models.run_event import RunEventType
 from app.models.tool_execution import ToolExecution, ToolExecutionStatus
-from app.services import outbox_service, recovery_task_service, run_event_service
+from app.services import (
+    audit_service,
+    outbox_service,
+    recovery_task_service,
+    run_event_service,
+)
 
 ActionResult = dict
 Action = Callable[[AsyncSession, dict, bool], Awaitable[ActionResult]]
@@ -115,6 +121,16 @@ def permission_denied() -> ActionResult:
     }
 
 
+def audit_result(output: dict) -> str:
+    """把工具结果映射成审计结果：成功、业务失败、权限拒绝。"""
+
+    if output.get("success") is True:
+        return AuditResult.SUCCESS
+    if output.get("error_type") == "permission_denied":
+        return AuditResult.DENIED
+    return AuditResult.FAILURE
+
+
 async def get_succeeded_execution(
     db: AsyncSession, run_id: UUID, attempt: int, tool_call_id: str
 ) -> ToolExecution | None:
@@ -144,11 +160,16 @@ async def execute_once(
     fence: tuple[UUID, int, str] | None = None,
     execution_fence: tuple[UUID, int, int] | None = None,
     tool_event: ToolEvent | None = None,
+    side_effect: bool = False,
+    actor_id: UUID | None = None,
 ) -> ActionResult:
     """在调用方事务内执行一次工具，并保证同一 tool_call_id 只产生一次副作用。
 
     调用方必须用事务上下文（begin）包裹本函数：业务写入、ToolExecution
     记录和状态更新一起提交，任何一步失败都会整体回滚。
+
+    side_effect=True 时，本次调用会额外写入一条统一审计（tool.executed），
+    审计与副作用同事务：审计写不进去，本次工具执行也不会成功。
 
     锁顺序固定为 AgentRun → RecoveryTask → ToolExecution → 业务行：
     1. execution_fence 非空时先锁 AgentRun 并校验执行权令牌，旧 Worker
@@ -247,6 +268,25 @@ async def execute_once(
         row.status = ToolExecutionStatus.FAILED
         row.output_snapshot = output
     row.finished_at = now
+    if side_effect:
+        # 只记录工具名、状态与错误类型，不落模型输入或原始工具参数；
+        # 审计与副作用同事务，写失败会连带回滚本次业务写入。
+        await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            action=audit_service.TOOL_EXECUTED,
+            resource_type="tool_execution",
+            resource_id=row.id,
+            run_id=run_id,
+            result=audit_result(output),
+            after_snapshot={
+                "tool_name": tool_name,
+                "status": row.status,
+                "error_type": output.get("error_type"),
+            },
+            metadata={"attempt": attempt, "tool_call_id": tool_call_id},
+        )
     await db.flush()
 
     if tool_event is not None:

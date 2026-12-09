@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.core.config import settings
-from app.services import approval_service, tool_execution_service
+from app.services import approval_service, audit_service, tool_execution_service
 from app.services.approval_service import ApprovalStatus
 from app.services.tool_execution_service import ActionResult
 
@@ -104,12 +104,37 @@ async def run_side_effect_tool(
 
     # 普通同步聊天：保持原有行为，直接使用请求级 Session。
     if context.run_id is None:
+        # 同步聊天没有 Run，但高风险工具的副作用同样要留审计。
+        side_effect = tool_name in HIGH_RISK_TOOLS
         try:
-            output = await action(context.db, arguments, True)
+            # 有副作用时把 commit 收口到这里：业务写入与审计必须同进同退，
+            # 审计写失败时整笔业务操作回滚。
+            output = await action(context.db, arguments, not side_effect)
         except PermissionError:
+            await context.db.rollback()
             output = tool_execution_service.permission_denied()
         except ValueError as exc:
+            await context.db.rollback()
             output = tool_execution_service.business_error(exc)
+        if side_effect:
+            await audit_service.record_audit(
+                context.db,
+                tenant_id=context.tenant_id,
+                actor_id=context.user_id,
+                action=audit_service.TOOL_EXECUTED,
+                resource_type="tool_execution",
+                result=tool_execution_service.audit_result(output),
+                after_snapshot={
+                    "tool_name": tool_name,
+                    "error_type": output.get("error_type"),
+                },
+                metadata={"tool_call_id": tool_call_id, "source": "sync_chat"},
+            )
+            try:
+                await context.db.commit()
+            except Exception:
+                await context.db.rollback()
+                raise
         _remember_ticket(context, output)
         return output
 
@@ -250,6 +275,9 @@ async def run_side_effect_tool(
                 fence=fence,
                 execution_fence=execution_fence,
                 tool_event=tool_event,
+                # 只有高风险工具（会改业务状态）需要写统一审计。
+                side_effect=tool_name in HIGH_RISK_TOOLS,
+                actor_id=context.user_id,
             )
             await db.commit()
         except Exception:

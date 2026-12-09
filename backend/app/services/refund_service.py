@@ -19,6 +19,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.payment import PaymentAdapter
+from app.models.audit_log import AuditResult
 from app.models.external_operation import ExternalOperationStatus
 from app.models.order import REFUNDABLE_ORDER_STATUSES, Order
 from app.models.refund import (
@@ -28,6 +29,7 @@ from app.models.refund import (
 )
 from app.models.workflow import BusinessType, WorkflowStatus, WorkflowStep
 from app.services import (
+    audit_service,
     business_approval_service,
     external_operation_service,
     outbox_service,
@@ -234,6 +236,23 @@ async def create_refund(
         },
     )
     await db.flush()
+    # 审计与退款单同事务：审计写入失败会让整笔退款回滚，不会只留业务侧痕迹。
+    await audit_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=user_id,
+        action=audit_service.REFUND_CREATED,
+        resource_type="refund",
+        resource_id=refund.id,
+        result=AuditResult.SUCCESS,
+        after_snapshot={
+            "status": refund.status,
+            "amount": str(refund.amount),
+            "currency": refund.currency,
+            "order_id": str(refund.order_id),
+        },
+        metadata={"requires_approval": require_approval},
+    )
     if request_approval:
         approval = await business_approval_service.create_business_approval(
             db,
@@ -422,7 +441,9 @@ async def _release_refunded_amount(db: AsyncSession, refund: Refund) -> None:
 async def apply_external_result(
     db: AsyncSession, refund: Refund, operation_status: str
 ) -> Refund:
-    """把外部操作状态映射为退款状态。"""
+    """把外部操作状态映射为退款状态，并为真实状态变化补写审计。"""
+
+    previous_status = refund.status
 
     if operation_status == ExternalOperationStatus.SUCCEEDED:
         _ensure_transition(refund.status, RefundStatus.SUCCEEDED)
@@ -460,6 +481,37 @@ async def apply_external_result(
             status=WorkflowStatus.RUNNING,
             error=refund.last_error,
         )
+
+    # 轮询会对同一退款反复调用本函数：只有状态真的变化才写审计，
+    # 避免把一次出款写成多条重复记录。
+    if refund.status != previous_status:
+        action = {
+            ExternalOperationStatus.SUCCEEDED: audit_service.REFUND_SUCCEEDED,
+            ExternalOperationStatus.FAILED: audit_service.REFUND_FAILED,
+            ExternalOperationStatus.UNKNOWN: audit_service.REFUND_UNKNOWN,
+        }.get(operation_status)
+        if action is not None:
+            await audit_service.record_audit(
+                db,
+                tenant_id=refund.tenant_id,
+                # 出款由后台 Worker 触发，没有自然人操作者。
+                actor_id=None,
+                action=action,
+                resource_type="refund",
+                resource_id=refund.id,
+                result=(
+                    AuditResult.SUCCESS
+                    if action == audit_service.REFUND_SUCCEEDED
+                    else AuditResult.FAILURE
+                ),
+                before_snapshot={"status": previous_status},
+                after_snapshot={
+                    "status": refund.status,
+                    "failure_code": refund.failure_code,
+                },
+                metadata={"source": "payment_worker"},
+            )
+
     await db.flush()
     return refund
 
@@ -470,6 +522,7 @@ async def cancel(
     *,
     code: str,
     message: str,
+    actor_id: UUID | None = None,
 ) -> Refund:
     """取消退款（审批拒绝、超时、撤销都走这里），并同步 Workflow。"""
 
@@ -479,6 +532,7 @@ async def cancel(
         RefundStatus.CANCELLED,
     ):
         return refund
+    previous_status = refund.status
     _ensure_transition(refund.status, RefundStatus.CANCELLED)
     refund.status = RefundStatus.CANCELLED
     refund.failure_code = code
@@ -504,6 +558,17 @@ async def cancel(
             "status": refund.status,
             "code": code,
         },
+    )
+    await audit_service.record_audit(
+        db,
+        tenant_id=refund.tenant_id,
+        actor_id=actor_id,
+        action=audit_service.REFUND_CANCELLED,
+        resource_type="refund",
+        resource_id=refund.id,
+        result=AuditResult.SUCCESS,
+        before_snapshot={"status": previous_status},
+        after_snapshot={"status": refund.status, "failure_code": code},
     )
     await db.flush()
     return refund
@@ -558,6 +623,20 @@ async def process_refund(
             refund.last_error = operation.last_error
             await db.flush()
             return refund
+        # 对账把「未知」变成了确定结果：单独记一条审计，
+        # 与后续 refund.succeeded / refund.failed 并不重复。
+        await audit_service.record_audit(
+            db,
+            tenant_id=refund.tenant_id,
+            actor_id=None,
+            action=audit_service.REFUND_RECONCILED,
+            resource_type="refund",
+            resource_id=refund.id,
+            result=AuditResult.SUCCESS,
+            before_snapshot={"external_status": ExternalOperationStatus.UNKNOWN},
+            after_snapshot={"external_status": operation.status},
+            metadata={"source": "reconciliation"},
+        )
         if operation.status in (
             ExternalOperationStatus.SUCCEEDED,
             ExternalOperationStatus.FAILED,

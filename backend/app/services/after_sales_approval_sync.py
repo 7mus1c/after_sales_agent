@@ -122,7 +122,12 @@ async def sync_approval_terminated(
         )
         if refund is not None and refund.status in _CANCELLABLE_REFUND_STATUSES:
             await refund_service.cancel(
-                db, refund, code=code, message=message
+                db,
+                refund,
+                code=code,
+                message=message,
+                # 审批终止由某个审批人触发时，审计里记录这个人；过期扫描为空。
+                actor_id=approval.decided_by,
             )
 
     exchange_id = snapshot.get("exchange_id")

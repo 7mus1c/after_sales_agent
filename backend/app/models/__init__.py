@@ -7,6 +7,7 @@
 
 from app.models.agent_run import AgentRun
 from app.models.approval import Approval
+from app.models.audit_log import AuditLog
 from app.models.complaint import Complaint, ComplaintAction
 from app.models.exchange import Exchange
 from app.models.external_operation import ExternalOperation, OutboxEvent
@@ -36,6 +37,7 @@ __all__ = [
     "AfterSalesWorkflow",
     "AgentRun",
     "Approval",
+    "AuditLog",
     "Complaint",
     "ComplaintAction",
     "Document",

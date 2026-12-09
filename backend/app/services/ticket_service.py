@@ -3,10 +3,12 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit_log import AuditResult
 from app.models.role import Role
 from app.models.ticket import Ticket
 from app.models.user import User
 from app.schemas.ticket import TicketCreate, TicketUpdate
+from app.services import audit_service
 
 # 工单状态机：key 为当前状态，value 为允许流转到的目标状态集合
 # 流转方向单向：open → in_progress → resolved → closed，closed 为终态
@@ -37,6 +39,16 @@ async def _save_ticket(db: AsyncSession, ticket: Ticket, *, commit: bool) -> Tic
         raise
 
 
+def _ticket_summary(ticket: Ticket) -> dict:
+    """审计摘要只放状态类字段：标题和描述可能含客户信息，一律不进审计。"""
+
+    return {
+        "status": ticket.status,
+        "priority": ticket.priority,
+        "assignee_id": str(ticket.assignee_id) if ticket.assignee_id else None,
+    }
+
+
 async def create_ticket(
     db: AsyncSession,
     tenant_id: UUID,
@@ -56,6 +68,18 @@ async def create_ticket(
     )
 
     db.add(ticket)
+    # 先 flush 拿到数据库生成的工单 ID，审计才有可追溯的 resource_id。
+    await db.flush()
+    await audit_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=customer_id,
+        action=audit_service.TICKET_CREATED,
+        resource_type="ticket",
+        resource_id=ticket.id,
+        result=AuditResult.SUCCESS,
+        after_snapshot=_ticket_summary(ticket),
+    )
     return await _save_ticket(db, ticket, commit=commit)
 
 
@@ -188,10 +212,25 @@ async def update_ticket(
     if not update_data:
         raise ValueError("至少需要提供一个要更新的字段")
 
+    # 变更前摘要必须在 setattr 之前抓，否则 before/after 会变成同一份。
+    before_snapshot = _ticket_summary(ticket)
     # 逐字段 setattr，只更新请求中出现的字段
     for field, value in update_data.items():
         setattr(ticket, field, value)
 
+    await audit_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=requester_id,
+        action=audit_service.TICKET_UPDATED,
+        resource_type="ticket",
+        resource_id=ticket.id,
+        result=AuditResult.SUCCESS,
+        before_snapshot=before_snapshot,
+        after_snapshot=_ticket_summary(ticket),
+        # 只记录改了哪些字段名，不记录字段值。
+        metadata={"fields": sorted(update_data)},
+    )
     return await _save_ticket(db, ticket, commit=commit)
 
 
@@ -239,7 +278,20 @@ async def assign_ticket(
     if assignee is None:
         raise ValueError("处理人不存在、已停用或不具备处理工单的角色")
 
+    before_snapshot = _ticket_summary(ticket)
     ticket.assignee_id = assignee.id
+
+    await audit_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=requester_id,
+        action=audit_service.TICKET_ASSIGNED,
+        resource_type="ticket",
+        resource_id=ticket.id,
+        result=AuditResult.SUCCESS,
+        before_snapshot=before_snapshot,
+        after_snapshot=_ticket_summary(ticket),
+    )
 
     try:
         await db.commit()
@@ -273,6 +325,17 @@ async def delete_ticket(
     )
 
     try:
+        # 删除前先留痕，审计与删除同事务：审计写不进去就不允许删成功。
+        await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=requester_id,
+            action=audit_service.TICKET_DELETED,
+            resource_type="ticket",
+            resource_id=ticket.id,
+            result=AuditResult.SUCCESS,
+            before_snapshot=_ticket_summary(ticket),
+        )
         await db.delete(ticket)
         await db.commit()
     except Exception:
@@ -312,7 +375,20 @@ async def change_ticket_status(
     if new_status not in allowed_statuses:
         raise ValueError(f"不允许将工单状态从 {ticket.status} 变更为 {new_status}")
 
+    before_snapshot = _ticket_summary(ticket)
     ticket.status = new_status
+
+    await audit_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=requester_id,
+        action=audit_service.TICKET_STATUS_CHANGED,
+        resource_type="ticket",
+        resource_id=ticket.id,
+        result=AuditResult.SUCCESS,
+        before_snapshot=before_snapshot,
+        after_snapshot=_ticket_summary(ticket),
+    )
 
     return await _save_ticket(db, ticket, commit=commit)
 

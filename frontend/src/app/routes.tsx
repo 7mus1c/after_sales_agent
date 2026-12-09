@@ -4,6 +4,7 @@ import { AgentChatProvider } from '../features/agent/AgentChatProvider'
 import { AgentPage } from '../features/agent/AgentPage'
 import { ApprovalPage } from '../features/agent/ApprovalPage'
 import { TraceConsolePage } from '../features/agent/trace/TraceConsolePage'
+import { AuditLogPage } from '../features/audit/AuditLogPage'
 import { LoginPage } from '../features/auth/LoginPage'
 import { RequireSession } from '../features/auth/RequireSession'
 import { ComplaintDetailPage } from '../features/complaints/ComplaintDetailPage'
@@ -97,6 +98,7 @@ const routes: RouteObject[] = [
         { path: 'agent', element: <AgentPage /> },
         { path: 'agent/runs/:runId', element: <TraceConsolePage /> },
         { path: 'approvals', element: <ApprovalPage /> },
+        { path: 'audit', element: <AuditLogPage /> },
         { path: '*', element: <NotFoundPage /> },
       ],
     }],

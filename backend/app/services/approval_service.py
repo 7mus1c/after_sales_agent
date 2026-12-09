@@ -14,8 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalDecision, ApprovalStatus
+from app.models.audit_log import AuditResult
 from app.models.run_event import RunEventType
-from app.services import after_sales_approval_sync, recovery_task_service
+from app.services import (
+    after_sales_approval_sync,
+    audit_service,
+    recovery_task_service,
+)
 from app.services.business_approval_service import BUSINESS_APPROVAL_TYPE
 from app.services.agent_run_service import APPROVAL_TIMEOUT_ERROR
 from app.services.run_event_service import record_approval_event, record_status_event
@@ -153,6 +158,23 @@ async def create_pending_approval(
             event_type=RunEventType.APPROVAL_REQUESTED,
             attempt=attempt,
             approval_id=approval.id,
+        )
+        # 只有真正新建审批时记审计；唯一约束命中后复用的旧审批不重复记录。
+        await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=requested_by,
+            action=audit_service.APPROVAL_REQUESTED,
+            resource_type="approval",
+            resource_id=approval.id,
+            run_id=run_id,
+            result=AuditResult.SUCCESS,
+            after_snapshot={
+                "status": approval.status,
+                "approval_type": approval.approval_type,
+                "tool_name": approval.tool_name,
+                "attempt": attempt,
+            },
         )
         return approval
 
@@ -296,6 +318,27 @@ async def _expire_locked_approval(
         code="approval_expired",
         message="审批已过期，业务申请已取消",
     )
+    # 过期由后台扫描触发，没有自然人操作者。
+    await audit_service.record_audit(
+        db,
+        tenant_id=approval.tenant_id,
+        actor_id=None,
+        action=audit_service.APPROVAL_EXPIRED,
+        resource_type="approval",
+        resource_id=approval.id,
+        run_id=approval.run_id,
+        result=AuditResult.FAILURE,
+        before_snapshot={"status": ApprovalStatus.PENDING},
+        after_snapshot={
+            "status": approval.status,
+            "decision": approval.decision,
+            "business_type": approval.business_type,
+            "business_id": (
+                str(approval.business_id) if approval.business_id else None
+            ),
+        },
+        metadata={"source": "expiry_scanner"},
+    )
 
     if (
         run is not None
@@ -354,6 +397,27 @@ async def approve(
     approval.decided_at = now
     approval.rejection_reason = None
 
+    await audit_service.record_audit(
+        db,
+        tenant_id=approval.tenant_id,
+        actor_id=approver_id,
+        action=audit_service.APPROVAL_APPROVED,
+        resource_type="approval",
+        resource_id=approval.id,
+        run_id=approval.run_id,
+        result=AuditResult.SUCCESS,
+        before_snapshot={"status": ApprovalStatus.PENDING},
+        after_snapshot={
+            "status": approval.status,
+            "decision": approval.decision,
+            "decided_by": str(approver_id),
+            "business_type": approval.business_type,
+            "business_id": (
+                str(approval.business_id) if approval.business_id else None
+            ),
+        },
+    )
+
     if _is_business_approval(approval):
         # 业务审批不恢复 Agent Run：把原业务单据交回售后 Worker。
         await after_sales_approval_sync.sync_approval_granted(db, approval)
@@ -406,6 +470,29 @@ async def reject(
     approval.decided_at = now
     approval.rejection_reason = reason
 
+    await audit_service.record_audit(
+        db,
+        tenant_id=approval.tenant_id,
+        actor_id=approver_id,
+        action=audit_service.APPROVAL_REJECTED,
+        resource_type="approval",
+        resource_id=approval.id,
+        run_id=approval.run_id,
+        result=AuditResult.SUCCESS,
+        before_snapshot={"status": ApprovalStatus.PENDING},
+        after_snapshot={
+            "status": approval.status,
+            "decision": approval.decision,
+            "decided_by": str(approver_id),
+            # 拒绝原因属于自由文本，交给审计 Service 做 PII 脱敏与截断。
+            "rejection_reason": reason,
+            "business_type": approval.business_type,
+            "business_id": (
+                str(approval.business_id) if approval.business_id else None
+            ),
+        },
+    )
+
     if not _is_business_approval(approval):
         await _create_recovery_task(db, approval, run)
     # 审批拒绝即刻同步业务单据，避免 Run 无法恢复时留下悬挂的待处理退款。
@@ -448,6 +535,26 @@ async def cancel(
     approval.status = ApprovalStatus.CANCELLED
     approval.decision = ApprovalDecision.CANCELLED
     approval.decided_at = now
+
+    await audit_service.record_audit(
+        db,
+        tenant_id=approval.tenant_id,
+        actor_id=actor_id,
+        action=audit_service.APPROVAL_CANCELLED,
+        resource_type="approval",
+        resource_id=approval.id,
+        run_id=approval.run_id,
+        result=AuditResult.SUCCESS,
+        before_snapshot={"status": ApprovalStatus.PENDING},
+        after_snapshot={
+            "status": approval.status,
+            "decision": approval.decision,
+            "business_type": approval.business_type,
+            "business_id": (
+                str(approval.business_id) if approval.business_id else None
+            ),
+        },
+    )
     if approval.run_id is not None:
         await record_approval_event(
             db,
@@ -492,6 +599,23 @@ async def cancel(
                 event_type=RunEventType.APPROVAL_CANCELLED,
                 attempt=other.attempt,
                 approval_id=other.id,
+            )
+            # 撤销 Run 时被一并撤销的审批同样要进统一审计。
+            await audit_service.record_audit(
+                db,
+                tenant_id=other.tenant_id,
+                actor_id=actor_id,
+                action=audit_service.APPROVAL_CANCELLED,
+                resource_type="approval",
+                resource_id=other.id,
+                run_id=other.run_id,
+                result=AuditResult.SUCCESS,
+                before_snapshot={"status": ApprovalStatus.PENDING},
+                after_snapshot={
+                    "status": other.status,
+                    "decision": other.decision,
+                },
+                metadata={"source": "run_cancelled"},
             )
             await after_sales_approval_sync.sync_approval_terminated(
                 db,

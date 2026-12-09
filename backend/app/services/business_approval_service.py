@@ -16,8 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.approval import Approval, ApprovalDecision, ApprovalStatus
+from app.models.audit_log import AuditResult
 from app.models.workflow import BusinessType
-from app.services import recovery_task_service
+from app.services import audit_service, recovery_task_service
 
 BUSINESS_APPROVAL_TYPE = "business"
 BUSINESS_APPROVAL_TOOL_NAME = "business_approval"
@@ -108,6 +109,22 @@ async def create_business_approval(
     )
     db.add(approval)
     await db.flush()
+    # 业务审批同样进统一审计；run_id 为空，靠 business_type/business_id 关联单据。
+    await audit_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=requested_by,
+        action=audit_service.APPROVAL_REQUESTED,
+        resource_type="approval",
+        resource_id=approval.id,
+        result=AuditResult.SUCCESS,
+        after_snapshot={
+            "status": approval.status,
+            "approval_type": approval.approval_type,
+            "business_type": business_type,
+            "business_id": str(business_id),
+        },
+    )
     return approval
 
 
@@ -127,6 +144,26 @@ async def supersede(db: AsyncSession, approval: Approval, *, reason: str) -> Non
     approval.rejection_reason = reason[:1000]
     # 已批准审批可能已经生成恢复任务，必须同时取消，避免旧任务恢复执行。
     await recovery_task_service.cancel_tasks_for_approval(db, approval.id)
+    # 失效一条仍可能生效的审批属于终止动作，必须留痕。
+    await audit_service.record_audit(
+        db,
+        tenant_id=approval.tenant_id,
+        actor_id=None,
+        action=audit_service.APPROVAL_CANCELLED,
+        resource_type="approval",
+        resource_id=approval.id,
+        run_id=approval.run_id,
+        result=AuditResult.SUCCESS,
+        after_snapshot={
+            "status": approval.status,
+            "decision": approval.decision,
+            "business_type": approval.business_type,
+            "business_id": (
+                str(approval.business_id) if approval.business_id else None
+            ),
+        },
+        metadata={"source": "superseded"},
+    )
     await db.flush()
 
 

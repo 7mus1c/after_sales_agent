@@ -7,6 +7,7 @@ from sqlalchemy import delete, select
 from app.core.security import create_access_token, hash_password
 from app.models.agent_run import AgentRun
 from app.models.approval import Approval
+from app.models.audit_log import AuditLog
 from app.models.complaint import Complaint, ComplaintAction
 from app.models.exchange import Exchange
 from app.models.external_operation import ExternalOperation, OutboxEvent
@@ -42,6 +43,7 @@ TICKET_PERMISSIONS = [
     ("知识库管理", "knowledge:manage"),
     ("执行轨迹查看", "agent:trace"),
     ("Checkpoint 只读查看", "agent:trace:checkpoint"),
+    ("审计日志查询", "audit:read"),
 ]
 
 CUSTOMER_PERMISSIONS = [
@@ -76,6 +78,7 @@ AGENT_PERMISSIONS = [
     "knowledge:manage",
     "agent:trace",
     "agent:trace:checkpoint",
+    "audit:read",
 ]
 
 
@@ -165,6 +168,10 @@ async def test_tenant():
         await db.execute(delete(AgentRun).where(AgentRun.tenant_id == tenant_id))
         # 业务审批不依赖 AgentRun，必须独立清理（否则阻塞用户/租户删除）。
         await db.execute(delete(Approval).where(Approval.tenant_id == tenant_id))
+        # 审计记录引用用户与 Run，必须在删用户/租户之前清理。
+        await db.execute(
+            delete(AuditLog).where(AuditLog.tenant_id == tenant_id)
+        )
 
         # 第十二章售后业务数据
         await db.execute(

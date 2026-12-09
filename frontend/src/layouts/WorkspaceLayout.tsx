@@ -24,6 +24,7 @@ export function WorkspaceLayout() {
         <NavLink to="/knowledge">知识库</NavLink>
         <NavLink to="/agent">Agent 助手</NavLink>
         <NavLink to="/approvals">审批中心</NavLink>
+        <NavLink to="/audit">审计日志</NavLink>
       </nav>
       <button className="logout" onClick={exitWorkspace}>退出登录</button>
     </aside>

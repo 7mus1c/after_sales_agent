@@ -1,0 +1,28 @@
+/* 审计查询页：只补充筛选区布局，表格 / 面板 / 分页继续复用全局样式。 */
+
+.audit-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px 18px;
+  align-items: end;
+  padding: clamp(17px, 4vw, 24px);
+  margin-bottom: 18px;
+}
+
+.audit-filters label {
+  display: grid;
+  gap: 5px;
+  font-size: .86rem;
+  font-weight: 600;
+}
+
+.audit-filters input,
+.audit-filters select {
+  width: 100%;
+}
+
+.audit-filters .actions {
+  display: flex;
+  gap: 10px;
+  align-items: end;
+}
