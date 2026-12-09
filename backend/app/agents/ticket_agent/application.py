@@ -508,18 +508,22 @@ async def run_ticket_agent(
     """
 
     architecture = _trace_architecture(message, resume, continue_from_checkpoint)
+    # 同步聊天入口没有显式 Run，但 Context 可能携带；两者取其一，保证
+    # Trace Metadata 始终能定位到 Run 与 Attempt。
+    trace_run_id = run_id if run_id is not None else getattr(context, "run_id", None)
+    trace_attempt = attempt if attempt is not None else getattr(context, "attempt", None)
     async with ls.trace(
         "ticket_agent",
         "chain",
         inputs=_trace_inputs(
-            run_id,
-            attempt,
+            trace_run_id,
+            trace_attempt,
             architecture,
             message,
             resume,
             continue_from_checkpoint,
         ),
-        metadata=_agent_trace_metadata(run_id, attempt, architecture),
+        metadata=_agent_trace_metadata(trace_run_id, trace_attempt, architecture),
     ) as trace_run:
         state = await _run_ticket_agent(
             graph,

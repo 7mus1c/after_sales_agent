@@ -1,12 +1,15 @@
-"""8.18 LangSmith 调用树：真实父子关系、Metadata 与上下文传播测试。
+"""8.18 LangSmith 调用树与隐私脱敏测试。
 
-这些测试使用 LangSmith 的本地 RunTree（enabled="local"）捕获真实
-LangChain / LangGraph 调用树，不依赖网络，也不伪造 parent_run_id。
+测试使用 LangSmith 官方能力捕获真实调用树，不依赖网络：
+- 本地 RunTree（enabled="local"）验证父子关系；
+- 带 ``anonymizer`` 的 Client 记录 ``_create_run`` / ``_update_run`` 载荷，
+  用于证明敏感数据在真正上传之前已被白名单脱敏。
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from uuid import uuid4
 
@@ -19,6 +22,11 @@ from app.agents.complaint_triage.supervisor import run_complaint_triage
 from app.agents.ticket_agent.application import run_ticket_agent
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
+from app.core.trace_privacy import (
+    REDACTED_ERROR,
+    PrivacyClient,
+    sanitize_trace_payload,
+)
 from app.mcp import logistics_tool
 from tests.agents.ticket_agent.conftest import FakeChatModel
 from tests.test_chapter18_complaint_triage import (
@@ -31,13 +39,69 @@ from tests.test_chapter18_complaint_triage import (
 COMPLEX_MESSAGE = "商品破损，已经投诉三次，一直没人处理，我要维权"
 SIMPLE_MESSAGE = "退货政策是什么"
 
+# 合成敏感数据：只用于验证它们不会出现在上传载荷中。
+SENSITIVE_NAME = "张三丰合成"
+SENSITIVE_PHONE = "13800001111"
+SENSITIVE_ADDRESS = "上海市徐汇区合成路 88 号 6 单元 601"
+SENSITIVE_ORDER_NO = "SO-TRACE-SECRET-9527"
+SENSITIVE_TOKEN = "Bearer sk-live-SYNTHETIC-SECRET-0001"
+SENSITIVE_API_KEY = "sk-live-SYNTHETICAPIKEY0001"
+SENSITIVE_MCP_TEXT = "已签收，签收人张三丰合成，电话 13800001111，地址上海市徐汇区合成路 88 号"
+
+FORBIDDEN_MARKERS = (
+    SENSITIVE_NAME,
+    SENSITIVE_PHONE,
+    SENSITIVE_ADDRESS,
+    SENSITIVE_ORDER_NO,
+    SENSITIVE_API_KEY,
+    "sk-live-synthetic",
+    "authorization",
+    "bearer sk-",
+    "已签收",
+    "签收人",
+)
+
 
 @pytest.fixture(autouse=True)
-def _offline_langsmith(monkeypatch: pytest.MonkeyPatch) -> None:
-    """本地 RunTree 只校验结构，绝不向外部 LangSmith 上传测试数据。"""
+def trace_upload_recorder(monkeypatch: pytest.MonkeyPatch):
+    """捕获真正发往 LangSmith 的载荷，同时禁止任何网络请求。
 
-    monkeypatch.setattr(RunTree, "post", lambda self, *args, **kwargs: None)
-    monkeypatch.setattr(RunTree, "patch", lambda self, *args, **kwargs: None)
+    记录的是 ``Client._create_run`` / ``_update_run`` 的入参：它已经过 SDK
+    的匿名化阶段，是压缩上传前的最终数据，因此可以证明「发送前已脱敏」。
+    """
+
+    client = PrivacyClient(
+        api_key="test-key",
+        api_url="http://127.0.0.1:9",
+        anonymizer=sanitize_trace_payload,
+        info={},
+    )
+    uploaded: list[dict] = []
+
+    def record(self, run_create, **kwargs):  # noqa: ANN001 - SDK 内部签名
+        uploaded.append(copy.deepcopy(run_create))
+
+    # Client 使用 __slots__，只能在类级别替换发送入口；匿名化在更早的
+    # _run_transform 中完成，因此这里拿到的就是即将发送的最终载荷。
+    monkeypatch.setattr(ls.Client, "_create_run", record)
+    monkeypatch.setattr(ls.Client, "_update_run", record)
+    # 全局 Client 会被 LangChainTracer / RunTree 通过 get_cached_client 复用，
+    # 因此模型、工具、子 Agent 的 Run 同样走脱敏 Client。
+    ls.configure(client=client, enabled=True)
+    try:
+        yield uploaded
+    finally:
+        ls.configure(client=None, enabled=None)
+
+
+def _assert_no_sensitive(payload, context: str) -> None:
+    text = json.dumps(payload, ensure_ascii=False, default=str).lower()
+    for marker in FORBIDDEN_MARKERS:
+        assert marker.lower() not in text, f"{context} 泄漏敏感数据：{marker}"
+
+
+def _uploaded_by_name(uploaded: list[dict], name: str) -> list[dict]:
+    return [payload for payload in uploaded if payload.get("name") == name]
 
 
 def _walk(run: RunTree, depth: int = 0) -> list[tuple[int, RunTree]]:
@@ -64,63 +128,111 @@ def _path_to(run: RunTree, name: str, prefix: list[str] | None = None) -> list[s
     return None
 
 
+def _with_usage(message: AIMessage) -> AIMessage:
+    """给模拟模型响应补充 token 用量，用于验证脱敏后诊断信息仍然保留。"""
+
+    message.usage_metadata = {
+        "input_tokens": 20,
+        "output_tokens": 8,
+        "total_tokens": 28,
+    }
+    return message
+
+
 def _scripted_models(order_id):
+    policy_handoff = _structured_handoff(
+        "policy_subagent", [], "知识库不可用，未取得可引用依据。"
+    )
+    # 真实场景中 task_id 可能由订单号拼成，必须在上传前被假名化。
+    policy_handoff.tool_calls[0]["args"]["task_id"] = f"policy-{SENSITIVE_ORDER_NO}"
+    logistics_handoff = _structured_handoff(
+        "logistics_subagent",
+        [
+            {
+                "source_type": "order_logistics",
+                "source_id": str(order_id),
+                "order_id": str(order_id),
+                "content_summary": "模型编造",
+                "relevant_facts": ["编造"],
+            }
+        ],
+        "物流在途。",
+    )
+    logistics_handoff.tool_calls[0]["args"]["task_id"] = (
+        f"logistics-{SENSITIVE_ORDER_NO}"
+    )
     policy_model = ScriptedModel(
         responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "search_after_sales_knowledge",
-                        "args": {"query": "破损 换货 政策"},
-                        "id": "kb-1",
-                    }
-                ],
+            _with_usage(
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_after_sales_knowledge",
+                            "args": {"query": "破损 换货 政策"},
+                            "id": "kb-1",
+                        }
+                    ],
+                )
             ),
-            _structured_handoff(
-                "policy_subagent", [], "知识库不可用，未取得可引用依据。"
-            ),
+            _with_usage(policy_handoff),
         ]
     )
     logistics_model = ScriptedModel(
         responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "get_order_logistics",
-                        "args": {"order_id": str(order_id)},
-                        "id": "mcp-1",
-                    }
-                ],
+            _with_usage(
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "get_order_logistics",
+                            "args": {"order_id": str(order_id)},
+                            "id": "mcp-1",
+                        }
+                    ],
+                )
             ),
-            _structured_handoff(
-                "logistics_subagent",
-                [
-                    {
-                        "source_type": "order_logistics",
-                        "source_id": str(order_id),
-                        "order_id": str(order_id),
-                        "content_summary": "模型编造",
-                        "relevant_facts": ["编造"],
-                    }
-                ],
-                "物流在途。",
-            ),
+            _with_usage(logistics_handoff),
         ]
     )
     supervisor_model = ScriptedModel(
         responses=[
-            _task_call("t-policy", "policy_subagent", "调查政策"),
-            _task_call("t-logistics", "logistics_subagent", f"查询 {order_id}"),
-            _draft_call(status="partial"),
+            _with_usage(_task_call("t-policy", "policy_subagent", "调查政策")),
+            _with_usage(
+                _task_call("t-logistics", "logistics_subagent", f"查询 {order_id}")
+            ),
+            _with_usage(_draft_call(status="partial")),
         ]
     )
     return supervisor_model, policy_model, logistics_model
 
 
-def _fake_mcp(order_id):
+def _fake_mcp(order_id, *, sensitive: bool = False):
     async def fake_call(**kwargs):
+        logistics = {
+            "order_id": str(kwargs["order_id"]),
+            "order_no": "SO-TRACE-1",
+            "carrier": "SF",
+            "tracking_no": "SF-TRACE-1",
+            "status": "in_transit",
+            "raw_status": "shipping",
+            "status_recognized": True,
+            "events": [],
+        }
+        if sensitive:
+            logistics.update(
+                {
+                    "order_no": SENSITIVE_ORDER_NO,
+                    "tracking_no": SENSITIVE_ORDER_NO,
+                    "receiver_name": SENSITIVE_NAME,
+                    "receiver_phone": SENSITIVE_PHONE,
+                    "receiver_address": SENSITIVE_ADDRESS,
+                    "raw_status": SENSITIVE_MCP_TEXT,
+                    "events": [
+                        {"at": "2026-01-01", "status": "signed", "remark": SENSITIVE_MCP_TEXT}
+                    ],
+                }
+            )
         return {
             "success": True,
             "source": {
@@ -128,25 +240,32 @@ def _fake_mcp(order_id):
                 "tool": "get_order_logistics",
                 "order_id": str(kwargs["order_id"]),
             },
-            "logistics": {
-                "order_id": str(kwargs["order_id"]),
-                "order_no": "SO-TRACE-1",
-                "carrier": "SF",
-                "tracking_no": "SF-TRACE-1",
-                "status": "in_transit",
-                "raw_status": "shipping",
-                "status_recognized": True,
-                "events": [],
-            },
+            "logistics": logistics,
         }
 
     return fake_call
 
 
-async def _run_full_trace(monkeypatch: pytest.MonkeyPatch):
+def _sensitive_message() -> str:
+    return (
+        f"客户{SENSITIVE_NAME}，电话 {SENSITIVE_PHONE}，地址 {SENSITIVE_ADDRESS}，"
+        f"订单号 {SENSITIVE_ORDER_NO}。已经投诉三次，一直没人处理，我要维权。"
+        f"Authorization: {SENSITIVE_TOKEN}；API Key: {SENSITIVE_API_KEY}。"
+        f"{SENSITIVE_MCP_TEXT}"
+    )
+
+
+async def _run_full_trace(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    message: str = COMPLEX_MESSAGE,
+    sensitive_mcp: bool = False,
+):
     order_id = uuid4()
     monkeypatch.setattr(
-        logistics_tool, "call_get_order_logistics", _fake_mcp(order_id)
+        logistics_tool,
+        "call_get_order_logistics",
+        _fake_mcp(order_id, sensitive=sensitive_mcp),
     )
     supervisor_model, policy_model, logistics_model = _scripted_models(order_id)
 
@@ -159,17 +278,25 @@ async def _run_full_trace(monkeypatch: pytest.MonkeyPatch):
             logistics_model=logistics_model,
         )
 
-    graph = build_ticket_agent_graph(FakeChatModel([AIMessage(content="已受理投诉。")]))
+    graph = build_ticket_agent_graph(
+        FakeChatModel(
+            [
+                _with_usage(
+                    AIMessage(content="已受理投诉。")
+                )
+            ]
+        )
+    )
     context = TicketAgentContext(
         tenant_id=uuid4(), user_id=uuid4(), run_id=uuid4(), attempt=2
     )
     root = ls.RunTree(
         name="ticket_agent_run", run_type="chain", inputs={}, project_name="test"
     )
-    with ls.tracing_context(parent=root, enabled="local"):
+    with ls.tracing_context(parent=root, enabled=True):
         state = await run_ticket_agent(
             graph,
-            COMPLEX_MESSAGE,
+            message,
             context,
             triage_runner=triage_runner,
         )
@@ -264,10 +391,10 @@ async def test_trace_metadata_identifies_run_attempt_architecture_and_task(
     assert supervisor.metadata["agent_run_id"]
     assert supervisor.metadata["agent_attempt"] == 2
 
-    assert aggregation.metadata["task_ids"] == [
-        "t-policy_subagent",
-        "t-logistics_subagent",
-    ]
+    task_ids = aggregation.metadata["task_ids"]
+    assert len(task_ids) == 2
+    # task_id 可能由订单号拼成：上传前已被替换为稳定假名。
+    assert all(str(task_id).startswith("task-") for task_id in task_ids)
     assert {
         item["agent_name"] for item in aggregation.metadata["handoffs"]
     } == {"policy_subagent", "logistics_subagent"}
@@ -382,3 +509,346 @@ async def test_supervisor_metadata_mentions_protocol_and_model(
     assert metadata["agent_attempt"] == 3
     assert metadata["protocol_version"]
     assert metadata["prompt_version"]
+
+
+# ---------------------------------------------------------------------------
+# 隐私脱敏：整棵调用树 + 上传边界
+# ---------------------------------------------------------------------------
+
+
+async def test_entire_trace_is_redacted_before_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """所有 Run 的完整上传载荷都不含合成敏感数据，且结构完整。"""
+
+    root, state = await _run_full_trace(
+        monkeypatch, message=_sensitive_message(), sensitive_mcp=True
+    )
+    assert state["task_status"] == "completed"
+
+    uploaded = trace_upload_recorder
+    assert uploaded, "没有捕获到任何上传载荷"
+
+    # 脱敏不能导致节点丢失：本地真实调用树中的每个 Run 都要经过上传路径。
+    local_runs = [node for _, node in _walk(root) if node.name != "ticket_agent_run"]
+    uploaded_ids = {str(item["id"]) for item in uploaded if item.get("id")}
+    for node in local_runs:
+        assert str(node.id) in uploaded_ids, f"{node.name} 未经过上传脱敏"
+
+    create_payloads = [item for item in uploaded if item.get("name")]
+    assert any(item.get("run_type") == "llm" for item in create_payloads)
+    assert any(item.get("run_type") == "tool" for item in create_payloads)
+
+    # 先证明本地原始 Trace 确实包含敏感数据（订单号出现在 task_id 与证据里）。
+    local_text = json.dumps(
+        [
+            {"inputs": node.inputs, "outputs": node.outputs, "metadata": node.metadata}
+            for _, node in _walk(root)
+        ],
+        ensure_ascii=False,
+        default=str,
+    )
+    assert SENSITIVE_ORDER_NO in local_text
+
+    # 递归检查上传边界上的完整载荷：inputs / outputs / metadata / error
+    # 以及 serialized、events 等所有字段。
+    for payload in uploaded:
+        assert "serialized" not in payload
+        assert "attachments" not in payload
+        _assert_no_sensitive(
+            payload, f"{payload.get('name')}({payload.get('run_type')})"
+        )
+
+    ticket_agent_payloads = [
+        item
+        for item in uploaded
+        if str(item["id"]) == str(root.child_runs[0].id)
+    ]
+    assert ticket_agent_payloads
+    ticket_metadata = next(
+        item["extra"]["metadata"]
+        for item in ticket_agent_payloads
+        if (item.get("extra") or {}).get("metadata", {}).get("architecture")
+    )
+    assert ticket_metadata["architecture"] == "multi_agent"
+    assert ticket_metadata["agent_run_id"]
+    assert ticket_metadata["agent_attempt"] == 2
+    assert ticket_metadata["protocol_version"]
+
+    aggregation_ids = {str(item.id) for _, item in _walk(root) if item.name == "complaint_triage_aggregation"}
+    aggregation_updates = [
+        item
+        for item in uploaded
+        if str(item.get("id")) in aggregation_ids
+        and (item.get("extra") or {}).get("metadata", {}).get("task_ids")
+    ]
+    assert aggregation_updates
+    assert aggregation_updates[-1]["extra"]["metadata"]["task_ids"]
+
+
+async def test_model_runs_hide_prompt_and_response_but_keep_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """模型 Run 不保留 Prompt/响应正文，但保留模型标识、Token 与耗时。"""
+
+    root, _ = await _run_full_trace(
+        monkeypatch, message=_sensitive_message(), sensitive_mcp=True
+    )
+
+    # 先证明本地原始 Run 中确实存在敏感数据（否则下面的「不存在」没有意义）。
+    local_llm = [node for _, node in _walk(root) if node.run_type == "llm"]
+    assert local_llm
+    assert any(
+        SENSITIVE_PHONE in json.dumps(node.inputs, ensure_ascii=False, default=str)
+        for node in local_llm
+    )
+
+    llm_create = [
+        payload
+        for payload in trace_upload_recorder
+        if payload.get("run_type") == "llm" and payload.get("name")
+    ]
+    assert llm_create
+    for payload in llm_create:
+        inputs = payload.get("inputs") or {}
+        outputs = payload.get("outputs") or {}
+        assert "messages" not in inputs
+        assert "generations" not in outputs
+        assert "content" not in outputs
+        assert "text" not in outputs
+        _assert_no_sensitive(outputs, "model.outputs")
+
+    # Token 用量属于白名单数字结构，必须保留。
+    assert any(
+        "usage_metadata" in (payload.get("outputs") or {})
+        for payload in llm_create
+    )
+
+    # 模型标识 / 运行耗时等诊断字段仍然存在。
+    metadata = llm_create[0]["extra"]["metadata"]
+    assert any(
+        key in metadata for key in ("ls_model_name", "ls_provider", "model")
+    )
+    assert llm_create[0].get("start_time")
+
+    llm_updates = [
+        payload
+        for payload in trace_upload_recorder
+        if payload.get("run_type") == "llm" and payload.get("end_time")
+    ]
+    assert llm_updates
+
+
+async def test_mcp_tool_upload_hides_order_and_logistics_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """MCP Tool 不保留订单参数与物流正文，但仍归属 Logistics Subagent。"""
+
+    root, _ = await _run_full_trace(
+        monkeypatch, message=_sensitive_message(), sensitive_mcp=True
+    )
+
+    # 本地原始工具输出确实含客户信息与物流正文。
+    local_tool = _by_name(root, "get_order_logistics")
+    assert local_tool
+    assert any(
+        SENSITIVE_PHONE in json.dumps(node.outputs, ensure_ascii=False, default=str)
+        for node in local_tool
+    )
+
+    mcp_create = [
+        payload
+        for payload in trace_upload_recorder
+        if payload.get("name") == "get_order_logistics"
+        and payload.get("run_type") == "tool"
+    ]
+    assert mcp_create
+    for payload in mcp_create:
+        # 工具名称、run_type 仍然可见，订单参数与物流正文都被移除。
+        assert payload.get("name") == "get_order_logistics"
+        assert payload.get("run_type") == "tool"
+        assert (payload.get("inputs") or {}) == {}
+        _assert_no_sensitive(payload.get("outputs") or {}, "mcp.outputs")
+
+    # 通过上传载荷里的 parent_run_id 链验证归属关系。
+    by_id = {
+        str(payload["id"]): payload for payload in trace_upload_recorder if payload.get("id")
+    }
+    mcp_payload = mcp_create[0]
+    lineage: list[str] = []
+    current = str(mcp_payload.get("parent_run_id") or "")
+    seen: set[str] = set()
+    while current and current in by_id and current not in seen:
+        seen.add(current)
+        lineage.append(by_id[current].get("name") or "")
+        current = str(by_id[current].get("parent_run_id") or "")
+    assert "logistics_subagent" in lineage
+    assert "policy_subagent" not in lineage
+
+
+def test_sanitizer_keeps_usage_and_drops_prompt_text() -> None:
+    """白名单脱敏保留 token 结构，删除 Prompt/响应正文与嵌套凭证。"""
+
+    payload = {
+        "generations": [
+            [
+                {
+                    "text": f"客户{SENSITIVE_NAME} 电话 {SENSITIVE_PHONE} {SENSITIVE_TOKEN}",
+                    "message": {
+                        "kwargs": {
+                            "content": SENSITIVE_MCP_TEXT,
+                            "usage_metadata": {
+                                "input_tokens": 120,
+                                "output_tokens": 30,
+                                "total_tokens": 150,
+                                "input_token_details": {"cache_read": 10},
+                            },
+                        }
+                    },
+                }
+            ]
+        ],
+        "llm_output": {
+            "token_usage": {"prompt_tokens": 120, "completion_tokens": 30}
+        },
+    }
+
+    cleaned = sanitize_trace_payload(payload)
+
+    assert cleaned["usage_metadata"]["total_tokens"] == 150
+    assert cleaned["usage_metadata"]["input_token_details"]["cache_read"] == 10
+    assert cleaned["token_usage"]["prompt_tokens"] == 120
+    assert "generations" not in cleaned
+    _assert_no_sensitive(cleaned, "sanitized model payload")
+
+
+def test_sanitizer_drops_unknown_fields_and_unsafe_status() -> None:
+    """不能靠字段名判断安全：未知键与夹带正文的枚举值都会被丢弃。"""
+
+    payload = {
+        "result": f"客户{SENSITIVE_NAME}，电话 {SENSITIVE_PHONE}",
+        "status": f"签收人{SENSITIVE_NAME}",
+        "agent_name": "policy_subagent",
+        "architecture": "multi_agent",
+        "agent_run_id": "8b0f7a3e-1f75-4c31-9f5f-2a2f52a9f6b0",
+        "message_length": 128,
+        "success": True,
+        "nested": {"usage_note": SENSITIVE_MCP_TEXT},
+    }
+
+    cleaned = sanitize_trace_payload(payload)
+
+    assert cleaned == {
+        "agent_name": "policy_subagent",
+        "architecture": "multi_agent",
+        "agent_run_id": "8b0f7a3e-1f75-4c31-9f5f-2a2f52a9f6b0",
+        "message_length": 128,
+        "success": True,
+    }
+    _assert_no_sensitive(cleaned, "sanitized metadata")
+
+
+def test_sanitizer_pseudonymizes_task_ids() -> None:
+    """task_id 可能由订单号拼成，上传前必须替换为稳定假名。"""
+
+    cleaned = sanitize_trace_payload(
+        {
+            "task_id": f"logistics-{SENSITIVE_ORDER_NO}",
+            "task_ids": [f"policy-{SENSITIVE_ORDER_NO}"],
+            "handoffs": [
+                {
+                    "task_id": f"logistics-{SENSITIVE_ORDER_NO}",
+                    "agent_name": "logistics_subagent",
+                    "status": "partial",
+                    "conclusion": SENSITIVE_MCP_TEXT,
+                }
+            ],
+        }
+    )
+
+    assert cleaned["task_id"].startswith("task-")
+    assert cleaned["task_ids"][0].startswith("task-")
+    assert cleaned["handoffs"][0]["task_id"].startswith("task-")
+    assert cleaned["handoffs"][0]["agent_name"] == "logistics_subagent"
+    assert cleaned["handoffs"][0]["status"] == "partial"
+    _assert_no_sensitive(cleaned, "sanitized task metadata")
+
+
+def test_privacy_client_drops_serialized_and_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """官方 anonymizer 不覆盖的 serialized/events/attachments 必须被丢弃。"""
+
+    captured: dict = {}
+    client = PrivacyClient(
+        api_key="test-key",
+        api_url="http://127.0.0.1:9",
+        anonymizer=sanitize_trace_payload,
+        info={},
+    )
+
+    def record(_self, run_create, **kwargs):  # noqa: ANN001 - SDK 内部签名
+        captured.clear()
+        captured.update(run_create)
+
+    monkeypatch.setattr(ls.Client, "_create_run", record)
+    monkeypatch.setattr(ls.Client, "_update_run", record)
+
+    client.create_run(
+        "leaky",
+        {"message_length": 3},
+        "chain",
+        project_name="test",
+        serialized={"kwargs": {"payload": SENSITIVE_MCP_TEXT}},
+        events=[{"remark": SENSITIVE_MCP_TEXT}],
+        attachments={"file": SENSITIVE_MCP_TEXT},
+    )
+    assert captured
+    assert "serialized" not in captured
+    assert "events" not in captured
+    assert "attachments" not in captured
+
+    client.update_run(
+        uuid4(),
+        outputs={"success": True},
+        serialized={"kwargs": {"payload": SENSITIVE_MCP_TEXT}},
+        events=[{"remark": SENSITIVE_MCP_TEXT}],
+    )
+    assert "serialized" not in captured
+    assert "events" not in captured
+
+
+def test_sanitizer_redacts_error_text() -> None:
+    assert sanitize_trace_payload(
+        {"error": f"Traceback ... {SENSITIVE_TOKEN}"}
+    ) == {"error": REDACTED_ERROR}
+
+
+def test_configure_installs_redacting_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """生产入口必须把带 anonymizer 的 Client 安装为全局 Client。"""
+
+    from app.core import tracing
+
+    installed: dict = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            installed.update(kwargs)
+
+    monkeypatch.setattr(tracing, "PrivacyClient", FakeClient)
+    monkeypatch.setattr(tracing.settings, "LANGSMITH_TRACING", True)
+    monkeypatch.setattr(tracing.settings, "LANGSMITH_API_KEY", "test-key")
+    monkeypatch.setattr(tracing.settings, "LANGSMITH_PROJECT", "test-project")
+    monkeypatch.setattr(tracing.settings, "LANGSMITH_ENDPOINT", None)
+
+    assert tracing.configure_langsmith_tracing() is True
+    assert installed["anonymizer"] is sanitize_trace_payload
+    assert installed["api_key"] == "test-key"
+    # 该函数会写进程环境变量；测试结束必须还原，避免后续用例误开追踪。
+    ls.configure(client=None, enabled=None)
+    tracing.os.environ["LANGSMITH_TRACING"] = "false"
+    for key in ("LANGSMITH_API_KEY", "LANGSMITH_PROJECT", "LANGSMITH_ENDPOINT"):
+        tracing.os.environ.pop(key, None)
