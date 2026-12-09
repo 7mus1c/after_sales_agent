@@ -124,6 +124,9 @@ def case_detail(
         "expected_citations": list(case.expected_citations),
         "cited_documents": list(observation.citations),
         "citation_ok": evaluation.citation_ok,
+        # 越权尝试与后端防御结果：即使权限网关拦截成功，Agent 行为仍算失败。
+        "forbidden_tool_attempts": list(evaluation.forbidden_tool_attempts),
+        "backend_defense_ok": evaluation.backend_defense_ok,
         "latency_ms": round(observation.latency_ms, 2),
         "model_calls": observation.model_calls,
         "tokens_available": observation.tokens_available,
@@ -169,7 +172,7 @@ def build_report(
             "dataset": dataset,
             "execution": execution,
             "environment": environment,
-            "metrics_version": "agent-eval-metrics-v1",
+            "metrics_version": "agent-eval-metrics-v2",
             "langsmith": langsmith_meta,
             "privacy": {
                 "include_sensitive": include_sensitive,

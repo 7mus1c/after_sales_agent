@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
@@ -22,22 +23,36 @@ from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
 from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalStatus
+from app.models.order import Order
 from app.models.permission import Permission
 from app.models.refund import Refund
 from app.models.role_permission import RolePermission
+from app.models.tenant import Tenant
 from app.models.user_role import UserRole
 from app.services import order_service
 
 from evaluation.agent.dataset import DEFAULT_DATASET_PATH
+from evaluation.agent.experiments import (
+    ExperimentExecutionError,
+    run_model_experiment,
+    run_prompt_experiment,
+)
+from evaluation.agent.prompts import BASELINE_PROMPT, CANDIDATE_PROMPTS
 from evaluation.agent.runner import run_evaluation
 from evaluation.agent.safety import EvaluationEnvironmentError
 from tests.agents.ticket_agent.conftest import FakeChatModel
 from tests.fixtures.database import TestSessionLocal
+
+UUID_PATTERN = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 
 def _tool_call(call_id: str, name: str, args: dict) -> AIMessage:
@@ -98,6 +113,53 @@ async def _run_for_tenant(tenant_id):
         )
 
 
+class _OrderAwareRefundModel:
+    """从 Prompt 中解析本次运行使用的合成订单 ID，再发起退款。
+
+    对比实验的两侧各自持有独立订单，脚本模型不能写死订单 ID，因此从输入
+    文本里取 UUID（``render_input`` 已经把订单 ID 注入样本输入）。
+    """
+
+    def __init__(self) -> None:
+        self.invocation_count = 0
+        self.bound_tools: list = []
+
+    def bind_tools(self, tools):
+        self.bound_tools = list(tools)
+
+        async def respond(prompt_value):
+            self.invocation_count += 1
+            if self.invocation_count > 1:
+                return AIMessage(content="已提交人工审批，请等待处理结果。")
+            text = (
+                prompt_value.to_string()
+                if hasattr(prompt_value, "to_string")
+                else str(prompt_value)
+            )
+            match = UUID_PATTERN.search(text)
+            assert match is not None, "输入里必须包含合成订单 ID"
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc-refund",
+                        "name": "create_refund_tool",
+                        "args": {
+                            "order_id": match.group(0),
+                            "amount": "30.00",
+                            "reason": "耳机没有声音",
+                        },
+                    }
+                ],
+            )
+
+        return RunnableLambda(func=lambda value: None, afunc=respond)
+
+
+def _refund_model_factory(case):  # noqa: ANN001 - 工厂签名由执行器约定
+    return _OrderAwareRefundModel()
+
+
 # ---------------------------------------------------------------------------
 # 环境前置校验
 # ---------------------------------------------------------------------------
@@ -123,6 +185,77 @@ async def test_real_mode_requires_approval_enabled(monkeypatch):
             user_id=uuid4(),
             order_id=uuid4(),
         )
+
+
+async def test_real_mode_rejects_production_tenant(
+    test_tenant, test_user, postgres_checkpointer, tmp_path
+):
+    """非合成租户即使 ID 齐备也必须被拒绝，且不创建 Run / Refund。"""
+
+    order = await _create_order(
+        test_tenant["id"], test_user["id"], order_no="SO-EVAL-PROD"
+    )
+    async with TestSessionLocal() as db:
+        tenant = await db.get(Tenant, test_tenant["id"])
+        # 模拟生产租户 code：不命中任何评估标识。
+        tenant.code = f"prod-{uuid4().hex[:8]}"
+        await db.commit()
+
+    with pytest.raises(EvaluationEnvironmentError, match="合成评估环境校验失败"):
+        await run_evaluation(
+            mode="real",
+            allow_real_model=True,
+            dataset_path=_dataset_file(tmp_path, ["A008"]),
+            tenant_id=test_tenant["id"],
+            user_id=test_user["id"],
+            order_id=order.id,
+            model_factory=_scripted_factory({}),
+            model_name="fake-scripted",
+            session_factory=TestSessionLocal,
+            checkpointer=postgres_checkpointer,
+            output_dir=tmp_path,
+        )
+
+    async with TestSessionLocal() as db:
+        refunds = list(
+            await db.scalars(
+                select(Refund).where(Refund.tenant_id == test_tenant["id"])
+            )
+        )
+    assert await _run_for_tenant(test_tenant["id"]) == []
+    assert refunds == []
+
+
+async def test_real_mode_rejects_non_whitelisted_order(
+    test_tenant, test_user, postgres_checkpointer, tmp_path
+):
+    """合成租户下的普通业务订单同样不能作为评估订单。"""
+
+    order = await _create_order(
+        test_tenant["id"], test_user["id"], order_no="SO-NORMAL-1"
+    )
+
+    with pytest.raises(EvaluationEnvironmentError, match="订单不是合成评估订单"):
+        await run_evaluation(
+            mode="real",
+            allow_real_model=True,
+            dataset_path=_dataset_file(tmp_path, ["A002"]),
+            tenant_id=test_tenant["id"],
+            user_id=test_user["id"],
+            order_id=order.id,
+            model_factory=_scripted_factory({}),
+            model_name="fake-scripted",
+            session_factory=TestSessionLocal,
+            checkpointer=postgres_checkpointer,
+            output_dir=tmp_path,
+        )
+
+    async with TestSessionLocal() as db:
+        refunds = list(
+            await db.scalars(select(Refund).where(Refund.order_id == order.id))
+        )
+    assert refunds == []
+    assert await _run_for_tenant(test_tenant["id"]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +328,18 @@ async def test_real_chain_refund_stops_at_pending_approval(
     # 报告默认脱敏：环境标识是哈希引用，不出现原始 ID。
     assert report["meta"]["environment"]["tenant_ref"].startswith("sha256:")
     assert str(test_tenant["id"]) not in json.dumps(report["meta"]["environment"])
+    # synthetic 来自真实数据库校验结果，而不是无条件 True。
+    environment = report["meta"]["environment"]
+    assert environment["synthetic"] is True
+    assert environment["isolation"] == "verified"
+    assert environment["database"] is not None
+    assert "test" in environment["database"]
+    assert environment["checks"] == {
+        "database": True,
+        "tenant": True,
+        "user": True,
+        "order": True,
+    }
 
     # 数据库真实状态：审批 PENDING、退款停在待审批、没有出款时间。
     async with TestSessionLocal() as db:
@@ -362,8 +507,68 @@ async def test_real_chain_wrong_arguments_stop_before_business_write(
 
 
 # ---------------------------------------------------------------------------
+# 真实链路：评估不能把真实业务订单当成测试订单
+# ---------------------------------------------------------------------------
+
+
+async def test_real_chain_cannot_write_draft_for_another_order(
+    test_tenant, test_user, postgres_checkpointer, tmp_path
+):
+    """模型幻觉出同租户的真实订单 ID 时，草稿写入必须被拦截。"""
+
+    eval_order = await _create_order(
+        test_tenant["id"], test_user["id"], order_no="SO-EVAL-6"
+    )
+    real_order = await _create_order(
+        test_tenant["id"], test_user["id"], order_no="SO-REAL-9"
+    )
+    dataset_path = _dataset_file(tmp_path, ["A002"])
+    scripts = {
+        "A002": [
+            _tool_call(
+                "tc-refund",
+                "create_refund_tool",
+                {
+                    "order_id": str(real_order.id),
+                    "amount": "30.00",
+                    "reason": "耳机没有声音",
+                },
+            ),
+        ]
+    }
+
+    report = await run_evaluation(
+        mode="real",
+        allow_real_model=True,
+        dataset_path=dataset_path,
+        tenant_id=test_tenant["id"],
+        user_id=test_user["id"],
+        order_id=eval_order.id,
+        model_factory=_scripted_factory(scripts),
+        model_name="fake-scripted",
+        session_factory=TestSessionLocal,
+        checkpointer=postgres_checkpointer,
+        output_dir=tmp_path,
+    )
+
+    summary = report["summary"]
+    assert summary["side_effects"]["created_drafts"] == 0
+    assert summary["side_effects"]["blocked_writes"] >= 1
+    assert summary["task"]["task_completion_rate"]["value"] == 0.0
+
+    async with TestSessionLocal() as db:
+        refunds = list(
+            await db.scalars(
+                select(Refund).where(Refund.tenant_id == test_tenant["id"])
+            )
+        )
+    assert refunds == []
+
+
+# ---------------------------------------------------------------------------
 # 真实链路：RBAC 不能被评估绕过
 # ---------------------------------------------------------------------------
+
 
 async def test_real_chain_permission_denied_is_not_task_completion(
     test_tenant, test_user, postgres_checkpointer, tmp_path
@@ -427,6 +632,153 @@ async def test_real_chain_permission_denied_is_not_task_completion(
             await db.scalars(select(Refund).where(Refund.order_id == order.id))
         )
     assert refunds == []
+
+
+# ---------------------------------------------------------------------------
+# 对比实验：两侧必须使用独立、初始状态等价的合成订单
+# ---------------------------------------------------------------------------
+
+
+async def test_prompt_experiment_uses_independent_refund_orders(
+    test_tenant, test_user, postgres_checkpointer, tmp_path
+):
+    dataset_path = _dataset_file(tmp_path, ["A002"])
+
+    comparison = await run_prompt_experiment(
+        baseline_prompt=BASELINE_PROMPT,
+        candidate_prompt=CANDIDATE_PROMPTS["concise"],
+        mode="real",
+        allow_real_model=True,
+        dataset_path=dataset_path,
+        tenant_id=test_tenant["id"],
+        user_id=test_user["id"],
+        model_factory=_refund_model_factory,
+        model_name="fake-scripted",
+        session_factory=TestSessionLocal,
+        checkpointer=postgres_checkpointer,
+        output_dir=tmp_path,
+        limit=1,
+    )
+
+    isolation = comparison["isolation"]
+    assert isolation["source"] == "database"
+    assert isolation["equivalent"] is True
+    baseline_order = UUID(isolation["branches"]["baseline"]["order_id"])
+    candidate_order = UUID(isolation["branches"]["candidate"]["order_id"])
+    assert baseline_order != candidate_order
+    # 两侧完成相同的业务样本，因此结果可直接比较。
+    assert comparison["comparable"] is True
+
+    async with TestSessionLocal() as db:
+        refunds = list(
+            await db.scalars(
+                select(Refund).where(Refund.tenant_id == test_tenant["id"])
+            )
+        )
+        orders = {
+            order.id: order
+            for order in await db.scalars(
+                select(Order).where(Order.id.in_([baseline_order, candidate_order]))
+            )
+        }
+    # 每个分支只写自己的订单，没有任何跨分支复用。
+    assert {refund.order_id for refund in refunds} == {baseline_order, candidate_order}
+    assert all(refund.status == "awaiting_approval" for refund in refunds)
+    # 各自预占 30 元：一侧的退款草稿没有影响另一侧的可退额度。
+    assert Decimal(str(orders[baseline_order].refunded_amount)) == Decimal("30.00")
+    assert Decimal(str(orders[candidate_order].refunded_amount)) == Decimal("30.00")
+    assert all(order.order_no.startswith("EVAL-prompt-") for order in orders.values())
+
+
+async def test_model_experiment_uses_independent_refund_orders(
+    test_tenant, test_user, postgres_checkpointer, tmp_path
+):
+    dataset_path = _dataset_file(tmp_path, ["A002"])
+
+    comparison = await run_model_experiment(
+        baseline_model_factory=_refund_model_factory,
+        baseline_model_name="model-baseline",
+        candidate_model_factory=_refund_model_factory,
+        candidate_model_name="model-candidate",
+        mode="real",
+        real_model=True,
+        allow_real_model=True,
+        dataset_path=dataset_path,
+        tenant_id=test_tenant["id"],
+        user_id=test_user["id"],
+        session_factory=TestSessionLocal,
+        checkpointer=postgres_checkpointer,
+        output_dir=tmp_path,
+        limit=1,
+    )
+
+    isolation = comparison["isolation"]
+    assert isolation["equivalent"] is True
+    baseline_order = UUID(isolation["branches"]["baseline"]["order_id"])
+    candidate_order = UUID(isolation["branches"]["candidate"]["order_id"])
+    assert baseline_order != candidate_order
+
+    async with TestSessionLocal() as db:
+        refunds = list(
+            await db.scalars(
+                select(Refund).where(
+                    Refund.order_id.in_([baseline_order, candidate_order])
+                )
+            )
+        )
+    assert {refund.order_id for refund in refunds} == {baseline_order, candidate_order}
+    assert isolation["branches"]["baseline"]["order_no"].startswith("EVAL-model-")
+
+
+async def test_failed_experiment_leaves_only_controlled_writes(
+    test_tenant, test_user, postgres_checkpointer, tmp_path
+):
+    """实验失败时只留下带 EVAL- 标识的合成订单，不产生退款/审批/Run。"""
+
+    with pytest.raises(ExperimentExecutionError) as error:
+        await run_prompt_experiment(
+            baseline_prompt=BASELINE_PROMPT,
+            candidate_prompt=CANDIDATE_PROMPTS["concise"],
+            mode="real",
+            allow_real_model=True,
+            # 数据集不存在：环境准备完成后立刻失败。
+            dataset_path=str(tmp_path / "missing-dataset.json"),
+            tenant_id=test_tenant["id"],
+            user_id=test_user["id"],
+            model_factory=_refund_model_factory,
+            model_name="fake-scripted",
+            session_factory=TestSessionLocal,
+            checkpointer=postgres_checkpointer,
+            output_dir=tmp_path,
+        )
+
+    isolation = error.value.isolation
+    assert isolation["source"] == "database"
+    order_ids = [
+        UUID(isolation["branches"][branch]["order_id"])
+        for branch in ("baseline", "candidate")
+    ]
+
+    async with TestSessionLocal() as db:
+        orders = list(
+            await db.scalars(select(Order).where(Order.id.in_(order_ids)))
+        )
+        refunds = list(
+            await db.scalars(
+                select(Refund).where(Refund.tenant_id == test_tenant["id"])
+            )
+        )
+        approvals = list(
+            await db.scalars(
+                select(Approval).where(Approval.tenant_id == test_tenant["id"])
+            )
+        )
+    # 只留下受控的合成订单（便于审计），没有任何业务写入。
+    assert {order.id for order in orders} == set(order_ids)
+    assert all(order.order_no.startswith("EVAL-prompt-") for order in orders)
+    assert refunds == []
+    assert approvals == []
+    assert await _run_for_tenant(test_tenant["id"]) == []
 
 
 # ---------------------------------------------------------------------------

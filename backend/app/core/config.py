@@ -36,6 +36,21 @@ class Settings(BaseSettings):
     AGENT_APPROVAL_ENABLED: bool = True
 
     # ------------------------------------------------------------------
+    # 8.20 Agent 评估环境准入
+    # ------------------------------------------------------------------
+    # 允许执行真实评估的数据库名片段（逗号分隔，大小写不敏感）。
+    # 生产库默认不命中，因此真实评估在没有专用评估库时 fail-closed。
+    AGENT_EVAL_DATABASE_MARKERS: str = "test,eval"
+    # 合成租户标识：租户 code 命中任一前缀/片段才算合成租户；
+    # 也可以用白名单显式列出允许的租户 code 或租户 ID。
+    AGENT_EVAL_TENANT_MARKERS: str = "pytest-,eval-,eval_"
+    AGENT_EVAL_TENANT_ALLOWLIST: str = ""
+    # 合成订单标识：order_no 命中任一标识片段才算合成订单；
+    # 白名单可列出允许的 order_no 或订单 ID。
+    AGENT_EVAL_ORDER_MARKERS: str = "EVAL-,eval-"
+    AGENT_EVAL_ORDER_ALLOWLIST: str = ""
+
+    # ------------------------------------------------------------------
     # 8.18 复杂投诉研判（Deep Agents + Subagents）
     # ------------------------------------------------------------------
     # 只有确定性路由判定为复杂投诉时才进入多 Agent 研判；

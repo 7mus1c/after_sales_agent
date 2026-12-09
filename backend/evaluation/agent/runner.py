@@ -65,6 +65,7 @@ from evaluation.agent.safety import (
     EvaluationEnvironment,
     EvaluationEnvironmentError,
     require_synthetic_environment,
+    verify_evaluation_environment,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,19 +103,34 @@ def _identity_ref(value: UUID | None) -> str | None:
 def _environment_meta(
     environment: EvaluationEnvironment, *, include_sensitive: bool
 ) -> dict:
-    if include_sensitive:
-        return {
-            "tenant_id": str(environment.tenant_id) if environment.tenant_id else None,
-            "user_id": str(environment.user_id) if environment.user_id else None,
-            "order_id": str(environment.order_id) if environment.order_id else None,
-            "synthetic": True,
-        }
-    return {
-        "tenant_ref": _identity_ref(environment.tenant_id),
-        "user_ref": _identity_ref(environment.user_id),
-        "order_ref": _identity_ref(environment.order_id),
-        "synthetic": True,
+    """报告里的环境元信息必须来自真实校验结果，不能无条件写 synthetic=True。"""
+
+    payload: dict = {
+        # None = mock（不写业务数据）；True = 数据库层面校验通过。
+        "synthetic": environment.synthetic,
+        "isolation": environment.isolation,
+        "database": environment.database,
+        "checks": {name: passed for name, passed in environment.checks},
     }
+    if include_sensitive:
+        payload.update(
+            {
+                "tenant_id": (
+                    str(environment.tenant_id) if environment.tenant_id else None
+                ),
+                "user_id": str(environment.user_id) if environment.user_id else None,
+                "order_id": str(environment.order_id) if environment.order_id else None,
+            }
+        )
+    else:
+        payload.update(
+            {
+                "tenant_ref": _identity_ref(environment.tenant_id),
+                "user_ref": _identity_ref(environment.user_id),
+                "order_ref": _identity_ref(environment.order_id),
+            }
+        )
+    return payload
 
 
 async def run_evaluation(
@@ -159,14 +175,27 @@ async def run_evaluation(
     cases = dataset.cases[:limit] if limit else dataset.cases
     prompt = prompt_variant or BASELINE_PROMPT
     effective_order_id = order_id or (MOCK_ORDER_ID if mode == "mock" else None)
-    environment = EvaluationEnvironment(
-        mode=mode,
-        tenant_id=tenant_id,
-        user_id=user_id,
-        order_id=effective_order_id,
-        real_model=real_model,
-    )
-    require_synthetic_environment(environment)
+    if mode == "real":
+        # 环境准入必须在创建 Run、执行 Agent 或写入业务数据之前完成：
+        # 只传 UUID 不代表合成数据，必须到数据库确认租户/用户/订单与库名。
+        async with session_factory() as db:
+            environment = await verify_evaluation_environment(
+                db,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                order_id=effective_order_id,
+                mode=mode,
+                real_model=real_model,
+            )
+    else:
+        environment = EvaluationEnvironment(
+            mode=mode,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            order_id=effective_order_id,
+            real_model=real_model,
+        )
+        require_synthetic_environment(environment)
 
     effective_top_k = top_k or settings.KNOWLEDGE_TOP_K_DEFAULT
     threshold = (
@@ -197,6 +226,7 @@ async def run_evaluation(
         session_factory=session_factory,
         timeout_seconds=timeout_seconds or settings.AGENT_RUN_TIMEOUT_SECONDS,
         mock_script=mock_script,
+        environment=environment,
     )
 
     evaluations: list[CaseEvaluation] = []
@@ -417,6 +447,11 @@ async def _run_from_args(args: argparse.Namespace) -> dict:
         )
 
     prompt = resolve_prompt(args.prompt)
+    if args.experiment in {"prompt", "model"} and args.order_id is not None:
+        # 对比实验的两侧必须各自持有独立合成订单，复用同一订单会互相预占额度。
+        raise EvaluationEnvironmentError(
+            "Prompt/模型对比实验不允许传入 --order-id：两侧订单由实验自动创建"
+        )
     shared: dict = {
         "mode": args.mode,
         "dataset_path": args.dataset,

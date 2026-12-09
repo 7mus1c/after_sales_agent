@@ -49,7 +49,11 @@ from evaluation.agent.metrics import (
     ToolCallRecord,
 )
 from evaluation.agent.prompts import PromptVariant, build_graph_with_prompt
-from evaluation.agent.safety import block_payout_writes
+from evaluation.agent.safety import (
+    EvaluationEnvironment,
+    block_payout_writes,
+    restrict_draft_writes_to_order,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -300,6 +304,7 @@ class AgentEvaluationExecutor:
     session_factory: Any = AsyncSessionLocal
     timeout_seconds: int = 120
     mock_script: MockScript | None = None
+    environment: EvaluationEnvironment | None = None
 
     async def run_case(self, case: AgentEvalCase) -> CaseObservation:
         if self.mode == "mock":
@@ -314,6 +319,9 @@ class AgentEvaluationExecutor:
     # ------------------------------------------------------------------
 
     async def _run_production(self, case: AgentEvalCase) -> CaseObservation:
+        if self.environment is None or self.environment.synthetic is not True:
+            # 第二道闸门：没通过数据库层面的合成环境校验，绝不进入生产链路。
+            raise RuntimeError("真实链路必须在可验证的合成环境中执行。")
         if (
             self.tenant_id is None
             or self.user_id is None
@@ -340,8 +348,10 @@ class AgentEvaluationExecutor:
 
         started = time.perf_counter()
         with block_payout_writes() as blocked:
-            with worker_session_factory(self.session_factory):
-                await agent_runs.execute_run(graph, claimed, self.timeout_seconds)
+            # 退款/换货草稿在审批前提交事务，必须限制在本次校验的合成订单上。
+            with restrict_draft_writes_to_order(self.order_id) as off_order_writes:
+                with worker_session_factory(self.session_factory):
+                    await agent_runs.execute_run(graph, claimed, self.timeout_seconds)
         latency_ms = (time.perf_counter() - started) * 1000
 
         return await self._collect(
@@ -350,7 +360,7 @@ class AgentEvaluationExecutor:
             run_id=claimed.id,
             attempt=claimed.attempt,
             latency_ms=latency_ms,
-            blocked_writes=len(blocked),
+            blocked_writes=len(blocked) + len(off_order_writes),
         )
 
     def _failed_observation(
