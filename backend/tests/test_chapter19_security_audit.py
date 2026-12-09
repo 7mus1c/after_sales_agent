@@ -1110,3 +1110,271 @@ async def test_ticket_audit_not_created_for_read_only_access(
             .where(Ticket.tenant_id == tenant_id)
         )
     assert ticket_count == 1
+
+
+# --------------------------------------------------------------------------
+# 快照递归脱敏（读数据库实际存储结果，不看函数返回值）
+# --------------------------------------------------------------------------
+
+
+async def test_audit_snapshot_recursion_sanitizes_nested_pii_and_credentials(
+    test_tenant, test_user
+):
+    """列表、嵌套字典、多层凭证字段都必须脱敏或丢弃。"""
+
+    tenant_id, user_id = test_tenant["id"], test_user["id"]
+
+    snapshot = {
+        "status": "closed",
+        # 顶层敏感值：键名正常，值里的手机号必须被打码。
+        "customer_phone": "13812345678",
+        # 列表里嵌套字典：不能再被 str() 之后原样保存。
+        "items": [
+            {"sku": "SKU-1", "note": "客户电话 13900001111"},
+            {"sku": "SKU-2", "contact_phone": "13700002222"},
+        ],
+        # 同一层级混合合法字段与凭证字段。
+        "credentials": {
+            "access_token": "tok-should-not-appear",
+            "api_key": "sk-should-not-appear",
+        },
+        "auth": {"authorization": "Bearer hidden-token", "scheme": "bearer"},
+        "profile": {"password": "p@ss-should-not-appear", "nickname": "小明"},
+        # 多层级 Token：中间层只剩敏感键时整棵子树丢弃。
+        "token_chain": {"level2": {"access_token": "deep-token-should-not-appear"}},
+        # 不支持的结构（set）安全丢弃。
+        "weird": {1, 2, 3},
+    }
+
+    async with TestSessionLocal() as db:
+        row = await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=user_id,
+            action="refund.created",
+            resource_type="refund",
+            after_snapshot=snapshot,
+        )
+        audit_id = row.id
+        await db.commit()
+
+    # 重新开一个 Session，断言数据库里真正存下来的内容。
+    async with TestSessionLocal() as db:
+        stored = await db.get(AuditLog, audit_id)
+        persisted = stored.after_snapshot
+
+    dumped = str(persisted)
+    for leaked in (
+        "13812345678",
+        "13900001111",
+        "13700002222",
+        "tok-should-not-appear",
+        "sk-should-not-appear",
+        "hidden-token",
+        "p@ss-should-not-appear",
+        "deep-token-should-not-appear",
+    ):
+        assert leaked not in dumped
+
+    # 合法字段必须保留，不能因为递归清洗被整体丢掉。
+    assert persisted["status"] == "closed"
+    assert [item["sku"] for item in persisted["items"]] == ["SKU-1", "SKU-2"]
+    assert persisted["auth"]["scheme"] == "bearer"
+    assert persisted["profile"]["nickname"] == "小明"
+
+    # 敏感键在多层级都被移除。
+    assert "authorization" not in persisted["auth"]
+    assert "password" not in persisted["profile"]
+    assert "credentials" not in persisted
+    assert "token_chain" not in persisted
+    assert "weird" not in persisted
+
+
+async def test_audit_snapshot_drops_deeply_nested_structure(test_tenant, test_user):
+    """超过深度上限的子树整体丢弃，不能藏住敏感值。"""
+
+    tenant_id, user_id = test_tenant["id"], test_user["id"]
+    snapshot = {
+        "status": "closed",
+        "deep": {
+            "l2": {
+                "l3": {
+                    "l4": {
+                        # 已超过 _MAX_DEPTH，整条分支必须消失。
+                        "hidden_phone": "13600003333",
+                        "hidden_token": "deep-token",
+                    }
+                }
+            }
+        },
+    }
+
+    async with TestSessionLocal() as db:
+        row = await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=user_id,
+            action="refund.created",
+            resource_type="refund",
+            after_snapshot=snapshot,
+        )
+        audit_id = row.id
+        await db.commit()
+
+    async with TestSessionLocal() as db:
+        stored = await db.get(AuditLog, audit_id)
+        persisted = stored.after_snapshot
+
+    assert persisted["status"] == "closed"
+    assert "deep" not in persisted
+    assert "13600003333" not in str(persisted)
+
+
+# --------------------------------------------------------------------------
+# AuditLog ↔ AgentRun 租户一致性
+# --------------------------------------------------------------------------
+
+
+async def _new_run(tenant_id, user_id, message="审计 Run 关联") -> AgentRun:
+    async with TestSessionLocal() as db:
+        run = AgentRun(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            message=message,
+            status=AgentRunStatus.RUNNING,
+            attempt=1,
+        )
+        db.add(run)
+        await db.commit()
+        await db.refresh(run)
+        return run
+
+
+async def test_audit_run_association_same_tenant_succeeds(test_tenant, test_user):
+    """同租户 Run 允许关联，落库后 run_id 保持一致。"""
+
+    tenant_id, user_id = test_tenant["id"], test_user["id"]
+    run = await _new_run(tenant_id, user_id)
+
+    async with TestSessionLocal() as db:
+        row = await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=user_id,
+            action=audit_service.TOOL_EXECUTED,
+            resource_type="tool_execution",
+            run_id=run.id,
+        )
+        audit_id = row.id
+        await db.commit()
+
+    async with TestSessionLocal() as db:
+        stored = await db.get(AuditLog, audit_id)
+    assert stored.run_id == run.id
+
+
+async def test_audit_run_association_rejects_missing_run(test_tenant, test_user):
+    """不存在的 Run 必须拒绝，且不产生审计记录。"""
+
+    tenant_id, user_id = test_tenant["id"], test_user["id"]
+    missing_run_id = uuid.uuid4()
+
+    async with TestSessionLocal() as db:
+        with pytest.raises(ValueError, match="不存在"):
+            await audit_service.record_audit(
+                db,
+                tenant_id=tenant_id,
+                actor_id=user_id,
+                action=audit_service.TOOL_EXECUTED,
+                resource_type="tool_execution",
+                run_id=missing_run_id,
+            )
+        await db.rollback()
+
+    async with TestSessionLocal() as db:
+        count = await db.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .where(AuditLog.tenant_id == tenant_id)
+        )
+    assert count == 0
+
+
+async def test_audit_run_association_rejects_other_tenant_run(
+    test_tenant, test_user
+):
+    """其他租户的 Run 必须拒绝，失败后不留审计记录。"""
+
+    tenant_id, user_id = test_tenant["id"], test_user["id"]
+    other = await _create_other_tenant_agent()
+    other_run: AgentRun | None = None
+    try:
+        other_run = await _new_run(
+            other["tenant_id"], other["user_id"], message="其他租户的 Run"
+        )
+
+        async with TestSessionLocal() as db:
+            with pytest.raises(ValueError, match="不属于当前租户"):
+                await audit_service.record_audit(
+                    db,
+                    tenant_id=tenant_id,
+                    actor_id=user_id,
+                    action=audit_service.TOOL_EXECUTED,
+                    resource_type="tool_execution",
+                    run_id=other_run.id,
+                )
+            await db.rollback()
+
+        async with TestSessionLocal() as db:
+            own_count = await db.scalar(
+                select(func.count())
+                .select_from(AuditLog)
+                .where(AuditLog.tenant_id == tenant_id)
+            )
+            other_count = await db.scalar(
+                select(func.count())
+                .select_from(AuditLog)
+                .where(AuditLog.tenant_id == other["tenant_id"])
+            )
+        assert own_count == 0
+        assert other_count == 0
+    finally:
+        if other_run is not None:
+            async with TestSessionLocal() as db:
+                run_row = await db.get(AgentRun, other_run.id)
+                if run_row is not None:
+                    await db.delete(run_row)
+                    await db.commit()
+        await _drop_other_tenant(other)
+
+
+async def test_audit_survives_run_deletion_with_null_run_id(
+    test_tenant, test_user
+):
+    """Run 删除后审计必须保留，只把 run_id 置空（不被级联删除）。"""
+
+    tenant_id, user_id = test_tenant["id"], test_user["id"]
+    run = await _new_run(tenant_id, user_id)
+
+    async with TestSessionLocal() as db:
+        row = await audit_service.record_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=user_id,
+            action=audit_service.TOOL_EXECUTED,
+            resource_type="tool_execution",
+            run_id=run.id,
+        )
+        audit_id = row.id
+        await db.commit()
+
+    async with TestSessionLocal() as db:
+        run_row = await db.get(AgentRun, run.id)
+        await db.delete(run_row)
+        await db.commit()
+
+    async with TestSessionLocal() as db:
+        stored = await db.get(AuditLog, audit_id)
+    assert stored is not None
+    assert stored.run_id is None
+    assert stored.action == audit_service.TOOL_EXECUTED

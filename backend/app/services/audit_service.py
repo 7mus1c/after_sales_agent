@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.agent_run import AgentRun
 from app.models.audit_log import AuditLog, AuditResult
 from app.services.trace_sanitizer import sanitize_text
 
@@ -49,6 +51,8 @@ TOOL_EXECUTED = "tool.executed"
 _MAX_KEYS = 20
 _MAX_TEXT = 200
 _MAX_LIST_ITEMS = 20
+# 快照最大嵌套深度：超过的子树整体丢弃，避免用深结构绕过清洗。
+_MAX_DEPTH = 4
 _MAX_ACTION_LENGTH = 100
 _MAX_RESOURCE_TYPE_LENGTH = 50
 
@@ -82,45 +86,62 @@ def _clean_text(value: str) -> str:
     return text[:_MAX_TEXT]
 
 
+# 用一个独立哨兵表示「这个值不安全 / 不支持，整段丢弃」，
+# 与合法的 None 区分开，避免把丢弃误当成业务上的空值。
+_DROP = object()
+
+
+def _clean_value(value: Any, *, depth: int) -> Any:
+    """递归清洗任意层级的快照值。
+
+    规则：
+    - 字符串一律走 ``sanitize_text``，任何层级都不例外；
+    - 每个层级的键名都过敏感词过滤（Token / Password / API Key 等）；
+    - 列表里的字典继续递归，绝不用 ``str()`` 兜底；
+    - 超过 ``_MAX_DEPTH`` 的子树、未知对象、不可序列化结构直接丢弃。
+    """
+
+    if depth > _MAX_DEPTH:
+        return _DROP
+    # bool 是 int 子类，必须先判断。
+    if isinstance(value, bool) or isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        return _clean_text(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, dict):
+        nested: dict[str, Any] = {}
+        for key, item in list(value.items())[:_MAX_KEYS]:
+            if not isinstance(key, str) or not key:
+                continue
+            if _is_sensitive_key(key):
+                continue
+            cleaned = _clean_value(item, depth=depth + 1)
+            if cleaned is not _DROP:
+                nested[key] = cleaned
+        return nested or _DROP
+    if isinstance(value, (list, tuple)):
+        items: list[Any] = []
+        for item in list(value)[:_MAX_LIST_ITEMS]:
+            cleaned = _clean_value(item, depth=depth + 1)
+            if cleaned is not _DROP:
+                items.append(cleaned)
+        return items or _DROP
+    if isinstance(value, Decimal):
+        # 金额等 Decimal 转字符串，避免 JSONB 序列化丢精度。
+        return _clean_text(str(value))
+    # 其他自定义对象 / set / bytes 等不支持的结构：安全丢弃。
+    return _DROP
+
+
 def _clean_snapshot(value: Any) -> dict | None:
-    """把业务摘要裁剪成「标量 + 一层结构」，其余一律丢弃。"""
+    """只接受字典快照，其余类型一律丢弃。"""
 
     if not isinstance(value, dict):
         return None
-
-    cleaned: dict[str, Any] = {}
-    for key, item in list(value.items())[:_MAX_KEYS]:
-        if not isinstance(key, str) or not key:
-            continue
-        # 凭证 / 密钥类字段直接丢弃，不做「先存后脱敏」。
-        if _is_sensitive_key(key):
-            continue
-        if isinstance(item, bool) or isinstance(item, (int, float)):
-            cleaned[key] = item
-        elif isinstance(item, str):
-            cleaned[key] = _clean_text(item)
-        elif isinstance(item, (list, tuple)):
-            cleaned[key] = [
-                _clean_text(entry) if isinstance(entry, str) else str(entry)[:_MAX_TEXT]
-                for entry in list(item)[:_MAX_LIST_ITEMS]
-            ]
-        elif isinstance(item, dict):
-            # 只允许一层嵌套：更深的业务对象不属于审计摘要。
-            nested = {
-                str(nested_key): (
-                    _clean_text(nested_value)
-                    if isinstance(nested_value, str)
-                    else str(nested_value)[:_MAX_TEXT]
-                )
-                for nested_key, nested_value in list(item.items())[:_MAX_LIST_ITEMS]
-                if isinstance(nested_key, str)
-                and not _is_sensitive_key(nested_key)
-            }
-            cleaned[key] = nested
-        else:
-            # Decimal 等其他标量统一转字符串，避免 JSONB 序列化失败。
-            cleaned[key] = _clean_text(str(item))
-    return cleaned or None
+    cleaned = _clean_value(value, depth=1)
+    return cleaned if isinstance(cleaned, dict) else None
 
 
 async def record_audit(
@@ -157,6 +178,17 @@ async def record_audit(
         result_value = result
     else:
         raise ValueError("审计 result 只允许 success、failure、denied")
+
+    # 外键只能保证 Run 存在，不能保证它属于当前租户。
+    # 这里按租户校验一次，调用方传入未验证的 run_id 会被直接拒绝。
+    if run_id is not None:
+        run_tenant_id = await db.scalar(
+            select(AgentRun.tenant_id).where(AgentRun.id == run_id)
+        )
+        if run_tenant_id is None:
+            raise ValueError("关联的 Agent Run 不存在")
+        if run_tenant_id != tenant_id:
+            raise ValueError("关联的 Agent Run 不属于当前租户")
 
     row = AuditLog(
         tenant_id=tenant_id,
