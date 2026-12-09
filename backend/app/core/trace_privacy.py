@@ -1,10 +1,12 @@
-"""LangSmith Trace 隐私脱敏：客户端侧白名单，在上传前统一生效。
+"""LangSmith Trace 隐私脱敏：客户端侧「显式结构 + 允许值集合」。
 
-策略是「白名单 + 类型校验」，不是按字段名做黑名单过滤：
+策略不是「字段名看起来安全就保留」，而是：
 
-- 只保留明确允许的诊断字段（业务标识、计数、枚举、模型用量）；
-- 任何未列入白名单的输入 / 输出 / 元数据一律丢弃，即使字段名看起来无害；
-- 白名单字段的值还要通过类型与格式校验，防止「result」这类字段夹带客户正文。
+- inputs / outputs / metadata 只接受一张显式顶层字段表；未知字段直接丢弃；
+- 每个允许字段按自己的结构校验：UUID、枚举允许值、数字、布尔、固定结构；
+- 不递归扫描任意业务对象去找 SAFE_KEYS；模型 token 用量只从明确定义的
+  LangChain 输出路径提取；
+- task_id 使用 HMAC-SHA256 假名化，缺少独立密钥时直接丢弃，绝不降级为普通哈希。
 
 安装方式使用 LangSmith 官方 ``Client(anonymizer=...)``：SDK 在
 ``Client.create_run`` / ``Client.update_run`` 内、真正 HTTP 发送之前调用该函数，
@@ -15,19 +17,54 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import re
+import uuid
 from typing import Any
 
 import langsmith as ls
 
-MAX_DEPTH = 8
 MAX_ITEMS = 50
 
 # 错误文本可能包含堆栈、请求体或密钥，统一替换为固定文案。
 REDACTED_ERROR = "Trace error redacted by privacy policy"
 
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:/\-]{1,120}$")
+# task_id 假名化密钥：独立于 LANGSMITH_API_KEY，不从 Trace 任何字段推导。
+TASK_ID_HMAC_ENV = "LANGSMITH_TASK_ID_HMAC_KEY"
 
+# 以下集合是「允许值」，不是字符格式规则。任何集合外的值一律丢弃。
+_AGENT_NAME_VALUES = frozenset(
+    {
+        "ticket_agent",
+        "complaint_triage_supervisor",
+        "complaint_triage_aggregation",
+        "policy_subagent",
+        "logistics_subagent",
+    }
+)
+_AGENT_COMPONENT_VALUES = frozenset({"ticket_agent", "complaint_triage"})
+_ARCHITECTURE_VALUES = frozenset({"single_agent", "multi_agent"})
+_PROTOCOL_VERSION_VALUES = frozenset({"1.0"})
+_PROMPT_VERSION_VALUES = frozenset({"8.18-v1"})
+_MODEL_VALUES = frozenset({"deepseek-flash", "scripted"})
+_LS_PROVIDER_VALUES = frozenset({"deepseek", "scriptedmodel"})
+_LS_INTEGRATION_VALUES = frozenset(
+    {"langchain_chat_model", "langgraph", "deepagents", "langchain_create_agent"}
+)
+_LANGGRAPH_NODE_VALUES = frozenset(
+    {
+        "agent",
+        "tools",
+        "complete",
+        "error",
+        "model",
+        "PatchToolCallsMiddleware.before_agent",
+        "PatchToolCallsMiddleware.after_agent",
+        "_ParentNotifierMiddleware.before_agent",
+        "_ParentNotifierMiddleware.after_agent",
+    }
+)
 _STATUS_VALUES = frozenset(
     {
         "succeeded",
@@ -42,7 +79,6 @@ _STATUS_VALUES = frozenset(
         "timeout",
     }
 )
-_ARCHITECTURE_VALUES = frozenset({"single_agent", "multi_agent"})
 
 # token / 成本类字段：只保留数字结构，字符串一律丢弃。
 _USAGE_KEYS = frozenset(
@@ -54,6 +90,27 @@ _USAGE_KEYS = frozenset(
         "total_tokens",
         "input_token_details",
         "output_token_details",
+        "input_cost",
+        "output_cost",
+        "total_cost",
+    }
+)
+
+# usage 子树里允许出现的键；仍然是显式集合，不用通用 ASCII 规则证明安全。
+_USAGE_DETAIL_KEYS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "input_token_details",
+        "output_token_details",
+        "cache_read",
+        "cache_creation",
+        "cached_tokens",
+        "audio_tokens",
+        "reasoning_tokens",
         "input_cost",
         "output_cost",
         "total_cost",
@@ -86,8 +143,18 @@ _BOOL_KEYS = frozenset(
     }
 )
 
-# 标识 / 名称类字段：值必须通过 ASCII 标识符校验，避免夹带客户正文。
-_IDENTIFIER_KEYS = frozenset(
+# task_id 的结构约束：只允许已知任务前缀；后缀不会被上传，只参与 HMAC。
+_TASK_ID_RE = re.compile(
+    r"^(?:t-(?:policy|logistics)|(?:policy|logistics|missing)-[A-Za-z0-9_.:/\-]{1,120})$"
+)
+
+_HANDOFF_KEYS = frozenset({"task_id", "agent_name", "status"})
+
+# inputs / outputs / metadata 共用的顶层字段表；只在顶层匹配，不向下递归搜索。
+SAFE_KEYS = frozenset().union(
+    _USAGE_KEYS,
+    _NUMERIC_KEYS,
+    _BOOL_KEYS,
     {
         "agent_run_id",
         "agent_name",
@@ -103,18 +170,12 @@ _IDENTIFIER_KEYS = frozenset(
         "ls_integration",
         "langgraph_node",
         "langgraph_step",
-    }
-)
-
-_HANDOFF_KEYS = frozenset({"task_id", "agent_name", "status"})
-
-# 所有允许出现的键（inputs / outputs / metadata 共用同一份白名单）。
-SAFE_KEYS = frozenset().union(
-    _USAGE_KEYS,
-    _NUMERIC_KEYS,
-    _BOOL_KEYS,
-    _IDENTIFIER_KEYS,
-    {"status", "triage_status", "complaint_triage_status", "task_ids", "handoffs"},
+        "status",
+        "triage_status",
+        "complaint_triage_status",
+        "task_ids",
+        "handoffs",
+    },
 )
 
 _DROP = object()
@@ -124,52 +185,75 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _clean_identifier(value: Any) -> Any:
-    if isinstance(value, str) and _IDENTIFIER_RE.match(value):
+def _clean_allowed(value: Any, allowed: frozenset[str]) -> Any:
+    """按允许值集合校验，字符串格式正确但不在集合内同样丢弃。"""
+
+    if isinstance(value, str) and value in allowed:
         return value
     return _DROP
 
 
-def _pseudonymize_task_id(value: str) -> str:
-    """task_id 可能由业务 ID 拼成（如订单号），上传前统一替换为稳定假名。
+def _clean_agent_run_id(value: Any) -> Any:
+    """agent_run_id 必须是规范 UUID（允许大小写输入，统一输出小写）。"""
 
-    同一 Trace 内相同 task_id 得到相同假名，仍可用于对齐父子节点与交接，
-    但无法从 LangSmith 反推出订单号等业务标识。
-    """
+    if not isinstance(value, str):
+        return _DROP
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError, AttributeError, TypeError:
+        return _DROP
+    if str(parsed) != value.lower():
+        return _DROP
+    return str(parsed)
 
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+def _clean_langgraph_step(value: Any) -> Any:
+    """图步骤号是非负整数，不接受任何字符串。"""
+
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return _DROP
+
+
+def _hmac_key() -> bytes | None:
+    raw = os.environ.get(TASK_ID_HMAC_ENV)
+    if not raw:
+        return None
+    return raw.encode("utf-8")
+
+
+def _pseudonymize_task_id(value: str, key: bytes) -> str:
+    """HMAC-SHA256 假名：相同密钥 + 相同 task_id 稳定，不同密钥互不相同。"""
+
+    digest = hmac.new(key, value.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"task-{digest}"
 
 
 def _clean_task_id(value: Any) -> Any:
-    if isinstance(value, str) and _IDENTIFIER_RE.match(value):
-        return _pseudonymize_task_id(value)
-    return _DROP
+    # 没有独立密钥时 fail-closed：宁可丢掉 task_id，也不退化成普通哈希。
+    if not isinstance(value, str) or not _TASK_ID_RE.fullmatch(value):
+        return _DROP
+    key = _hmac_key()
+    if key is None:
+        return _DROP
+    return _pseudonymize_task_id(value, key)
 
 
 def _clean_status(value: Any) -> Any:
-    if isinstance(value, str) and value in _STATUS_VALUES:
-        return value
-    return _DROP
-
-
-def _clean_architecture(value: Any) -> Any:
-    if isinstance(value, str) and value in _ARCHITECTURE_VALUES:
-        return value
-    return _DROP
+    return _clean_allowed(value, _STATUS_VALUES)
 
 
 def _numeric_tree(value: Any, depth: int = 0) -> Any:
-    """只保留数字结构（token 用量等），任何字符串 / 其他类型都丢弃。"""
+    """只保留 token 数字结构；键也必须来自 usage 允许集合。"""
 
-    if depth > MAX_DEPTH:
+    if depth > MAX_ITEMS:
         return _DROP
     if _is_number(value):
         return value
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for key, item in list(value.items())[:MAX_ITEMS]:
-            if not isinstance(key, str) or not _IDENTIFIER_RE.match(key):
+            if not isinstance(key, str) or key not in _USAGE_DETAIL_KEYS:
                 continue
             nested = _numeric_tree(item, depth + 1)
             if nested is not _DROP:
@@ -188,11 +272,10 @@ def _numeric_tree(value: Any, depth: int = 0) -> Any:
 def _clean_task_ids(value: Any) -> Any:
     if not isinstance(value, list):
         return _DROP
-    return [
-        cleaned
-        for item in value[:MAX_ITEMS]
-        if (cleaned := _clean_task_id(item)) is not _DROP
+    cleaned = [
+        item for raw in value[:MAX_ITEMS] if (item := _clean_task_id(raw)) is not _DROP
     ]
+    return cleaned or _DROP
 
 
 def _clean_handoffs(value: Any) -> Any:
@@ -211,23 +294,45 @@ def _clean_handoffs(value: Any) -> Any:
             elif key == "task_id":
                 candidate = _clean_task_id(item[key])
             else:
-                candidate = _clean_identifier(item[key])
+                candidate = _clean_allowed(item[key], _AGENT_NAME_VALUES)
             if candidate is not _DROP:
                 entry[key] = candidate
         if entry:
             cleaned.append(entry)
-    return cleaned
+    return cleaned or _DROP
 
 
 def _clean_value(key: str, value: Any) -> Any:
+    """每个字段使用自己的校验器；不存在通用标识符通道。"""
+
     if key in _USAGE_KEYS:
         return _numeric_tree(value)
     if key in _NUMERIC_KEYS:
         return value if _is_number(value) else _DROP
     if key in _BOOL_KEYS:
         return value if isinstance(value, bool) else _DROP
+    if key == "agent_run_id":
+        return _clean_agent_run_id(value)
+    if key == "agent_name":
+        return _clean_allowed(value, _AGENT_NAME_VALUES)
+    if key == "agent_component":
+        return _clean_allowed(value, _AGENT_COMPONENT_VALUES)
     if key == "architecture":
-        return _clean_architecture(value)
+        return _clean_allowed(value, _ARCHITECTURE_VALUES)
+    if key in {"protocol_version", "triage_protocol_version"}:
+        return _clean_allowed(value, _PROTOCOL_VERSION_VALUES)
+    if key == "prompt_version":
+        return _clean_allowed(value, _PROMPT_VERSION_VALUES)
+    if key in {"model", "ls_model_name"}:
+        return _clean_allowed(value, _MODEL_VALUES)
+    if key == "ls_provider":
+        return _clean_allowed(value, _LS_PROVIDER_VALUES)
+    if key == "ls_integration":
+        return _clean_allowed(value, _LS_INTEGRATION_VALUES)
+    if key == "langgraph_node":
+        return _clean_allowed(value, _LANGGRAPH_NODE_VALUES)
+    if key == "langgraph_step":
+        return _clean_langgraph_step(value)
     if key in {"status", "triage_status", "complaint_triage_status"}:
         return _clean_status(value)
     if key == "task_id":
@@ -236,33 +341,44 @@ def _clean_value(key: str, value: Any) -> Any:
         return _clean_task_ids(value)
     if key == "handoffs":
         return _clean_handoffs(value)
-    if key in _IDENTIFIER_KEYS:
-        return _clean_identifier(value)
     return _DROP
 
 
-def _collect(data: Any, output: dict[str, Any], depth: int) -> None:
-    if depth > MAX_DEPTH:
-        return
-    if isinstance(data, dict):
-        for key, value in list(data.items())[:MAX_ITEMS]:
-            if not isinstance(key, str):
+def _collect_llm_usage(payload: dict[str, Any], output: dict[str, Any]) -> None:
+    """只从 LangChain 明确的 LLM 输出路径提取 token 用量。
+
+    允许的路径是 ``generations[*][*].message.kwargs.usage_metadata`` 与
+    ``llm_output.token_usage``；不会遍历其他业务对象去找 usage 字段。
+    """
+
+    generations = payload.get("generations")
+    if isinstance(generations, list):
+        for group in generations[:MAX_ITEMS]:
+            if not isinstance(group, list):
                 continue
-            if key in SAFE_KEYS:
-                if key in output:
+            for generation in group[:MAX_ITEMS]:
+                if not isinstance(generation, dict):
                     continue
-                cleaned = _clean_value(key, value)
+                message = generation.get("message")
+                if not isinstance(message, dict):
+                    continue
+                kwargs = message.get("kwargs")
+                if not isinstance(kwargs, dict) or "usage_metadata" not in kwargs:
+                    continue
+                cleaned = _numeric_tree(kwargs["usage_metadata"])
                 if cleaned is not _DROP:
-                    output[key] = cleaned
-            elif isinstance(value, (dict, list)):
-                _collect(value, output, depth + 1)
-    elif isinstance(data, list):
-        for item in data[:MAX_ITEMS]:
-            _collect(item, output, depth + 1)
+                    output["usage_metadata"] = cleaned
+                    break
+
+    llm_output = payload.get("llm_output")
+    if isinstance(llm_output, dict) and "token_usage" in llm_output:
+        cleaned = _numeric_tree(llm_output["token_usage"])
+        if cleaned is not _DROP:
+            output["token_usage"] = cleaned
 
 
 def sanitize_trace_payload(payload: Any) -> Any:
-    """LangSmith ``anonymizer`` 入口：发送前把 Run 载荷裁剪为安全白名单。
+    """LangSmith ``anonymizer`` 入口：发送前把 Run 载荷裁剪为显式安全结构。
 
     入参可能是 inputs、outputs、metadata，或 ``{"error": "..."}``；
     出参保持 dict，避免 SDK 在发送阶段再遇到不可序列化对象。
@@ -272,19 +388,48 @@ def sanitize_trace_payload(payload: Any) -> Any:
         return {}
     if set(payload.keys()) == {"error"}:
         return {"error": REDACTED_ERROR}
+
     output: dict[str, Any] = {}
-    _collect(payload, output, 0)
+    for key, value in list(payload.items())[:MAX_ITEMS]:
+        if not isinstance(key, str) or key not in SAFE_KEYS:
+            continue
+        cleaned = _clean_value(key, value)
+        if cleaned is not _DROP:
+            output[key] = cleaned
+    _collect_llm_usage(payload, output)
     return output
 
 
 # 官方 anonymizer 覆盖 inputs / outputs / metadata / error，但不覆盖下列字段：
+# - extra.invocation_params：LangChain 会写入模型调用参数（langsmith 0.16.10 的
+#   on_chat_model_start → RunTree.extra），SDK 不会对其做匿名化；
+# - extra.options / batch_size / tool_call_id 等：无法证明不含动态客户信息；
 # - serialized：自定义 Runnable 可能把业务对象序列化进去；
 # - attachments：可能携带文件内容；
-# - events：事件载荷不由 anonymizer 处理；
+# - events：事件载荷不经 anonymizer；
 # - authorization / cookie：请求级凭证，不应出现在 Trace 载荷里。
 _SENSITIVE_RUN_KWARGS = frozenset(
-    {"serialized", "attachments", "events", "authorization", "cookie"}
+    {
+        "serialized",
+        "attachments",
+        "events",
+        "authorization",
+        "cookie",
+        "invocation_params",
+    }
 )
+
+
+def _sanitize_run_extra(extra: Any) -> dict[str, Any]:
+    """extra 只保留 metadata；其余字段留给 SDK 注入的固定 runtime。
+
+    metadata 本身交给 SDK 的 anonymizer 处理，避免在这里二次 HMAC 化 task_id。
+    """
+
+    if not isinstance(extra, dict):
+        return {}
+    metadata = extra.get("metadata")
+    return {"metadata": metadata} if isinstance(metadata, dict) else {}
 
 
 class PrivacyClient(ls.Client):
@@ -297,9 +442,11 @@ class PrivacyClient(ls.Client):
     def create_run(self, *args: Any, **kwargs: Any) -> None:
         for key in _SENSITIVE_RUN_KWARGS:
             kwargs.pop(key, None)
+        kwargs["extra"] = _sanitize_run_extra(kwargs.get("extra"))
         return super().create_run(*args, **kwargs)
 
     def update_run(self, *args: Any, **kwargs: Any) -> None:
         for key in _SENSITIVE_RUN_KWARGS:
             kwargs.pop(key, None)
+        kwargs["extra"] = _sanitize_run_extra(kwargs.get("extra"))
         return super().update_run(*args, **kwargs)

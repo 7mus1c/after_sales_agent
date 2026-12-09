@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
+from typing import Any
 from uuid import uuid4
 
 import langsmith as ls
@@ -24,6 +26,7 @@ from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.core.trace_privacy import (
     REDACTED_ERROR,
+    TASK_ID_HMAC_ENV,
     PrivacyClient,
     sanitize_trace_payload,
 )
@@ -48,7 +51,13 @@ SENSITIVE_TOKEN = "Bearer sk-live-SYNTHETIC-SECRET-0001"
 SENSITIVE_API_KEY = "sk-live-SYNTHETICAPIKEY0001"
 SENSITIVE_MCP_TEXT = "已签收，签收人张三丰合成，电话 13800001111，地址上海市徐汇区合成路 88 号"
 
+# 独立 HMAC 密钥只存在于测试进程；上传载荷里一旦出现即为泄漏。
+HMAC_KEY = "synthetic-hmac-key-only-for-tests-0001"
+HMAC_KEY_OTHER = "another-synthetic-hmac-key-only-for-tests-0002"
+
 FORBIDDEN_MARKERS = (
+    HMAC_KEY,
+    HMAC_KEY_OTHER,
     SENSITIVE_NAME,
     SENSITIVE_PHONE,
     SENSITIVE_ADDRESS,
@@ -70,6 +79,7 @@ def trace_upload_recorder(monkeypatch: pytest.MonkeyPatch):
     的匿名化阶段，是压缩上传前的最终数据，因此可以证明「发送前已脱敏」。
     """
 
+    monkeypatch.setenv(TASK_ID_HMAC_ENV, HMAC_KEY)
     client = PrivacyClient(
         api_key="test-key",
         api_url="http://127.0.0.1:9",
@@ -102,6 +112,65 @@ def _assert_no_sensitive(payload, context: str) -> None:
 
 def _uploaded_by_name(uploaded: list[dict], name: str) -> list[dict]:
     return [payload for payload in uploaded if payload.get("name") == name]
+
+
+def _upload_probe(
+    uploaded: list[dict],
+    payload: dict,
+    *,
+    name: str = "privacy_probe",
+    run_type: str = "chain",
+    location: str = "inputs",
+    extra: dict | None = None,
+) -> dict:
+    """走完整 SDK create_run → anonymizer → 上传边界，返回最终载荷。"""
+
+    client = ls.run_trees.get_cached_client()
+    run_extra = {} if extra is None else extra
+    if location == "metadata":
+        run_extra["metadata"] = payload
+        payload = {}
+    client.create_run(
+        name,
+        payload,
+        run_type,
+        project_name="test",
+        extra=run_extra,
+    )
+    matches = _uploaded_by_name(uploaded, name)
+    assert matches, "探针 Run 没有经过上传边界"
+    return matches[-1]
+
+
+def _upload_probe_update(
+    uploaded: list[dict],
+    *,
+    outputs: dict | None = None,
+    extra: dict | None = None,
+) -> dict:
+    """同样覆盖 update_run：它没有经过 _run_transform，单独验证。"""
+
+    client = ls.run_trees.get_cached_client()
+    before = len(uploaded)
+    client.update_run(
+        uuid4(),
+        outputs=outputs or {"success": True},
+        extra={} if extra is None else extra,
+    )
+    assert len(uploaded) > before, "探针 update 没有经过上传边界"
+    return uploaded[-1]
+
+
+def _uploaded_metadata(uploaded: list[dict], run_id: Any) -> dict:
+    """取某个 Run 在上传边界上的最终 metadata（忽略空的 update 载荷）。"""
+
+    for item in reversed(uploaded):
+        if str(item.get("id")) != str(run_id):
+            continue
+        metadata = (item.get("extra") or {}).get("metadata") or {}
+        if metadata:
+            return metadata
+    pytest.fail(f"Run {run_id} 没有上传任何 metadata")
 
 
 def _walk(run: RunTree, depth: int = 0) -> list[tuple[int, RunTree]]:
@@ -374,34 +443,41 @@ async def test_subagent_trees_are_nested_and_isolated(
 
 async def test_trace_metadata_identifies_run_attempt_architecture_and_task(
     monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
 ) -> None:
-    """Trace Metadata 能识别 Run / Attempt / 架构 / 组件 / task_id，且不含密钥。"""
+    """上传后的 Metadata 能识别 Run / Attempt / 架构 / 组件 / task_id。"""
 
     root, _ = await _run_full_trace(monkeypatch)
     ticket_agent = root.child_runs[0]
     supervisor = _by_name(root, "complaint_triage_supervisor")[0]
     aggregation = _by_name(root, "complaint_triage_aggregation")[0]
 
-    assert ticket_agent.metadata["architecture"] == "multi_agent"
-    assert ticket_agent.metadata["agent_name"] == "ticket_agent"
-    assert ticket_agent.metadata["protocol_version"]
-    assert supervisor.metadata["agent_name"] == "complaint_triage_supervisor"
-    assert supervisor.metadata["architecture"] == "multi_agent"
-    # 直接调用研判时 context 已带 Run/Attempt，Supervisor Metadata 必须可识别。
-    assert supervisor.metadata["agent_run_id"]
-    assert supervisor.metadata["agent_attempt"] == 2
+    ticket_metadata = _uploaded_metadata(trace_upload_recorder, ticket_agent.id)
+    supervisor_metadata = _uploaded_metadata(
+        trace_upload_recorder, supervisor.id
+    )
+    aggregation_metadata = _uploaded_metadata(
+        trace_upload_recorder, aggregation.id
+    )
 
-    task_ids = aggregation.metadata["task_ids"]
+    assert ticket_metadata["architecture"] == "multi_agent"
+    assert ticket_metadata["agent_name"] == "ticket_agent"
+    assert ticket_metadata["protocol_version"]
+    assert supervisor_metadata["agent_name"] == "complaint_triage_supervisor"
+    assert supervisor_metadata["architecture"] == "multi_agent"
+    # 直接调用研判时 context 已带 Run/Attempt，Supervisor Metadata 必须可识别。
+    assert supervisor_metadata["agent_run_id"]
+    assert supervisor_metadata["agent_attempt"] == 2
+
+    task_ids = aggregation_metadata["task_ids"]
     assert len(task_ids) == 2
     # task_id 可能由订单号拼成：上传前已被替换为稳定假名。
     assert all(str(task_id).startswith("task-") for task_id in task_ids)
     assert {
-        item["agent_name"] for item in aggregation.metadata["handoffs"]
+        item["agent_name"] for item in aggregation_metadata["handoffs"]
     } == {"policy_subagent", "logistics_subagent"}
 
-    text = json.dumps(
-        [run.metadata for _, run in _walk(root)], ensure_ascii=False
-    ).lower()
+    text = json.dumps(trace_upload_recorder, ensure_ascii=False, default=str).lower()
     for forbidden in ("secret", "password", "api_key", "authorization", "bearer"):
         assert forbidden not in text
 
@@ -843,12 +919,301 @@ def test_configure_installs_redacting_client(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(tracing.settings, "LANGSMITH_API_KEY", "test-key")
     monkeypatch.setattr(tracing.settings, "LANGSMITH_PROJECT", "test-project")
     monkeypatch.setattr(tracing.settings, "LANGSMITH_ENDPOINT", None)
+    monkeypatch.setattr(tracing.settings, "LANGSMITH_TASK_ID_HMAC_KEY", HMAC_KEY)
 
     assert tracing.configure_langsmith_tracing() is True
     assert installed["anonymizer"] is sanitize_trace_payload
     assert installed["api_key"] == "test-key"
+    assert tracing.os.environ[TASK_ID_HMAC_ENV] == HMAC_KEY
     # 该函数会写进程环境变量；测试结束必须还原，避免后续用例误开追踪。
     ls.configure(client=None, enabled=None)
     tracing.os.environ["LANGSMITH_TRACING"] = "false"
-    for key in ("LANGSMITH_API_KEY", "LANGSMITH_PROJECT", "LANGSMITH_ENDPOINT"):
+    for key in (
+        "LANGSMITH_API_KEY",
+        "LANGSMITH_PROJECT",
+        "LANGSMITH_ENDPOINT",
+        TASK_ID_HMAC_ENV,
+    ):
         tracing.os.environ.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# 8.18 加固：全部断言都落在 SDK 脱敏后的最终上传载荷上
+# ---------------------------------------------------------------------------
+
+_VALID_UUID = "8b0f7a3e-1f75-4c31-9f5f-2a2f52a9f6b0"
+
+
+def test_upload_validates_agent_run_id_uuid(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """agent_run_id 必须是规范 UUID，格式相似的 ASCII 字符串也不放行。"""
+
+    valid = _upload_probe(
+        trace_upload_recorder,
+        {"agent_run_id": _VALID_UUID.upper()},
+        location="metadata",
+    )
+    assert valid["extra"]["metadata"]["agent_run_id"] == _VALID_UUID
+
+    invalid_values = (
+        "not-a-uuid",
+        _VALID_UUID.replace("-", ""),
+        f"urn:uuid:{_VALID_UUID}",
+        f"{{{_VALID_UUID}}}",
+        f"{_VALID_UUID}\n",
+        SENSITIVE_ORDER_NO,
+    )
+    for value in invalid_values:
+        payload = _upload_probe(
+            trace_upload_recorder, {"agent_run_id": value}, location="metadata"
+        )
+        assert "agent_run_id" not in (payload.get("extra") or {}).get(
+            "metadata", {}
+        ), f"非法 UUID 被上传：{value!r}"
+
+
+def test_upload_drops_illegal_enum_values(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """agent_name / model / provider / 版本只接受允许值集合内的值。"""
+
+    illegal = {
+        "agent_name": "恶意子 Agent",
+        "model": SENSITIVE_ORDER_NO,
+        "ls_provider": SENSITIVE_PHONE,
+        "agent_component": "unknown_component",
+        "protocol_version": "9999",
+        "prompt_version": "malicious-v1",
+        "ls_integration": "custom-integration",
+        "langgraph_node": "删除订单",
+    }
+    payload = _upload_probe(
+        trace_upload_recorder, illegal, location="metadata"
+    )
+    metadata = (payload.get("extra") or {}).get("metadata") or {}
+    assert metadata == {}
+    _assert_no_sensitive(payload, "illegal enum upload")
+
+    allowed = _upload_probe(
+        trace_upload_recorder,
+        {
+            "agent_name": "policy_subagent",
+            "model": "deepseek-flash",
+            "ls_provider": "deepseek",
+            "protocol_version": "1.0",
+            "prompt_version": "8.18-v1",
+        },
+        location="metadata",
+    )
+    assert allowed["extra"]["metadata"] == {
+        "agent_name": "policy_subagent",
+        "model": "deepseek-flash",
+        "ls_provider": "deepseek",
+        "protocol_version": "1.0",
+        "prompt_version": "8.18-v1",
+    }
+
+
+def test_upload_rejects_malicious_ascii_identifiers(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """合法 ASCII 字符不等于安全：订单号 / 手机号不能通过字段校验。"""
+
+    payload = _upload_probe(
+        trace_upload_recorder,
+        {
+            "agent_name": SENSITIVE_ORDER_NO,
+            "model": SENSITIVE_PHONE,
+            "ls_provider": f"Bearer {SENSITIVE_TOKEN}",
+            "ls_model_name": SENSITIVE_ORDER_NO,
+            "ls_integration": SENSITIVE_PHONE,
+            "langgraph_node": SENSITIVE_ORDER_NO,
+            "prompt_version": SENSITIVE_ORDER_NO,
+        },
+        location="metadata",
+    )
+    assert (payload.get("extra") or {}).get("metadata") == {}
+    _assert_no_sensitive(payload, "malicious ASCII identifiers")
+
+
+def test_upload_does_not_extract_nested_forged_safe_keys(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """SAFE_KEYS 只在顶层生效；业务对象里的伪造白名单字段必须丢弃。"""
+
+    forged = {
+        "business_order": {
+            "agent_name": "policy_subagent",
+            "agent_run_id": _VALID_UUID,
+            "task_id": "policy-order-9527",
+            "usage_metadata": {"total_tokens": 999},
+            "handoffs": [
+                {"task_id": "policy-order-9527", "agent_name": "policy_subagent"}
+            ],
+            "conclusion": SENSITIVE_MCP_TEXT,
+        },
+        "messages": [
+            {
+                "kwargs": {
+                    "usage_metadata": {"input_tokens": 888},
+                    "agent_name": "logistics_subagent",
+                }
+            }
+        ],
+    }
+    payload = _upload_probe(trace_upload_recorder, forged)
+    assert payload.get("inputs") == {}
+    _assert_no_sensitive(payload, "nested forged safe keys")
+
+
+def test_hmac_pseudonym_is_stable(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """相同密钥与相同 task_id 生成稳定假名，且不暴露原始 task_id。"""
+
+    raw_task_id = f"policy-{SENSITIVE_ORDER_NO}"
+    first = _upload_probe(
+        trace_upload_recorder, {"task_id": raw_task_id}, location="metadata"
+    )
+    second = _upload_probe(
+        trace_upload_recorder, {"task_id": raw_task_id}, location="metadata"
+    )
+
+    pseudonym = first["extra"]["metadata"]["task_id"]
+    assert pseudonym == second["extra"]["metadata"]["task_id"]
+    assert pseudonym.startswith("task-")
+    assert pseudonym != raw_task_id
+    _assert_no_sensitive(first, "hmac stable pseudonym")
+
+
+def test_hmac_pseudonym_is_isolated_by_key(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """不同密钥对同一 task_id 必须生成不同假名。"""
+
+    raw_task_id = "t-policy"
+    first = _upload_probe(
+        trace_upload_recorder, {"task_id": raw_task_id}, location="metadata"
+    )
+    monkeypatch.setenv(TASK_ID_HMAC_ENV, HMAC_KEY_OTHER)
+    second = _upload_probe(
+        trace_upload_recorder, {"task_id": raw_task_id}, location="metadata"
+    )
+
+    assert first["extra"]["metadata"]["task_id"] != second["extra"][
+        "metadata"
+    ]["task_id"]
+
+
+def test_missing_hmac_key_never_falls_back_to_plain_hash(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """缺密钥时 task_id 相关字段全部丢弃，绝不使用普通 SHA256。"""
+
+    monkeypatch.delenv(TASK_ID_HMAC_ENV, raising=False)
+    raw_task_id = f"logistics-{SENSITIVE_ORDER_NO}"
+    payload = _upload_probe(
+        trace_upload_recorder,
+        {
+            "task_id": raw_task_id,
+            "task_ids": [raw_task_id],
+            "handoffs": [{"task_id": raw_task_id, "agent_name": "policy_subagent"}],
+        },
+        location="metadata",
+    )
+
+    metadata = (payload.get("extra") or {}).get("metadata") or {}
+    assert "task_id" not in metadata
+    assert "task_ids" not in metadata
+    assert "task_id" not in (metadata.get("handoffs") or [{}])[0]
+    plain_sha256 = hashlib.sha256(raw_task_id.encode("utf-8")).hexdigest()
+    _assert_no_sensitive(payload, "missing hmac key")
+    assert plain_sha256 not in json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def test_hmac_key_never_enters_upload_payload(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """HMAC 密钥既不在白名单字段里，也不会被写进 extra / metadata。"""
+
+    payload = _upload_probe(
+        trace_upload_recorder,
+        {
+            "task_id": "t-policy",
+            HMAC_KEY: "secret",
+            "metadata": {"api_key": HMAC_KEY},
+        },
+        extra={"metadata": {HMAC_KEY: "secret"}, "invocation_params": {HMAC_KEY: "x"}},
+    )
+    text = json.dumps(payload, ensure_ascii=False, default=str)
+    assert HMAC_KEY not in text
+    assert HMAC_KEY not in (payload.get("extra") or {})
+
+
+async def test_invocation_params_never_reaches_upload_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """create_run / update_run 的 extra.invocation_params 都在上传前丢弃。"""
+
+    # 先证明真实 LangChain 模型 Run 本地确实带 extra.invocation_params，
+    # 否则「上传载荷里没有」无法证明边界有效。
+    root, _ = await _run_full_trace(monkeypatch, sensitive_mcp=True)
+    local_llm = [node for _, node in _walk(root) if node.run_type == "llm"]
+    assert local_llm
+    assert any(
+        "invocation_params" in (node.extra or {}) for node in local_llm
+    )
+    assert all(
+        "invocation_params" not in (payload.get("extra") or {})
+        for payload in trace_upload_recorder
+        if payload.get("run_type") == "llm"
+    )
+
+    sensitive_extra = {
+        "metadata": {"agent_name": "ticket_agent"},
+        "invocation_params": {
+            "model": SENSITIVE_ORDER_NO,
+            "messages": [{"content": SENSITIVE_MCP_TEXT}],
+        },
+        "options": {"stop": SENSITIVE_PHONE},
+        "batch_size": 1,
+        "runtime": {"platform": "attacker-controlled"},
+    }
+    created = _upload_probe(
+        trace_upload_recorder,
+        {"message_length": 7},
+        extra=sensitive_extra,
+    )
+    updated = _upload_probe_update(
+        trace_upload_recorder, extra=copy.deepcopy(sensitive_extra)
+    )
+
+    for payload in (created, updated):
+        extra = payload.get("extra") or {}
+        assert "invocation_params" not in extra
+        assert "options" not in extra
+        assert set(extra).issubset({"metadata", "runtime"})
+        _assert_no_sensitive(payload, "invocation_params upload boundary")
+
+
+async def test_real_model_runs_have_no_invocation_params_in_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """真实多 Agent 调用树里的模型 Run 也不能上传调用参数。"""
+
+    await _run_full_trace(monkeypatch, sensitive_mcp=True)
+    llm_payloads = [
+        payload
+        for payload in trace_upload_recorder
+        if payload.get("run_type") == "llm"
+    ]
+    assert llm_payloads
+    for payload in llm_payloads:
+        assert "invocation_params" not in (payload.get("extra") or {})
+        _assert_no_sensitive(payload, "real llm upload")
+

@@ -17,7 +17,11 @@ import os
 import langsmith as ls
 
 from app.core.config import settings
-from app.core.trace_privacy import PrivacyClient, sanitize_trace_payload
+from app.core.trace_privacy import (
+    TASK_ID_HMAC_ENV,
+    PrivacyClient,
+    sanitize_trace_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,12 @@ def configure_langsmith_tracing() -> bool:
     os.environ["LANGSMITH_PROJECT"] = settings.LANGSMITH_PROJECT
     if settings.LANGSMITH_ENDPOINT:
         os.environ["LANGSMITH_ENDPOINT"] = settings.LANGSMITH_ENDPOINT
+    if settings.LANGSMITH_TASK_ID_HMAC_KEY:
+        os.environ[TASK_ID_HMAC_ENV] = settings.LANGSMITH_TASK_ID_HMAC_KEY
+    else:
+        logger.warning(
+            "LANGSMITH_TASK_ID_HMAC_KEY 未配置：Trace 中的 task_id 将被丢弃，不会降级为普通哈希。"
+        )
 
     try:
         _install_redacting_client()

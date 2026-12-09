@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     LANGSMITH_API_KEY: str | None = None
     LANGSMITH_PROJECT: str = "after-sales-agent"
     LANGSMITH_ENDPOINT: str | None = None
+    # task_id 假名化专用 HMAC 密钥；缺失时相关 task_id 会被丢弃而非降级哈希。
+    LANGSMITH_TASK_ID_HMAC_KEY: str | None = None
 
     # ------------------------------------------------------------------
     # MCP 独立物流服务（Streamable HTTP）
