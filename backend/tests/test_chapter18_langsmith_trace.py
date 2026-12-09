@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import langsmith as ls
 import pytest
+from langsmith import client as ls_client_module
 from langchain_core.messages import AIMessage
 from langsmith.run_trees import RunTree
 
@@ -122,6 +123,9 @@ def _upload_probe(
     run_type: str = "chain",
     location: str = "inputs",
     extra: dict | None = None,
+    tags: list[str] | None = None,
+    dotted_order: str | None = None,
+    expected_name: str | None = None,
 ) -> dict:
     """走完整 SDK create_run → anonymizer → 上传边界，返回最终载荷。"""
 
@@ -130,14 +134,16 @@ def _upload_probe(
     if location == "metadata":
         run_extra["metadata"] = payload
         payload = {}
-    client.create_run(
-        name,
-        payload,
-        run_type,
-        project_name="test",
-        extra=run_extra,
-    )
-    matches = _uploaded_by_name(uploaded, name)
+    kwargs: dict[str, Any] = {
+        "project_name": "test",
+        "extra": run_extra,
+    }
+    if tags is not None:
+        kwargs["tags"] = tags
+    if dotted_order is not None:
+        kwargs["dotted_order"] = dotted_order
+    client.create_run(name, payload, run_type, **kwargs)
+    matches = _uploaded_by_name(uploaded, expected_name or name)
     assert matches, "探针 Run 没有经过上传边界"
     return matches[-1]
 
@@ -147,16 +153,28 @@ def _upload_probe_update(
     *,
     outputs: dict | None = None,
     extra: dict | None = None,
+    name: str | None = None,
+    run_type: str | None = None,
+    tags: list[str] | None = None,
+    dotted_order: str | None = None,
 ) -> dict:
     """同样覆盖 update_run：它没有经过 _run_transform，单独验证。"""
 
     client = ls.run_trees.get_cached_client()
     before = len(uploaded)
-    client.update_run(
-        uuid4(),
-        outputs=outputs or {"success": True},
-        extra={} if extra is None else extra,
-    )
+    kwargs: dict[str, Any] = {
+        "outputs": outputs or {"success": True},
+        "extra": {} if extra is None else extra,
+    }
+    for key, value in (
+        ("name", name),
+        ("run_type", run_type),
+        ("tags", tags),
+        ("dotted_order", dotted_order),
+    ):
+        if value is not None:
+            kwargs[key] = value
+    client.update_run(uuid4(), **kwargs)
     assert len(uploaded) > before, "探针 update 没有经过上传边界"
     return uploaded[-1]
 
@@ -1216,4 +1234,136 @@ async def test_real_model_runs_have_no_invocation_params_in_upload(
     for payload in llm_payloads:
         assert "invocation_params" not in (payload.get("extra") or {})
         _assert_no_sensitive(payload, "real llm upload")
+
+
+# ---------------------------------------------------------------------------
+# Run 顶层字段：name / run_type / tags / dotted_order / extra.runtime
+# ---------------------------------------------------------------------------
+
+
+def test_upload_name_is_allowlisted(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """Run 名称不是自由文本；未知名称替换为固定占位符。"""
+
+    malicious = _upload_probe(
+        trace_upload_recorder,
+        {},
+        name=f"客户{SENSITIVE_ORDER_NO}的投诉",
+        expected_name="redacted_run",
+    )
+    assert malicious["name"] == "redacted_run"
+    _assert_no_sensitive(malicious, "malicious run name")
+
+    allowed = _upload_probe(
+        trace_upload_recorder, {}, name="complaint_triage_supervisor"
+    )
+    assert allowed["name"] == "complaint_triage_supervisor"
+
+    updated = _upload_probe_update(
+        trace_upload_recorder, name=f"客户{SENSITIVE_PHONE}"
+    )
+    assert updated["name"] == "redacted_run"
+    _assert_no_sensitive(updated, "malicious update name")
+
+
+def test_upload_run_type_is_allowlisted(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """run_type 只允许 SDK 已知类型，未知值回退到 chain。"""
+
+    payload = _upload_probe(
+        trace_upload_recorder,
+        {},
+        run_type=f"客户{SENSITIVE_ORDER_NO}",
+    )
+    assert payload["run_type"] == "chain"
+    _assert_no_sensitive(payload, "malicious run_type")
+
+    updated = _upload_probe_update(
+        trace_upload_recorder, run_type=f"客户{SENSITIVE_PHONE}"
+    )
+    assert updated["run_type"] == "chain"
+
+
+def test_upload_tags_are_allowlisted(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """tags 只接受 LangGraph 固定 step tag，动态标签全部丢弃。"""
+
+    payload = _upload_probe(
+        trace_upload_recorder,
+        {},
+        tags=[
+            "graph:step:1",
+            f"客户-{SENSITIVE_ORDER_NO}",
+            "custom:dynamic",
+            "seq:step:3",
+        ],
+    )
+    assert payload["tags"] == ["graph:step:1", "seq:step:3"]
+    _assert_no_sensitive(payload, "malicious tags")
+
+    updated = _upload_probe_update(
+        trace_upload_recorder, tags=[f"客户-{SENSITIVE_PHONE}"]
+    )
+    assert updated.get("tags") == []
+
+
+def test_upload_dotted_order_requires_sdk_structure(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """dotted_order 只接受 SDK 的「时间戳+UUID」链，其他结构丢弃。"""
+
+    valid = (
+        f"20261209T120000000000Z{_VALID_UUID}"
+        f".20261209T120000000001Z{_VALID_UUID}"
+    )
+    allowed = _upload_probe(
+        trace_upload_recorder, {}, dotted_order=valid
+    )
+    assert allowed["dotted_order"] == valid
+
+    malicious = _upload_probe(
+        trace_upload_recorder,
+        {},
+        dotted_order=f"客户-{SENSITIVE_ORDER_NO}-20261209T120000000000Z",
+    )
+    assert "dotted_order" not in malicious
+    _assert_no_sensitive(malicious, "malicious dotted_order")
+
+
+def test_upload_runtime_distinguishes_sdk_from_app(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """应用 runtime 被丢弃；SDK runtime 也按字段白名单与结构校验。"""
+
+    monkeypatch.setattr(
+        ls_client_module.ls_env,
+        "get_runtime_environment",
+        lambda: {
+            "sdk": "langsmith-py",
+            "platform": SENSITIVE_ORDER_NO,
+            "app_injected": SENSITIVE_MCP_TEXT,
+        },
+    )
+    payload = _upload_probe(
+        trace_upload_recorder,
+        {},
+        extra={"runtime": {"app_runtime": SENSITIVE_MCP_TEXT}},
+    )
+    runtime = (payload.get("extra") or {}).get("runtime") or {}
+    assert runtime == {"sdk": "langsmith-py"}
+    assert "app_runtime" not in runtime
+    assert "app_injected" not in runtime
+    _assert_no_sensitive(runtime, "sdk runtime")
+
+    updated = _upload_probe_update(
+        trace_upload_recorder,
+        extra={"runtime": {"app_runtime": SENSITIVE_MCP_TEXT}},
+    )
+    updated_runtime = (updated.get("extra") or {}).get("runtime") or {}
+    assert "app_runtime" not in updated_runtime
+    _assert_no_sensitive(updated_runtime, "sdk runtime on update")
 

@@ -6,7 +6,9 @@
 - 每个允许字段按自己的结构校验：UUID、枚举允许值、数字、布尔、固定结构；
 - 不递归扫描任意业务对象去找 SAFE_KEYS；模型 token 用量只从明确定义的
   LangChain 输出路径提取；
-- task_id 使用 HMAC-SHA256 假名化，缺少独立密钥时直接丢弃，绝不降级为普通哈希。
+- task_id 使用 HMAC-SHA256 假名化，缺少独立密钥时直接丢弃，绝不降级为普通哈希；
+- Run 顶层字段 name / run_type / tags / dotted_order 与 extra.runtime 也按白名单
+  校验，应用传入的 runtime 一律丢弃，只保留 SDK 注入且结构合规的字段。
 
 安装方式使用 LangSmith 官方 ``Client(anonymizer=...)``：SDK 在
 ``Client.create_run`` / ``Client.update_run`` 内、真正 HTTP 发送之前调用该函数，
@@ -16,6 +18,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import hmac
 import os
@@ -421,15 +424,163 @@ _SENSITIVE_RUN_KWARGS = frozenset(
 
 
 def _sanitize_run_extra(extra: Any) -> dict[str, Any]:
-    """extra 只保留 metadata；其余字段留给 SDK 注入的固定 runtime。
+    """extra 只保留 metadata；应用传入的 runtime 一律丢弃。
 
-    metadata 本身交给 SDK 的 anonymizer 处理，避免在这里二次 HMAC 化 task_id。
+    metadata 本身交给 SDK 的 anonymizer 处理，避免在这里二次 HMAC 化 task_id；
+    runtime 只能由 SDK 后续自行注入，再经 _clean_runtime 校验。
     """
 
     if not isinstance(extra, dict):
         return {}
     metadata = extra.get("metadata")
     return {"metadata": metadata} if isinstance(metadata, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Run 顶层字段边界：anonymizer 不覆盖这些字段，单独在 Client 入口校验。
+# ---------------------------------------------------------------------------
+
+_REDACTED_RUN_NAME = "redacted_run"
+_DEFAULT_RUN_TYPE = "chain"
+
+# 来自应用、LangChain / LangGraph 与测试的固定 Run 名称；集合外统一替换。
+_RUN_NAME_VALUES = frozenset(
+    {
+        "ticket_agent",
+        "ticket_agent_run",
+        "worker_run",
+        "complaint_triage_supervisor",
+        "complaint_triage_aggregation",
+        "policy_subagent",
+        "logistics_subagent",
+        "search_after_sales_knowledge",
+        "get_order_logistics",
+        "create_refund_tool",
+        "create_exchange_tool",
+        "create_complaint_tool",
+        "escalate_complaint_tool",
+        "create_ticket_tool",
+        "update_ticket_tool",
+        "change_ticket_status_tool",
+        "LangGraph",
+        "agent",
+        "tools",
+        "model",
+        "complete",
+        "error",
+        "route_after_agent",
+        "task",
+        "RunnableSequence",
+        "RunnableLambda",
+        "ChatPromptTemplate",
+        "ScriptedModel",
+        "ChatDeepSeek",
+        "FakeChatModel",
+        "PatchToolCallsMiddleware.before_agent",
+        "PatchToolCallsMiddleware.after_agent",
+        "PatchToolCallsMiddleware.awrap_model_call",
+        "PatchToolCallsMiddleware.awrap_tool_call",
+        "FilesystemMiddleware.awrap_model_call",
+        "FilesystemMiddleware.awrap_tool_call",
+        "ModelRefusalMiddleware.awrap_model_call",
+        "SubAgentMiddleware.awrap_model_call",
+        "SummarizationMiddleware.awrap_model_call",
+        "UnsupportedContentMiddleware.awrap_model_call",
+        "_ParentNotifierMiddleware.after_agent",
+        "_ParentNotifierMiddleware.awrap_model_call",
+        "AnthropicPromptCachingMiddleware.awrap_model_call",
+        "privacy_probe",
+        "leaky",
+        _REDACTED_RUN_NAME,
+    }
+)
+_RUN_TYPE_VALUES = frozenset(
+    {"chain", "llm", "tool", "prompt", "retriever", "embedding", "evaluator"}
+)
+# LangGraph 自动生成的 step tag 是有限集合，不做任意字符串匹配。
+_TAG_VALUES = frozenset(
+    f"{prefix}{step}" for prefix in ("graph:step:", "seq:step:") for step in range(1000)
+)
+_DOTTED_SEGMENT_RE = re.compile(r"^(\d{8}T\d{6}\d{6}Z)([0-9a-fA-F-]{36})$")
+
+# SDK 注入的 runtime 字段：固定语义字段用允许值，版本 / 平台字段用结构校验。
+_SDK_RUNTIME_EXACT_VALUES = {
+    "sdk": frozenset({"langsmith-py"}),
+    "runtime": frozenset({"python"}),
+    "py_implementation": frozenset({"CPython"}),
+    "library": frozenset({"langchain-core", "langsmith", "langgraph"}),
+}
+_SDK_RUNTIME_VERSION_KEYS = frozenset(
+    {
+        "sdk_version",
+        "runtime_version",
+        "langchain_version",
+        "langchain_core_version",
+        "library_version",
+        "langgraph_version",
+    }
+)
+# platform 字符串无法用允许值证明安全，直接不上传。
+_SDK_RUNTIME_KEYS = frozenset(_SDK_RUNTIME_EXACT_VALUES) | _SDK_RUNTIME_VERSION_KEYS
+_SDK_RUNTIME_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,31}$")
+
+
+def _clean_run_name(value: Any) -> str:
+    if isinstance(value, str) and value in _RUN_NAME_VALUES:
+        return value
+    return _REDACTED_RUN_NAME
+
+
+def _clean_run_type(value: Any) -> str:
+    if isinstance(value, str) and value in _RUN_TYPE_VALUES:
+        return value
+    return _DEFAULT_RUN_TYPE
+
+
+def _clean_tags(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [
+        tag for tag in value[:MAX_ITEMS] if isinstance(tag, str) and tag in _TAG_VALUES
+    ]
+
+
+def _clean_dotted_order(value: Any) -> str | None:
+    """只接受 SDK 的 ``<UTC时间><UUID>.<UTC时间><UUID>...`` 结构。"""
+
+    if not isinstance(value, str):
+        return None
+    segments = value.split(".")
+    if not 1 <= len(segments) <= MAX_ITEMS:
+        return None
+    for segment in segments:
+        match = _DOTTED_SEGMENT_RE.fullmatch(segment)
+        if match is None:
+            return None
+        try:
+            datetime.datetime.strptime(match.group(1), "%Y%m%dT%H%M%S%fZ")
+            uuid.UUID(match.group(2))
+        except ValueError:
+            return None
+    return value
+
+
+def _clean_runtime(value: Any) -> dict[str, str]:
+    """只保留 SDK 注入字段；应用传入的 runtime 已在 _sanitize_run_extra 丢弃。"""
+
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, item in value.items():
+        if key not in _SDK_RUNTIME_KEYS or not isinstance(item, str):
+            continue
+        if key in _SDK_RUNTIME_EXACT_VALUES:
+            if item not in _SDK_RUNTIME_EXACT_VALUES[key]:
+                continue
+        elif not _SDK_RUNTIME_VERSION_RE.fullmatch(item):
+            continue
+        cleaned[key] = item
+    return cleaned
 
 
 class PrivacyClient(ls.Client):
@@ -439,13 +590,50 @@ class PrivacyClient(ls.Client):
     走 LangSmith 官方 Client 实现。
     """
 
+    def _insert_runtime_env(self, runs: Any) -> None:
+        """SDK 注入 runtime 后再按白名单校验，覆盖 create / update 两条路径。"""
+
+        super()._insert_runtime_env(runs)
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            extra = run.get("extra")
+            if isinstance(extra, dict) and "runtime" in extra:
+                extra["runtime"] = _clean_runtime(extra["runtime"])
+
     def create_run(self, *args: Any, **kwargs: Any) -> None:
+        # SDK 允许 name / inputs / run_type 位置参数；统一转成关键字后校验。
+        for key, value in zip(("name", "inputs", "run_type"), args):
+            kwargs[key] = value
+        args = ()
+        kwargs["name"] = _clean_run_name(kwargs.get("name"))
+        kwargs["run_type"] = _clean_run_type(kwargs.get("run_type"))
+        kwargs["tags"] = _clean_tags(kwargs.get("tags"))
+        if "dotted_order" in kwargs:
+            dotted_order = _clean_dotted_order(kwargs["dotted_order"])
+            if dotted_order is None:
+                kwargs.pop("dotted_order")
+            else:
+                kwargs["dotted_order"] = dotted_order
         for key in _SENSITIVE_RUN_KWARGS:
             kwargs.pop(key, None)
         kwargs["extra"] = _sanitize_run_extra(kwargs.get("extra"))
         return super().create_run(*args, **kwargs)
 
     def update_run(self, *args: Any, **kwargs: Any) -> None:
+        # None 表示「不更新该字段」，不能替换成占位值。
+        if kwargs.get("name") is not None:
+            kwargs["name"] = _clean_run_name(kwargs["name"])
+        if kwargs.get("run_type") is not None:
+            kwargs["run_type"] = _clean_run_type(kwargs["run_type"])
+        if kwargs.get("tags") is not None:
+            kwargs["tags"] = _clean_tags(kwargs["tags"])
+        if "dotted_order" in kwargs:
+            dotted_order = _clean_dotted_order(kwargs["dotted_order"])
+            if dotted_order is None:
+                kwargs.pop("dotted_order")
+            else:
+                kwargs["dotted_order"] = dotted_order
         for key in _SENSITIVE_RUN_KWARGS:
             kwargs.pop(key, None)
         kwargs["extra"] = _sanitize_run_extra(kwargs.get("extra"))
