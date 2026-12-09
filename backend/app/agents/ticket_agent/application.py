@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable
 from uuid import UUID
 
+import langsmith as ls
 from langchain_core.messages import AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphBubbleUp
@@ -380,6 +381,72 @@ def extract_agent_response(messages: list[AnyMessage]) -> str:
     return str(content)
 
 
+def _trace_architecture(
+    message: str,
+    resume: dict | None,
+    continue_from_checkpoint: bool,
+) -> str:
+    """Trace 上标注本次执行走的架构路径（仅用于可观测性，不参与业务判断）。"""
+
+    if resume is not None or continue_from_checkpoint:
+        return "single_agent"
+    if not settings.COMPLAINT_TRIAGE_ENABLED:
+        return "single_agent"
+    return (
+        "multi_agent"
+        if classify_complaint_request(message).should_triage
+        else "single_agent"
+    )
+
+
+def _agent_trace_metadata(
+    run_id: UUID | None, attempt: int | None, architecture: str
+) -> dict:
+    """父 Run 的 Trace Metadata：只放业务标识与版本，不放密钥/令牌/隐私。"""
+
+    metadata: dict = {
+        "agent_component": "ticket_agent",
+        "agent_name": "ticket_agent",
+        "architecture": architecture,
+        "protocol_version": settings.COMPLAINT_TRIAGE_PROTOCOL_VERSION,
+    }
+    if run_id is not None:
+        metadata["agent_run_id"] = str(run_id)
+    if attempt is not None:
+        metadata["agent_attempt"] = attempt
+    return metadata
+
+
+def _trace_inputs(
+    run_id: UUID | None,
+    attempt: int | None,
+    architecture: str,
+    message: str,
+    resume: dict | None,
+    continue_from_checkpoint: bool,
+) -> dict:
+    """Trace 输入只保留元信息，避免把客户消息原文发往外部追踪服务。"""
+
+    return {
+        "agent_run_id": str(run_id) if run_id is not None else None,
+        "agent_attempt": attempt,
+        "architecture": architecture,
+        "message_length": len(message),
+        "resume": resume is not None,
+        "continue_from_checkpoint": continue_from_checkpoint,
+    }
+
+
+def _trace_outputs(state: TicketAgentState) -> dict:
+    """Trace 输出只保留状态标识，避免上传完整对话与研判证据正文。"""
+
+    return {
+        "task_status": state.get("task_status"),
+        "complaint_triage_status": state.get("complaint_triage_status"),
+        "message_count": len(state.get("messages") or []),
+    }
+
+
 async def _maybe_run_complaint_triage(
     message: str,
     context: TicketAgentContext,
@@ -417,6 +484,61 @@ async def _maybe_run_complaint_triage(
 
 
 async def run_ticket_agent(
+    graph,
+    message: str,
+    context: TicketAgentContext,
+    *,
+    run_id: UUID | None = None,
+    attempt: int | None = None,
+    event_session_factory: EventSessionFactory | None = None,
+    thread_id: str | None = None,
+    resume: dict | None = None,
+    continue_from_checkpoint: bool = False,
+    triage_model=None,
+    triage_runner=None,
+) -> TicketAgentState:
+    """工单 Agent 执行入口：所有内部 Runnable 共享同一条 LangSmith Trace。
+
+    这里显式开一个父 Run，让「复杂投诉研判 Supervisor」与原 Ticket Agent 图
+    成为同一棵调用树的两个子节点。否则两者都各自创建根 Trace，LangSmith 中
+    无法看到完整的多 Agent 调用树。
+
+    只传递安全的 Trace 输入/输出（长度与业务标识），不把消息原文、
+    数据库 Session、Checkpointer 或模型对象写入 Trace。
+    """
+
+    architecture = _trace_architecture(message, resume, continue_from_checkpoint)
+    async with ls.trace(
+        "ticket_agent",
+        "chain",
+        inputs=_trace_inputs(
+            run_id,
+            attempt,
+            architecture,
+            message,
+            resume,
+            continue_from_checkpoint,
+        ),
+        metadata=_agent_trace_metadata(run_id, attempt, architecture),
+    ) as trace_run:
+        state = await _run_ticket_agent(
+            graph,
+            message,
+            context,
+            run_id=run_id,
+            attempt=attempt,
+            event_session_factory=event_session_factory,
+            thread_id=thread_id,
+            resume=resume,
+            continue_from_checkpoint=continue_from_checkpoint,
+            triage_model=triage_model,
+            triage_runner=triage_runner,
+        )
+        trace_run.end(outputs=_trace_outputs(state))
+        return state
+
+
+async def _run_ticket_agent(
     graph,
     message: str,
     context: TicketAgentContext,

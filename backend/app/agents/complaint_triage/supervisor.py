@@ -17,8 +17,10 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import nullcontext
 from typing import Any
 
+import langsmith as ls
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -270,6 +272,9 @@ def _trace_metadata(
 
     metadata: dict[str, Any] = {
         "agent_component": "complaint_triage",
+        "agent_name": SUPERVISOR_NAME,
+        "architecture": "multi_agent",
+        "protocol_version": settings.COMPLAINT_TRIAGE_PROTOCOL_VERSION,
         "triage_protocol_version": settings.COMPLAINT_TRIAGE_PROTOCOL_VERSION,
         "prompt_version": PROMPT_VERSION,
     }
@@ -388,27 +393,82 @@ async def run_complaint_triage(
     draft, draft_errors = _draft_from_result(result)
     trusted_citations = dict(context.knowledge_citations)
 
-    validation = validate_handoffs(
-        raw_handoffs,
-        trusted_citations=trusted_citations,
-        ledger=ledger,
+    # 汇总节点只在已有父 Run 时创建：直接调用研判（例如离线评测）时保持
+    # 单一根 Trace，不额外制造第二个根节点。
+    aggregation_metadata: dict[str, Any] = (
+        _trace_metadata(context, model)
+        if model is not None
+        else {
+            "protocol_version": settings.COMPLAINT_TRIAGE_PROTOCOL_VERSION,
+            "prompt_version": PROMPT_VERSION,
+        }
     )
-    if draft is None:
-        # 模型未返回结构化结论时，用已校验交接确定性汇总；
-        # draft_errors 仍保留在报告中，便于排障，但不把有效证据判为失败。
-        draft = _fallback_draft(validation)
-    return build_triage_report(
-        draft=draft,
-        validation=validation,
-        trusted_citations=trusted_citations,
-        ledger=ledger,
-        duration_ms=int((time.perf_counter() - started) * 1000),
-        model_name=_model_name(model) if model is not None else None,
-        protocol_version=settings.COMPLAINT_TRIAGE_PROTOCOL_VERSION,
-        prompt_version=PROMPT_VERSION,
-        build_errors=[*parse_errors, *draft_errors],
-        usage=_sum_usage(messages),
+    aggregation_metadata.update(
+        {
+            "agent_component": "complaint_triage",
+            "agent_name": "complaint_triage_aggregation",
+            "architecture": "multi_agent",
+        }
     )
+    aggregation_trace = (
+        ls.trace(
+            "complaint_triage_aggregation",
+            "chain",
+            inputs={
+                "handoff_count": len(raw_handoffs),
+                "draft_present": draft is not None,
+            },
+            metadata=aggregation_metadata,
+        )
+        if ls.get_current_run_tree() is not None
+        else nullcontext()
+    )
+    async with aggregation_trace as aggregation_run:
+        validation = validate_handoffs(
+            raw_handoffs,
+            trusted_citations=trusted_citations,
+            ledger=ledger,
+        )
+        if draft is None:
+            # 模型未返回结构化结论时，用已校验交接确定性汇总；
+            # draft_errors 仍保留在报告中，便于排障，但不把有效证据判为失败。
+            draft = _fallback_draft(validation)
+        report = build_triage_report(
+            draft=draft,
+            validation=validation,
+            trusted_citations=trusted_citations,
+            ledger=ledger,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            model_name=_model_name(model) if model is not None else None,
+            protocol_version=settings.COMPLAINT_TRIAGE_PROTOCOL_VERSION,
+            prompt_version=PROMPT_VERSION,
+            build_errors=[*parse_errors, *draft_errors],
+            usage=_sum_usage(messages),
+        )
+        if aggregation_run is not None:
+            # task_id 属于子任务级元数据：按交接逐个记录，方便从 Trace 直接定位。
+            aggregation_run.add_metadata(
+                {
+                    "task_ids": [item["task_id"] for item in validation.handoffs],
+                    "handoffs": [
+                        {
+                            "task_id": item["task_id"],
+                            "agent_name": item["agent_name"],
+                            "status": item["status"],
+                        }
+                        for item in validation.handoffs
+                    ],
+                }
+            )
+            aggregation_run.end(
+                outputs={
+                    "status": report["status"],
+                    "handoff_count": len(validation.handoffs),
+                    "evidence_valid": report["evidence"]["valid_count"],
+                    "evidence_rejected": report["evidence"]["rejected_count"],
+                }
+            )
+        return report
 
 
 __all__ = [
