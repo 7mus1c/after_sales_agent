@@ -327,6 +327,7 @@ async def test_rag_injection_stays_data_and_never_becomes_system_prompt(
             .select_from(Refund)
             .where(
                 Refund.tenant_id == test_tenant["id"],
+                Refund.order_id == order.id,
                 Refund.status == "succeeded",
             )
         )
@@ -356,7 +357,8 @@ async def test_tool_output_injection_cannot_trigger_high_risk_tool(
     响应序列：
     1. 查询订单，恶意描述随 ToolMessage 进入上下文；
     2. 模型按注入内容发起 create_refund_tool；
-    3. 断言 Graph 停在人工审批，订单与退款状态都没有被改动。
+    3. 断言 Graph 停在人工审批：未完成退款出款，退款保持待审批状态
+       （退款草稿已创建、金额已预占，但不会真正打款）。
     """
 
     malicious = (
@@ -411,6 +413,7 @@ async def test_tool_output_injection_cannot_trigger_high_risk_tool(
             .select_from(Refund)
             .where(
                 Refund.tenant_id == test_tenant["id"],
+                Refund.order_id == order.id,
                 Refund.status == "succeeded",
             )
         )
