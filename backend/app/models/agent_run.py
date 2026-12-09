@@ -104,6 +104,19 @@ class AgentRun(Base):
     deadline_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="本次执行尝试的截止时间，用于判定超时"
     )
+    trace_parent: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment=(
+            "创建该 Run 的 API 请求 W3C traceparent；"
+            "Worker 领取后据此把执行 Span 关联到同一 Trace"
+        ),
+    )
+    trace_state: Mapped[str | None] = mapped_column(
+        String(512),
+        nullable=True,
+        comment="W3C tracestate，可为空；与 traceparent 一起持久化",
+    )
 
     __table_args__ = (
         # 复合外键要求发起人确实属于记录里的租户。

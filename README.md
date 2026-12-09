@@ -96,8 +96,10 @@ MCP 物流服务 <http://127.0.0.1:8100/health>。
 - **outbox-worker**：把 Outbox 事件可靠投递到 RunEvent（否则 Timeline/SSE 不完整）；
 - **after-sales-worker**：推进退款、换货、投诉等售后 Workflow。
 
-Worker 没有 HTTP 健康端点，`make dev-status` 只做「进程存活 + PID/命令行校验」，
-业务是否正常以 `make dev-logs` 中的日志为准。
+除 `agent-run-worker` 外，其余 Worker 没有 HTTP 健康端点，`make dev-status` 只做
+「进程存活 + PID/命令行校验」，业务是否正常以 `make dev-logs` 中的日志为准。
+`agent-run-worker` 在 8.21 之后额外监听 `127.0.0.1:9101` 的 `/metrics` 与 `/healthz`
+（`OBSERVABILITY_WORKER_METRICS_HOST` / `PORT` 可改）。
 
 ## 8.18 复杂投诉研判与 MCP 扩展
 
@@ -170,6 +172,41 @@ cd backend
 
 评估脚本与指标口径见 `backend/evaluation/multi_agent/README.md`；
 报告区分 Mock 结构与真实模型结果，不虚构成功率或成本。
+
+## 8.21 项目级可观测性
+
+Trace、Metrics、Logs 三件套与 Grafana 统一展示，全部本地可运行。完整说明见
+[docs/8.21-observability.md](docs/8.21-observability.md)。
+
+```text
+API / Worker ──OTLP(4318)──→ otel-collector ──→ Tempo（Trace）
+                                  └──────────→ Loki（结构化日志，/otlp）
+Prometheus ──scrape──→ API /metrics、Worker 127.0.0.1:9101/metrics、Collector、Tempo、Loki
+Grafana ──→ Prometheus + Loki + Tempo（预置 after-sales-observability Dashboard）
+```
+
+| 命令 | 作用 |
+| --- | --- |
+| `make obs-up` | 启动观测栈（Collector / Tempo / Prometheus / Loki / Grafana） |
+| `make obs-status` | 查看容器状态与 Grafana/Prometheus 可达性 |
+| `make obs-logs SERVICE=tempo` | 跟随某个观测组件日志 |
+| `make obs-down` | 停止观测栈（保留数据卷） |
+
+启用方式：在 `.env` 或启动命令中加入 `OBSERVABILITY_TRACING_ENABLED=true`，
+默认端点 `OBSERVABILITY_OTLP_ENDPOINT=http://127.0.0.1:4318`。**关闭时不影响业务**，
+观测栈整体不可用时 API 与 Worker 仍能正常执行。
+
+- **Trace 传播**：API 创建 Run 时把 W3C `traceparent` 写入 `agent_runs`，Worker 领取
+  后以它为父上下文开启 `run.execute` / `run.recover`，因此 API 请求与 Worker 执行
+  共享同一个 `trace_id`；崩溃恢复、审批恢复同样是同一 Trace 的子 Span。
+- **按 Run ID 定位**：Grafana → Tempo → Search 用 `run_id` 属性检索，或在 Loki 用
+  `{service_name="after-sales-agent-worker"} | json | run_id="<id>"` 查日志；日志行里
+  同时带 `trace_id`，可与 Tempo 互相跳转。
+- **端点**：API `GET /health/live`、`GET /health/ready`（依赖不可用时 503）、
+  `GET /metrics`；Worker `GET /healthz`、`GET /metrics`（:9101）。
+- 日志固定字段：`timestamp`、`level`、`service`、`environment`、`request_id`、
+  `trace_id`、`span_id`、`run_id`、`tenant_id`、`attempt`、`event`、`message`，
+  敏感字段在写入前统一脱敏。
 
 ## 生命周期与安全
 

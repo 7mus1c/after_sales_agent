@@ -8,6 +8,7 @@ from app.api.dependencies.auth import CurrentUser, bearer_scheme, get_current_us
 from app.api.dependencies.permission import require_permission
 from app.api.deps import DBSession
 from app.models.agent_run import AgentRun
+from app.observability import capture_trace_context, set_span_attributes, span
 from app.schemas.agents import (
     AgentChatRequest,
     AgentChatResponse,
@@ -88,16 +89,40 @@ async def create_agent_run(
     """保存后台任务并返回 202、Run ID 和当前状态。
 
     Worker 负责领取并执行。客户端可以用拿到的 ID 查询后续结果。
+
+    创建 Run 的 Trace 上下文会随记录一起落库：Worker 是独立进程，
+    只有持久化 W3C traceparent 才能把后续执行关联到本次 API 请求。
+    trace_id 只用于观测，不参与任何身份或权限判断。
     """
 
-    try:
-        run = await agent_run_service.enqueue_run(
-            db, current_user.tenant_id, current_user.id, data.message, idempotency_key
+    with span(
+        "run.create",
+        attributes={
+            "tenant_id": str(current_user.tenant_id),
+            "agent.component": "api",
+        },
+    ) as current_span:
+        trace_parent, trace_state = capture_trace_context()
+        try:
+            run = await agent_run_service.enqueue_run(
+                db,
+                current_user.tenant_id,
+                current_user.id,
+                data.message,
+                idempotency_key,
+                trace_parent=trace_parent,
+                trace_state=trace_state,
+            )
+        except agent_run_service.RunConflict as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
+        set_span_attributes(
+            current_span,
+            run_id=str(run.id),
+            attempt=run.attempt,
+            run_status=str(run.status),
         )
-    except agent_run_service.RunConflict as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
-        ) from exc
     return AgentRunAccepted(run_id=run.id, status=run.status)
 
 

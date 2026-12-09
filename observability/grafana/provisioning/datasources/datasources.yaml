@@ -1,0 +1,61 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      # 在日志行里识别 trace_id，一键跳转到 Tempo 查看完整链路。
+      derivedFields:
+        - name: TraceID
+          matcherRegex: '"trace_id":"([a-f0-9]{32})"'
+          datasourceUid: tempo
+          url: '$${__value.raw}'
+          urlDisplayLabel: 在 Tempo 查看链路
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    jsonData:
+      # 从 Trace 跳到同一 trace_id 的 Loki 日志。
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: true
+        filterBySpanID: false
+        customQuery: true
+        query: '{service_name=~"after-sales-agent.*"} |= "$${__trace.traceId}"'
+      tracesToMetrics:
+        datasourceUid: prometheus
+        queries:
+          - name: Run 成功率
+            query: >-
+              sum(rate(after_sales_worker_runs_completed_total[10m]))
+              / clamp_min(
+                  sum(rate(after_sales_worker_runs_completed_total[10m]))
+                  + sum(rate(after_sales_worker_runs_failed_total[10m])), 1e-9)
+          - name: API P95 延迟
+            query: >-
+              histogram_quantile(0.95,
+                sum by (le) (rate(after_sales_http_request_duration_seconds_bucket[5m])))
+      serviceMap:
+        datasourceUid: prometheus
+      nodeGraph:
+        enabled: true
+      lokiSearch:
+        datasourceUid: loki

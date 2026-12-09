@@ -52,6 +52,33 @@ class Settings(BaseSettings):
     AGENT_EVAL_ORDER_ALLOWLIST: str = ""
 
     # ------------------------------------------------------------------
+    # 8.21 项目级可观测性（OpenTelemetry / Prometheus / 结构化日志）
+    # ------------------------------------------------------------------
+    # 链路追踪默认关闭：未部署观测基础设施时不会产生任何导出开销。
+    OBSERVABILITY_TRACING_ENABLED: bool = False
+    # OTLP HTTP 端点（Collector 默认监听 4318）；追踪与日志共用。
+    OBSERVABILITY_OTLP_ENDPOINT: str = "http://127.0.0.1:4318"
+    # 采样率：本地默认全量采样，生产按需下调。
+    OBSERVABILITY_TRACE_SAMPLE_RATIO: float = Field(default=1.0, ge=0.0, le=1.0)
+    # 导出队列上限与导出超时：队列满时丢弃新 Span，绝不阻塞业务线程。
+    OBSERVABILITY_TRACE_MAX_QUEUE_SIZE: int = Field(default=2048, gt=0)
+    OBSERVABILITY_EXPORT_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0, le=60)
+    # 结构化日志：始终输出 JSON 到 stdout；日志级别可独立配置。
+    OBSERVABILITY_LOG_LEVEL: str = "INFO"
+    # 是否额外通过 OTLP 把日志发送到 Collector（由 Collector 写入 Loki）。
+    OBSERVABILITY_LOG_EXPORT_ENABLED: bool = True
+    # Worker 指标与健康检查的本地监听地址（Prometheus 直接抓取）。
+    OBSERVABILITY_WORKER_METRICS_HOST: str = "127.0.0.1"
+    OBSERVABILITY_WORKER_METRICS_PORT: int = Field(default=9101, gt=0, lt=65536)
+    # 依赖健康探测周期（秒）。
+    OBSERVABILITY_HEALTH_INTERVAL_SECONDS: int = Field(default=15, ge=5, le=300)
+    # 服务名与环境：写入 Resource 与日志字段，不作为高基数 Label。
+    OBSERVABILITY_SERVICE_NAME: str = "after-sales-agent"
+    OBSERVABILITY_ENVIRONMENT: str = "development"
+    # Redis 仅用于依赖健康检查：当前业务代码不依赖 Redis。
+    REDIS_URL: str | None = None
+
+    # ------------------------------------------------------------------
     # 8.18 复杂投诉研判（Deep Agents + Subagents）
     # ------------------------------------------------------------------
     # 只有确定性路由判定为复杂投诉时才进入多 Agent 研判；

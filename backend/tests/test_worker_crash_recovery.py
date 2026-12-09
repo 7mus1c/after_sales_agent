@@ -167,6 +167,23 @@ def _config(run: AgentRun):
     }
 
 
+async def _wait_for_next(graph, run: AgentRun, expected, timeout: float = 5.0):
+    """等待 Graph 的当前 Checkpoint 落到期望的下一节点。
+
+    LangGraph 的 Checkpoint 写入是后台异步完成的，节点内刚触发屏障时
+    ``aget_state`` 仍可能读到上一个超级步；这里做有限轮询，避免把「写入
+    延迟」误判成「恢复点错误」，测试本身仍然严格校验最终状态。
+    """
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        snapshot = await graph.aget_state(_config(run))
+        if snapshot.next == expected or loop.time() >= deadline:
+            return snapshot
+        await asyncio.sleep(0.02)
+
+
 async def _tickets(tenant_id) -> list[Ticket]:
     async with TestSessionLocal() as db:
         return list(
@@ -349,7 +366,7 @@ async def test_worker_crash_resumes_from_intermediate_checkpoint(
             )
         )
         await asyncio.wait_for(gate.wait(), timeout=10)
-        snapshot = await graph.aget_state(_config(run))
+        snapshot = await _wait_for_next(graph, run, ("agent",))
         assert snapshot.next == ("agent",)
 
         # 模拟进程被强制终止：取消执行协程，但不走 fail_run。

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from langchain_core.messages import AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.complaint_triage.routing import classify_complaint_request
@@ -25,6 +27,9 @@ from app.agents.ticket_agent.tools import ALL_TOOLS
 from app.core.config import settings
 from app.models.model_call import ModelCallStatus
 from app.models.run_event import RunEvent, RunEventType
+from app.models.tool_execution import ToolExecution
+from app.observability.metrics import record_model_call, record_tool_call
+from app.observability.tracing import end_span, get_tracer, set_span_attributes
 from app.services import model_call_service, run_event_service
 
 logger = logging.getLogger(__name__)
@@ -176,6 +181,144 @@ def _log_incomplete_tools(run_id: UUID | None, active_tools: dict[UUID, str]) ->
         ", ".join(f"{name}({tool_id})" for tool_id, name in active_tools.items()),
     )
     active_tools.clear()
+
+
+def _start_lifecycle_span(name: str, attributes: dict) -> object | None:
+    """为节点/模型/工具创建生命周期 Span；失败返回 None，不影响执行。"""
+
+    try:
+        span_object = get_tracer().start_span(name)
+    except Exception:  # noqa: BLE001 - 观测失败不得影响 Agent
+        return None
+    set_span_attributes(span_object, **attributes)
+    return span_object
+
+
+def _end_open_spans(*mappings: dict) -> None:
+    """异常/取消时结束尚未收尾的 Span，避免悬挂。"""
+
+    for mapping in mappings:
+        for key in list(mapping.keys()):
+            entry = mapping.pop(key)
+            span_object = entry[0] if isinstance(entry, tuple) else entry
+            end_span(span_object)
+
+
+def _model_provider(event: dict) -> str:
+    """从 LangChain 事件 Metadata 读取模型 Provider，缺省为 deepseek。"""
+
+    metadata = event.get("metadata") or {}
+    provider = metadata.get("ls_provider")
+    return str(provider)[:60] if provider else "deepseek"
+
+
+def _finish_model_span(
+    active_model_spans: dict[str, tuple],
+    call_id: str,
+    *,
+    status: str,
+    provider: str,
+    model_name: str | None,
+    tokens: tuple[int, int, int] | None = None,
+    error_type: str | None = None,
+) -> None:
+    """结束一次模型调用 Span，并记录调用次数、耗时与 Token 指标。"""
+
+    entry = active_model_spans.pop(call_id, None)
+    duration = None
+    span_object = None
+    if entry is not None:
+        span_object, started_at = entry
+        duration = time.perf_counter() - started_at
+
+    attributes = {
+        "status": status,
+        "provider": provider,
+        "model": model_name,
+        "error_type": error_type,
+    }
+    if tokens is not None:
+        prompt_tokens, completion_tokens, total_tokens = tokens
+        attributes.update(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+    set_span_attributes(span_object, **attributes)
+    end_span(span_object)
+    record_model_call(
+        provider=provider,
+        model=model_name or "unknown",
+        status=status,
+        duration_seconds=duration,
+        tokens=tokens,
+    )
+
+
+async def _lookup_tool_execution_id(
+    session_factory: EventSessionFactory | None,
+    run_id: UUID | None,
+    attempt: int | None,
+    tool_call_id: str | None,
+) -> str | None:
+    """按 tool_call_id 读取 ToolExecution ID，仅用于 Span 属性。"""
+
+    if (
+        session_factory is None
+        or run_id is None
+        or attempt is None
+        or not tool_call_id
+    ):
+        return None
+    try:
+        async with asyncio.timeout(1.0):
+            async with session_factory() as db:
+                execution_id = await db.scalar(
+                    select(ToolExecution.id).where(
+                        ToolExecution.run_id == run_id,
+                        ToolExecution.attempt == attempt,
+                        ToolExecution.tool_call_id == tool_call_id,
+                    )
+                )
+        return str(execution_id) if execution_id is not None else None
+    except Exception:  # noqa: BLE001 - 观测查询失败不影响工具结果
+        return None
+
+
+async def _finish_tool_span(
+    active_tool_spans: dict[UUID, tuple],
+    tool_id: UUID,
+    *,
+    tool_name: str,
+    status: str,
+    session_factory: EventSessionFactory | None,
+    run_id: UUID | None,
+    attempt: int | None,
+    tool_call_id: str | None,
+    error_type: str | None = None,
+) -> None:
+    """结束一次工具 Span，并记录耗时、执行 ID 与调用结果指标。"""
+
+    entry = active_tool_spans.pop(tool_id, None)
+    duration = None
+    span_object = None
+    if entry is not None:
+        span_object, started_at = entry
+        duration = time.perf_counter() - started_at
+
+    execution_id = await _lookup_tool_execution_id(
+        session_factory, run_id, attempt, tool_call_id
+    )
+    set_span_attributes(
+        span_object,
+        status=status,
+        tool_execution_id=execution_id,
+        error_type=error_type,
+    )
+    end_span(span_object)
+    record_tool_call(
+        tool_name=tool_name, status=status, duration_seconds=duration
+    )
 
 
 def _terminal_step_event(step_name: str, output) -> tuple[RunEventType, str | None]:
@@ -637,6 +780,11 @@ async def _run_ticket_agent(
     # 一次工具调用的生命周期：tool_id（Tool Runnable run_id）→ 工具名。
     # 同名工具可以并发执行，因此必须按 tool_id 配对，不能用单一 current_tool。
     active_tools: dict[UUID, str] = {}
+    # 观测专用：工具/模型/节点的生命周期 Span 与 tool_call_id 映射。
+    active_tool_spans: dict[UUID, tuple] = {}
+    active_tool_call_ids: dict[UUID, str] = {}
+    active_model_spans: dict[str, tuple] = {}
+    active_step_spans: dict[UUID, object | None] = {}
     root_output = None
     root_end_count = 0
 
@@ -724,8 +872,23 @@ async def _run_ticket_agent(
                     continue
                 call_id, model_name, node_name = identity
                 kind = event["event"]
+                provider = _model_provider(event)
 
                 if kind == "on_chat_model_start":
+                    active_model_spans[call_id] = (
+                        _start_lifecycle_span(
+                            "run.model",
+                            {
+                                "run_id": str(run_id),
+                                "tenant_id": str(context.tenant_id),
+                                "attempt": attempt,
+                                "node_name": node_name,
+                                "model": model_name,
+                                "provider": provider,
+                            },
+                        ),
+                        time.perf_counter(),
+                    )
                     await _persist_model_started(
                         event_session_factory,
                         context.tenant_id,
@@ -738,6 +901,15 @@ async def _run_ticket_agent(
                     )
                 elif kind == "on_chat_model_end":
                     output = (event.get("data") or {}).get("output")
+                    tokens = model_call_service.parse_usage(output)
+                    _finish_model_span(
+                        active_model_spans,
+                        call_id,
+                        status="succeeded",
+                        provider=provider,
+                        model_name=model_name,
+                        tokens=tokens,
+                    )
                     await _persist_model_finished(
                         event_session_factory,
                         context.tenant_id,
@@ -745,7 +917,7 @@ async def _run_ticket_agent(
                         attempt,
                         call_id=call_id,
                         status=ModelCallStatus.SUCCEEDED,
-                        tokens=model_call_service.parse_usage(output),
+                        tokens=tokens,
                         error_type=None,
                         model_name=model_name,
                         node_name=node_name,
@@ -753,6 +925,15 @@ async def _run_ticket_agent(
                     )
                 else:
                     raw_error = (event.get("data") or {}).get("error")
+                    error_type = _safe_tool_error_type(raw_error)
+                    _finish_model_span(
+                        active_model_spans,
+                        call_id,
+                        status="failed",
+                        provider=provider,
+                        model_name=model_name,
+                        error_type=error_type,
+                    )
                     await _persist_model_finished(
                         event_session_factory,
                         context.tenant_id,
@@ -761,7 +942,7 @@ async def _run_ticket_agent(
                         call_id=call_id,
                         status=ModelCallStatus.FAILED,
                         tokens=None,
-                        error_type=_safe_tool_error_type(raw_error),
+                        error_type=error_type,
                         model_name=model_name,
                         node_name=node_name,
                         execution_token=context.execution_token,
@@ -784,9 +965,24 @@ async def _run_ticket_agent(
                     )
                     if isinstance(tool_call_id, str) and tool_call_id:
                         context.register_tool_call(tool_call_id, tool_id)
+                        active_tool_call_ids[tool_id] = tool_call_id
                     await persist_tool(tool_id, tool_name, RunEventType.TOOL_STARTED)
                     # 开始事件持久化成功后才登记为活动 Tool。
                     active_tools[tool_id] = tool_name
+                    tool_attributes = {
+                        "tool_name": tool_name,
+                        "tool_id": str(tool_id),
+                        "tool_call_id": active_tool_call_ids.get(tool_id),
+                    }
+                    if run_id is not None:
+                        tool_attributes["run_id"] = str(run_id)
+                        tool_attributes["tenant_id"] = str(context.tenant_id)
+                    if attempt is not None:
+                        tool_attributes["attempt"] = attempt
+                    active_tool_spans[tool_id] = (
+                        _start_lifecycle_span("run.tool", tool_attributes),
+                        time.perf_counter(),
+                    )
                     continue
 
                 # 终结事件必须匹配已有活动 Tool，且名称一致；多 Tool 事件顺序
@@ -813,13 +1009,32 @@ async def _run_ticket_agent(
                         RunEventType.TOOL_COMPLETED,
                         success=success,
                     )
+                    await _finish_tool_span(
+                        active_tool_spans,
+                        tool_id,
+                        tool_name=tool_name,
+                        status="failed" if success is False else "succeeded",
+                        session_factory=event_session_factory,
+                        run_id=run_id,
+                        attempt=attempt,
+                        tool_call_id=active_tool_call_ids.get(tool_id),
+                    )
                 else:
                     # on_tool_error：审批 interrupt 不是工具失败，不能写成
                     # TOOL_FAILED；其余真实异常立即记录，随后 astream_events
                     # 迭代会直接抛出原始异常；错误内容只保留安全的类型名。
                     raw_error = (event.get("data") or {}).get("error")
                     if isinstance(raw_error, GraphBubbleUp):
+                        entry = active_tool_spans.pop(tool_id, None)
+                        if entry is not None:
+                            end_span(entry[0])
+                            record_tool_call(
+                                tool_name=tool_name,
+                                status="interrupted",
+                                duration_seconds=time.perf_counter() - entry[1],
+                            )
                         active_tools.pop(tool_id)
+                        active_tool_call_ids.pop(tool_id, None)
                         continue
                     error_type = _safe_tool_error_type(raw_error)
                     await persist_tool(
@@ -829,7 +1044,19 @@ async def _run_ticket_agent(
                         error_type=error_type,
                         error=_safe_tool_error_message(error_type),
                     )
+                    await _finish_tool_span(
+                        active_tool_spans,
+                        tool_id,
+                        tool_name=tool_name,
+                        status="failed",
+                        session_factory=event_session_factory,
+                        run_id=run_id,
+                        attempt=attempt,
+                        tool_call_id=active_tool_call_ids.get(tool_id),
+                        error_type=error_type,
+                    )
                 active_tools.pop(tool_id)
+                active_tool_call_ids.pop(tool_id, None)
                 continue
 
             if not _is_business_node_event(event):
@@ -844,6 +1071,15 @@ async def _run_ticket_agent(
                 await persist_step(step_id, step_name, RunEventType.STEP_STARTED)
                 # 持久化成功后才登记为活动 Step。
                 active_steps[step_id] = step_name
+                node_attributes = {"node_name": step_name}
+                if run_id is not None:
+                    node_attributes["run_id"] = str(run_id)
+                    node_attributes["tenant_id"] = str(context.tenant_id)
+                if attempt is not None:
+                    node_attributes["attempt"] = attempt
+                active_step_spans[step_id] = _start_lifecycle_span(
+                    "run.node", node_attributes
+                )
             else:
                 if step_id not in active_steps:
                     raise StepLifecycleError(
@@ -854,6 +1090,17 @@ async def _run_ticket_agent(
                 await persist_step(step_id, step_name, event_type, error)
                 # 持久化处理完成后才从活动集合移除。
                 active_steps.pop(step_id)
+                node_span = active_step_spans.pop(step_id, None)
+                set_span_attributes(
+                    node_span,
+                    node_status=str(event_type),
+                    error_type=(
+                        "node_error"
+                        if event_type == RunEventType.STEP_FAILED
+                        else None
+                    ),
+                )
+                end_span(node_span)
     except asyncio.CancelledError:
         # 取消/超时导致的协程取消：没有实际观察到节点失败，
         # 不伪造 STEP_FAILED/STEP_COMPLETED，允许 Step 只有 started；
@@ -885,6 +1132,10 @@ async def _run_ticket_agent(
                 )
         raise
     finally:
+        # 取消/异常时结束尚未收尾的观测 Span，避免悬挂；不影响业务状态。
+        _end_open_spans(
+            active_step_spans, active_tool_spans, active_model_spans
+        )
         # 正常结束、异常、取消都必须解除绑定，避免影响同一进程后续执行。
         if fence_token is not None:
             reset_checkpoint_fence(fence_token)

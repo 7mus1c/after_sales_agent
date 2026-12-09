@@ -12,6 +12,8 @@ import asyncio
 import logging
 import os
 import socket
+import time
+from contextlib import suppress
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
@@ -34,6 +36,26 @@ from app.models.recovery_task import (
     RecoveryTaskStatus,
 )
 from app.models.tool_execution import ToolExecution, ToolExecutionStatus
+from app.observability import (
+    bind_run_context,
+    run_span,
+    setup_worker_observability,
+    shutdown_observability,
+    span,
+)
+from app.observability.health import dependency_probe_loop, stop_metrics_server
+from app.observability.metrics import (
+    AGENT_APPROVALS_WAITING,
+    WORKER_IN_PROGRESS,
+    WORKER_LEASE_EXPIRED,
+    WORKER_RECOVERY_TASKS,
+    WORKER_RUNS_CLAIMED,
+    WORKER_RUNS_COMPLETED,
+    WORKER_RUNS_FAILED,
+    WORKER_RUNS_RECOVERED,
+    mark_worker_heartbeat,
+    record_worker_run_duration,
+)
 from app.services import (
     agent_run_service,
     approval_service,
@@ -95,6 +117,20 @@ def _ticket_id(context: TicketAgentContext) -> UUID | None:
     return next(iter(context.ticket_ids)) if len(context.ticket_ids) == 1 else None
 
 
+def _interrupt_approval_id(state: dict) -> str | None:
+    """从 interrupt 负载中提取审批 ID，只用于 Trace 属性，不影响控制流。"""
+
+    interrupts = state.get("__interrupt__") or []
+    try:
+        for item in interrupts:
+            value = getattr(item, "value", None) or item
+            if isinstance(value, dict) and value.get("approval_id"):
+                return str(value["approval_id"])
+    except Exception:  # noqa: BLE001 - 观测属性解析失败不得影响业务
+        return None
+    return None
+
+
 async def _execute_attempt(
     graph, run: AgentRun, *, session_factory=None
 ) -> str | None:
@@ -118,10 +154,19 @@ async def _execute_attempt(
 
     # 审批暂停不是失败：写入 WAITING_APPROVAL，等待人工决策。
     if state.get("__interrupt__"):
-        async with factory.begin() as db:
-            paused = await agent_run_service.pause_run(
-                db, run, execution_token=run.execution_token
-            )
+        with span(
+            "run.pause",
+            attributes={
+                "run_id": str(run.id),
+                "tenant_id": str(run.tenant_id),
+                "attempt": run.attempt,
+                "approval_id": _interrupt_approval_id(state),
+            },
+        ):
+            async with factory.begin() as db:
+                paused = await agent_run_service.pause_run(
+                    db, run, execution_token=run.execution_token
+                )
         if paused:
             logger.info(
                 "Agent Run %s attempt %s waiting for approval", run.id, run.attempt
@@ -131,15 +176,28 @@ async def _execute_attempt(
     if state["task_status"] != "completed":
         return state["error"] or "Agent 执行失败。"
 
-    async with factory.begin() as db:
-        completed = await agent_run_service.complete_run(
-            db,
-            run,
-            result=extract_agent_response(state["messages"]),
-            ticket_id=_ticket_id(context),
-            execution_token=run.execution_token,
-        )
+    with span(
+        "run.complete",
+        attributes={
+            "run_id": str(run.id),
+            "tenant_id": str(run.tenant_id),
+            "attempt": run.attempt,
+        },
+    ) as complete_span:
+        async with factory.begin() as db:
+            completed = await agent_run_service.complete_run(
+                db,
+                run,
+                result=extract_agent_response(state["messages"]),
+                ticket_id=_ticket_id(context),
+                execution_token=run.execution_token,
+            )
+        if completed and complete_span is not None:
+            ticket = _ticket_id(context)
+            if ticket is not None:
+                complete_span.set_attribute("run.ticket_id", str(ticket))
     if completed:
+        WORKER_RUNS_COMPLETED.inc()
         logger.info("Agent Run %s attempt %s completed", run.id, run.attempt)
     return None
 
@@ -156,10 +214,40 @@ async def execute_run(
 
     ``session_factory`` / ``poll_interval`` 可注入：评估链路不再替换本模块的
     全局变量，避免并发业务请求被评估配置污染。
+
+    观测接入只增加 Span 与指标：执行权令牌、attempt、租约与状态流转语义
+    完全不变；Trace 上下文来自创建 Run 时持久化的 traceparent。
     """
 
     factory = session_factory or AsyncSessionLocal
     interval = POLL_INTERVAL if poll_interval is None else poll_interval
+    started_at = time.perf_counter()
+
+    WORKER_IN_PROGRESS.inc()
+    try:
+        # 以持久化的父上下文开启执行 Span：同一 Run 从 API 提交到 Worker
+        # 执行共享 trace_id；上下文缺失时退化为独立 Trace，不影响业务。
+        with run_span(
+            "run.execute",
+            run,
+            attributes={
+                "agent.component": "worker",
+                "run.status": str(run.status),
+            },
+        ):
+            with bind_run_context(run.id, run.tenant_id, run.attempt):
+                await _execute_with_monitoring(
+                    graph, run, timeout_seconds, factory, interval
+                )
+    finally:
+        WORKER_IN_PROGRESS.dec()
+        record_worker_run_duration(time.perf_counter() - started_at)
+
+
+async def _execute_with_monitoring(
+    graph, run: AgentRun, timeout_seconds: int, factory, interval: float
+) -> None:
+    """原有执行与超时/取消监控逻辑，不改变任何状态语义。"""
 
     task = asyncio.create_task(
         _execute_attempt(graph, run, session_factory=factory)
@@ -186,11 +274,21 @@ async def execute_run(
         await asyncio.gather(task, return_exceptions=True)
 
     if error is not None:
-        async with factory.begin() as db:
-            failed = await agent_run_service.fail_run(
-                db, run, error, execution_token=run.execution_token
-            )
+        with span(
+            "run.fail",
+            attributes={
+                "run_id": str(run.id),
+                "tenant_id": str(run.tenant_id),
+                "attempt": run.attempt,
+                "agent.outcome": "failed",
+            },
+        ):
+            async with factory.begin() as db:
+                failed = await agent_run_service.fail_run(
+                    db, run, error, execution_token=run.execution_token
+                )
         if failed:
+            WORKER_RUNS_FAILED.inc()
             logger.info("Agent Run %s attempt %s failed", run.id, run.attempt)
 
 
@@ -217,6 +315,7 @@ async def _mark_recovery_completed(
         await recovery_task_service.complete_task(
             db, task, fencing_token=fencing_token, lease_owner=LEASE_OWNER
         )
+    WORKER_RECOVERY_TASKS.labels(kind=str(task.kind), outcome="completed").inc()
 
 
 async def _fail_recovery(
@@ -266,6 +365,11 @@ async def _fail_recovery(
                 execution_token=execution_token,
             )
             logger.info("Recovery task %s permanently failed", task.id)
+            WORKER_RECOVERY_TASKS.labels(
+                kind=str(task.kind), outcome="failed"
+            ).inc()
+        else:
+            WORKER_RECOVERY_TASKS.labels(kind=str(task.kind), outcome="retry").inc()
 
 
 async def _ticket_id_from_executions(run_id: UUID, attempt: int) -> UUID | None:
@@ -517,7 +621,15 @@ async def _recover_crashed_run(
         }
     }
     try:
-        snapshot = await graph.aget_state(config)
+        with run_span(
+            "run.checkpoint",
+            run,
+            attributes={
+                "recovery_task_id": str(task.id),
+                "checkpoint.operation": "read_state",
+            },
+        ):
+            snapshot = await graph.aget_state(config)
     except Exception:
         logger.exception("Recovery task %s 读取 Checkpoint 失败", task.id)
         await _fail_recovery(
@@ -570,19 +682,29 @@ async def _recover_crashed_run(
     # 中间 Checkpoint 存在：输入为 None，从最后一个保存的状态继续执行。
     context = _build_context(run, recovery=task)
     try:
-        state = await asyncio.wait_for(
-            run_ticket_agent(
-                graph,
-                run.message,
-                context,
-                run_id=run.id,
-                attempt=run.attempt,
-                event_session_factory=AsyncSessionLocal,
-                thread_id=agent_run_service.langgraph_thread_id(run),
-                continue_from_checkpoint=True,
-            ),
-            timeout_seconds,
-        )
+        with run_span(
+            "run.recover",
+            run,
+            attributes={
+                "recovery_task_id": str(task.id),
+                "recovery.kind": str(task.kind),
+                "checkpoint.continue": True,
+            },
+        ):
+            with bind_run_context(run.id, run.tenant_id, run.attempt):
+                state = await asyncio.wait_for(
+                    run_ticket_agent(
+                        graph,
+                        run.message,
+                        context,
+                        run_id=run.id,
+                        attempt=run.attempt,
+                        event_session_factory=AsyncSessionLocal,
+                        thread_id=agent_run_service.langgraph_thread_id(run),
+                        continue_from_checkpoint=True,
+                    ),
+                    timeout_seconds,
+                )
     except TimeoutError:
         await _fail_recovery(
             task,
@@ -713,7 +835,15 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
         }
     }
     try:
-        snapshot = await graph.aget_state(config)
+        with run_span(
+            "run.checkpoint",
+            run,
+            attributes={
+                "recovery_task_id": str(task.id),
+                "checkpoint.operation": "read_state",
+            },
+        ):
+            snapshot = await graph.aget_state(config)
     except Exception:
         logger.exception("Recovery task %s 读取 Checkpoint 失败", task.id)
         await _fail_recovery(
@@ -776,20 +906,31 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
 
     context = _build_context(run, recovery=task)
     try:
-        state = await asyncio.wait_for(
-            run_ticket_agent(
-                graph,
-                run.message,
-                context,
-                run_id=run.id,
-                attempt=run.attempt,
-                event_session_factory=AsyncSessionLocal,
-                thread_id=agent_run_service.langgraph_thread_id(run),
-                resume=resume,
-                continue_from_checkpoint=continue_from_checkpoint,
-            ),
-            timeout_seconds,
-        )
+        with run_span(
+            "run.recover",
+            run,
+            attributes={
+                "recovery_task_id": str(task.id),
+                "recovery.kind": str(task.kind),
+                "checkpoint.continue": continue_from_checkpoint,
+                "approval_id": str(approval.id),
+            },
+        ):
+            with bind_run_context(run.id, run.tenant_id, run.attempt):
+                state = await asyncio.wait_for(
+                    run_ticket_agent(
+                        graph,
+                        run.message,
+                        context,
+                        run_id=run.id,
+                        attempt=run.attempt,
+                        event_session_factory=AsyncSessionLocal,
+                        thread_id=agent_run_service.langgraph_thread_id(run),
+                        resume=resume,
+                        continue_from_checkpoint=continue_from_checkpoint,
+                    ),
+                    timeout_seconds,
+                )
     except TimeoutError:
         await _fail_recovery(
             task,
@@ -858,6 +999,10 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
 async def serve() -> None:
     """初始化 Checkpointer 和图，循环处理过期、恢复任务与新 Run。"""
 
+    # 可观测性初始化：日志/Trace/指标失败都不会阻断 Worker 启动。
+    health, metrics_server = setup_worker_observability(engine)
+    probe_task = asyncio.create_task(dependency_probe_loop(engine))
+
     configure_langsmith_tracing()
     resources = await create_checkpointer()
     graph = build_ticket_agent_graph(
@@ -866,12 +1011,21 @@ async def serve() -> None:
     timeout_seconds = settings.AGENT_RUN_TIMEOUT_SECONDS
     lease_seconds = settings.AGENT_RECOVERY_LEASE_SECONDS
     logger.info("Agent Run Worker started (%s)", LEASE_OWNER)
+    tick = 0
     try:
         while True:
             try:
+                health.beat()
+                mark_worker_heartbeat()
+                tick += 1
                 async with AsyncSessionLocal.begin() as db:
-                    await agent_run_service.expire_runs(db)
+                    expired = await agent_run_service.expire_runs(db)
                     await approval_service.expire_approvals(db)
+                    if tick % 5 == 1:
+                        # 审批等待数量：低频采样，避免每轮都增加一次查询。
+                        AGENT_APPROVALS_WAITING.set(
+                            await approval_service.count_pending(db)
+                        )
                     task = await recovery_task_service.claim_next_task(
                         db, lease_owner=LEASE_OWNER, lease_seconds=lease_seconds
                     )
@@ -883,13 +1037,21 @@ async def serve() -> None:
                             db, timeout_seconds
                         )
                     )
+                if expired:
+                    WORKER_LEASE_EXPIRED.inc(expired)
                 if task is not None:
                     logger.info(
                         "Recovery task %s attempt %s claimed", task.id, task.attempts
                     )
+                    WORKER_RECOVERY_TASKS.labels(
+                        kind=str(task.kind), outcome="claimed"
+                    ).inc()
+                    if task.kind == RecoveryTaskKind.CRASH:
+                        WORKER_RUNS_RECOVERED.inc()
                     await recover_task(graph, task, timeout_seconds)
                     continue
                 if run is not None:
+                    WORKER_RUNS_CLAIMED.inc()
                     logger.info(
                         "Agent Run %s attempt %s running", run.id, run.attempt
                     )
@@ -899,8 +1061,14 @@ async def serve() -> None:
                 logger.exception("Agent Run Worker database operation failed")
             await asyncio.sleep(POLL_INTERVAL)
     finally:
+        mark_worker_heartbeat(alive=False)
+        probe_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await probe_task
+        stop_metrics_server(metrics_server)
         await resources.aclose()
         await engine.dispose()
+        shutdown_observability()
 
 
 if __name__ == "__main__":

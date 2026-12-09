@@ -54,11 +54,17 @@ async def enqueue_run(
     user_id: UUID,
     message: str,
     idempotency_key: str | None,
+    *,
+    trace_parent: str | None = None,
+    trace_state: str | None = None,
 ) -> AgentRun:
     """把消息保存为待执行的 Run，提交事务后返回记录。
 
     同一发起人用相同幂等键重发相同消息时返回原记录。
     如果这个键对应另一条消息，则抛出 RunConflict，由 API 返回 409。
+
+    trace_parent / trace_state 是创建该 Run 的 API 请求的 W3C 上下文。
+    它们只用于跨进程 Trace 关联，不参与鉴权，也不影响任务状态与租约语义。
     """
 
     statement = insert(AgentRun).values(
@@ -66,6 +72,8 @@ async def enqueue_run(
         user_id=user_id,
         message=message,
         idempotency_key=idempotency_key,
+        trace_parent=trace_parent,
+        trace_state=trace_state,
     )
     if idempotency_key is not None:
         # 用数据库唯一约束处理并发提交。两个请求同时插入时，也只会创建一条 Run。
@@ -485,7 +493,7 @@ async def fail_run(
     return failed_id is not None
 
 
-async def expire_runs(db: AsyncSession) -> None:
+async def expire_runs(db: AsyncSession) -> int:
     """把超过截止时间的 RUNNING Run 交给崩溃恢复，由调用方提交事务。
 
     Worker 进程中途退出时，后续 Worker 用这次扫描接管执行权：
@@ -497,6 +505,8 @@ async def expire_runs(db: AsyncSession) -> None:
     不为超时 Run 取消待审批单：如果 Worker 恰好崩溃在 interrupt 上，
     恢复任务会读取 Checkpoint 与审批状态，重新回到等待审批，而不是
     自动越过人工决策。SKIP LOCKED 让多个 Worker 分工，避免重复扫描。
+
+    返回本次实际接管的数量，供观测指标使用（不改变任何状态语义）。
     """
 
     expired = (
@@ -509,6 +519,7 @@ async def expire_runs(db: AsyncSession) -> None:
             .with_for_update(skip_locked=True)
         )
     ).all()
+    expired_count = 0
     for run_id, attempt, tenant_id in expired:
         # 行已被上面的 SELECT FOR UPDATE 锁住。先取消该 Run 尚未完成的
         # 审批恢复任务，把执行权统一交给即将创建的崩溃恢复任务；
@@ -541,6 +552,8 @@ async def expire_runs(db: AsyncSession) -> None:
         await recovery_task_service.enqueue_run_recovery_task(
             db, tenant_id=tenant_id, run_id=run_id, attempt=attempt
         )
+        expired_count += 1
+    return expired_count
 
 
 async def pause_recovering_run(

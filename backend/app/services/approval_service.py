@@ -42,6 +42,18 @@ class ApprovalForbidden(PermissionError):
     """审批人没有执行该操作的资格。"""
 
 
+async def count_pending(db: AsyncSession) -> int:
+    """统计当前等待人工决策的审批数量，仅用于观测指标。"""
+
+    return (
+        await db.scalar(
+            select(func.count())
+            .select_from(Approval)
+            .where(Approval.status == ApprovalStatus.PENDING)
+        )
+    ) or 0
+
+
 async def get_approval(
     db: AsyncSession, tenant_id: UUID, approval_id: UUID, *, for_update: bool = False
 ) -> Approval:
