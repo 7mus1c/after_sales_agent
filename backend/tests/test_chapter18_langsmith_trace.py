@@ -125,6 +125,8 @@ def _upload_probe(
     extra: dict | None = None,
     tags: list[str] | None = None,
     dotted_order: str | None = None,
+    run_id: Any = None,
+    parent_run_id: Any = None,
     expected_name: str | None = None,
 ) -> dict:
     """走完整 SDK create_run → anonymizer → 上传边界，返回最终载荷。"""
@@ -142,6 +144,11 @@ def _upload_probe(
         kwargs["tags"] = tags
     if dotted_order is not None:
         kwargs["dotted_order"] = dotted_order
+    # 传 id / parent_run_id 才能证明 dotted_order 与 Run 身份一致。
+    if run_id is not None:
+        kwargs["id"] = run_id
+    if parent_run_id is not None:
+        kwargs["parent_run_id"] = parent_run_id
     client.create_run(name, payload, run_type, **kwargs)
     matches = _uploaded_by_name(uploaded, expected_name or name)
     assert matches, "探针 Run 没有经过上传边界"
@@ -157,6 +164,8 @@ def _upload_probe_update(
     run_type: str | None = None,
     tags: list[str] | None = None,
     dotted_order: str | None = None,
+    run_id: Any = None,
+    parent_run_id: Any = None,
 ) -> dict:
     """同样覆盖 update_run：它没有经过 _run_transform，单独验证。"""
 
@@ -171,10 +180,11 @@ def _upload_probe_update(
         ("run_type", run_type),
         ("tags", tags),
         ("dotted_order", dotted_order),
+        ("parent_run_id", parent_run_id),
     ):
         if value is not None:
             kwargs[key] = value
-    client.update_run(uuid4(), **kwargs)
+    client.update_run(run_id or uuid4(), **kwargs)
     assert len(uploaded) > before, "探针 update 没有经过上传边界"
     return uploaded[-1]
 
@@ -1310,27 +1320,133 @@ def test_upload_tags_are_allowlisted(
     assert updated.get("tags") == []
 
 
-def test_upload_dotted_order_requires_sdk_structure(
+def test_upload_dotted_order_must_match_run_identity(
     trace_upload_recorder: list[dict],
 ) -> None:
-    """dotted_order 只接受 SDK 的「时间戳+UUID」链，其他结构丢弃。"""
+    """dotted_order 不仅格式要对，还必须与当前 Run / 父 Run 身份一致。"""
 
-    valid = (
-        f"20261209T120000000000Z{_VALID_UUID}"
-        f".20261209T120000000001Z{_VALID_UUID}"
-    )
+    run_id = uuid4()
+    root_order = f"20261209T120000000000Z{run_id}"
     allowed = _upload_probe(
-        trace_upload_recorder, {}, dotted_order=valid
+        trace_upload_recorder, {}, run_id=run_id, dotted_order=root_order
     )
-    assert allowed["dotted_order"] == valid
+    assert allowed["dotted_order"] == root_order
+
+    parent_id = uuid4()
+    child_id = uuid4()
+    child_order = (
+        f"20261209T120000000000Z{parent_id}"
+        f".20261209T120000000001Z{child_id}"
+    )
+    child = _upload_probe(
+        trace_upload_recorder,
+        {},
+        run_id=child_id,
+        parent_run_id=parent_id,
+        dotted_order=child_order,
+    )
+    assert child["dotted_order"] == child_order
+
+    # 格式合法、但末段 UUID 是「别的业务标识」而不是本次 Run：
+    # 这正是只校验格式识别不出来的伪造。
+    forged_identity = _upload_probe(
+        trace_upload_recorder,
+        {},
+        run_id=run_id,
+        dotted_order=f"20261209T120000000000Z{_VALID_UUID}",
+    )
+    assert "dotted_order" not in forged_identity
+
+    # 末段对得上，但祖先链里的父 Run 对不上：同样不是 SDK 为本次 Run 生成的。
+    forged_parent = _upload_probe(
+        trace_upload_recorder,
+        {},
+        run_id=child_id,
+        parent_run_id=parent_id,
+        dotted_order=(
+            f"20261209T120000000000Z{_VALID_UUID}"
+            f".20261209T120000000001Z{child_id}"
+        ),
+    )
+    assert "dotted_order" not in forged_parent
+
+    # 单段结构却声明了父 Run：身份互相矛盾。
+    missing_parent_segment = _upload_probe(
+        trace_upload_recorder,
+        {},
+        run_id=run_id,
+        parent_run_id=parent_id,
+        dotted_order=root_order,
+    )
+    assert "dotted_order" not in missing_parent_segment
+
+    # 多段结构却没有父 Run：根 Run 只可能是一段。
+    orphan_chain = _upload_probe(
+        trace_upload_recorder,
+        {},
+        run_id=child_id,
+        dotted_order=child_order,
+    )
+    assert "dotted_order" not in orphan_chain
+
+    # 拿不到 Run id 就无法核对来源，fail-closed 丢弃。
+    unverifiable = _upload_probe(
+        trace_upload_recorder, {}, dotted_order=root_order
+    )
+    assert "dotted_order" not in unverifiable
 
     malicious = _upload_probe(
         trace_upload_recorder,
         {},
+        run_id=run_id,
         dotted_order=f"客户-{SENSITIVE_ORDER_NO}-20261209T120000000000Z",
     )
     assert "dotted_order" not in malicious
     _assert_no_sensitive(malicious, "malicious dotted_order")
+
+
+def test_upload_update_dotted_order_must_match_run_identity(
+    trace_upload_recorder: list[dict],
+) -> None:
+    """update_run 同样要核对身份，不能因为「只是更新」就放行。"""
+
+    run_id = uuid4()
+    root_order = f"20261209T120000000000Z{run_id}"
+    allowed = _upload_probe_update(
+        trace_upload_recorder, run_id=run_id, dotted_order=root_order
+    )
+    assert allowed["dotted_order"] == root_order
+
+    forged = _upload_probe_update(
+        trace_upload_recorder,
+        run_id=run_id,
+        dotted_order=f"20261209T120000000000Z{_VALID_UUID}",
+    )
+    # update 的载荷里该键一定存在；被丢弃时值为 None，而不是伪造串。
+    assert forged.get("dotted_order") is None
+
+
+async def test_real_sdk_dotted_order_matches_run_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_upload_recorder: list[dict],
+) -> None:
+    """真实 SDK 生成的 dotted_order 始终与 Run id / 父 Run id 一致，未被误删。"""
+
+    await _run_full_trace(monkeypatch)
+
+    with_order = [
+        payload
+        for payload in trace_upload_recorder
+        if payload.get("dotted_order") and payload.get("id")
+    ]
+    assert with_order, "真实调用树里没有保留任何 dotted_order"
+    for payload in with_order:
+        segments = payload["dotted_order"].split(".")
+        assert segments[-1][-36:] == str(payload["id"])
+        parent_id = payload.get("parent_run_id")
+        if parent_id:
+            assert len(segments) >= 2
+            assert segments[-2][-36:] == str(parent_id)
 
 
 def test_upload_runtime_distinguishes_sdk_from_app(

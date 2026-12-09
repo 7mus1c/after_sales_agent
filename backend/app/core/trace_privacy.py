@@ -8,7 +8,9 @@
   LangChain 输出路径提取；
 - task_id 使用 HMAC-SHA256 假名化，缺少独立密钥时直接丢弃，绝不降级为普通哈希；
 - Run 顶层字段 name / run_type / tags / dotted_order 与 extra.runtime 也按白名单
-  校验，应用传入的 runtime 一律丢弃，只保留 SDK 注入且结构合规的字段。
+  校验，应用传入的 runtime 一律丢弃，只保留 SDK 注入且结构合规的字段；
+- dotted_order 不只看格式，还要求末段 / 父段 UUID 与本次 Run、父 Run 的
+  真实 ID 一致，避免「格式合法但承载业务标识」的伪造串通过。
 
 安装方式使用 LangSmith 官方 ``Client(anonymizer=...)``：SDK 在
 ``Client.create_run`` / ``Client.update_run`` 内、真正 HTTP 发送之前调用该函数，
@@ -545,23 +547,72 @@ def _clean_tags(value: Any) -> list[str]:
     ]
 
 
-def _clean_dotted_order(value: Any) -> str | None:
-    """只接受 SDK 的 ``<UTC时间><UUID>.<UTC时间><UUID>...`` 结构。"""
+def _normalize_uuid(value: Any) -> uuid.UUID | None:
+    """把 SDK 传入的 str / UUID 统一成 UUID；其他类型视为不可验证。"""
+
+    if isinstance(value, uuid.UUID):
+        return value
+    if not isinstance(value, str):
+        return None
+    try:
+        return uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _clean_dotted_order(
+    value: Any,
+    *,
+    run_id: Any,
+    parent_run_id: Any,
+) -> str | None:
+    """dotted_order 必须能和本次 Run 的真实身份对上，否则丢弃。
+
+    格式校验只能证明「长得像 SDK 生成的字符串」，证明不了来源：任何人
+    都能拼出「时间戳 + 合法 UUID」。因此额外要求：
+
+    - 末段 UUID 必须等于本次 Run 的 id（SDK 用 id 拼末段）；
+    - 有父 Run 时，倒数第二段 UUID 必须等于 parent_run_id；
+    - 没有父 Run 时只能是单段（真正的根 Run）。
+
+    任何一条对不上，说明这个字段不是 SDK 依据当前 Run 生成的，直接丢弃：
+    宁可退回单条上传，也不上传来源不明的顺序标识。
+    """
 
     if not isinstance(value, str):
         return None
+    # 拿不到本次 Run 的真实 id 就无法证明来源，只能丢弃。
+    own_id = _normalize_uuid(run_id)
+    if own_id is None:
+        return None
+
     segments = value.split(".")
     if not 1 <= len(segments) <= MAX_ITEMS:
         return None
+
+    segment_ids: list[uuid.UUID] = []
     for segment in segments:
         match = _DOTTED_SEGMENT_RE.fullmatch(segment)
         if match is None:
             return None
         try:
             datetime.datetime.strptime(match.group(1), "%Y%m%dT%H%M%S%fZ")
-            uuid.UUID(match.group(2))
+            segment_ids.append(uuid.UUID(match.group(2)))
         except ValueError:
             return None
+
+    # 末段是本 Run，前面各段是祖先链。
+    if segment_ids[-1] != own_id:
+        return None
+
+    if parent_run_id is None:
+        return value if len(segments) == 1 else None
+
+    parent_id = _normalize_uuid(parent_run_id)
+    if parent_id is None or len(segments) < 2:
+        return None
+    if segment_ids[-2] != parent_id:
+        return None
     return value
 
 
@@ -610,7 +661,11 @@ class PrivacyClient(ls.Client):
         kwargs["run_type"] = _clean_run_type(kwargs.get("run_type"))
         kwargs["tags"] = _clean_tags(kwargs.get("tags"))
         if "dotted_order" in kwargs:
-            dotted_order = _clean_dotted_order(kwargs["dotted_order"])
+            dotted_order = _clean_dotted_order(
+                kwargs["dotted_order"],
+                run_id=kwargs.get("id"),
+                parent_run_id=kwargs.get("parent_run_id"),
+            )
             if dotted_order is None:
                 kwargs.pop("dotted_order")
             else:
@@ -621,6 +676,8 @@ class PrivacyClient(ls.Client):
         return super().create_run(*args, **kwargs)
 
     def update_run(self, *args: Any, **kwargs: Any) -> None:
+        # 更新接口的 Run ID 是位置参数，也兼容关键字传参。
+        run_id = args[0] if args else kwargs.get("run_id")
         # None 表示「不更新该字段」，不能替换成占位值。
         if kwargs.get("name") is not None:
             kwargs["name"] = _clean_run_name(kwargs["name"])
@@ -629,7 +686,11 @@ class PrivacyClient(ls.Client):
         if kwargs.get("tags") is not None:
             kwargs["tags"] = _clean_tags(kwargs["tags"])
         if "dotted_order" in kwargs:
-            dotted_order = _clean_dotted_order(kwargs["dotted_order"])
+            dotted_order = _clean_dotted_order(
+                kwargs["dotted_order"],
+                run_id=run_id,
+                parent_run_id=kwargs.get("parent_run_id"),
+            )
             if dotted_order is None:
                 kwargs.pop("dotted_order")
             else:
