@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.evaluation_write_guard import ensure_payout_allowed
 from app.models.complaint import (
     COMPLAINT_ALLOWED_TRANSITIONS,
     Complaint,
@@ -220,6 +221,8 @@ async def escalate_complaint(
     commit: bool = True,
 ) -> Complaint:
     """升级投诉：等级只能上升，必须填写原因，并写入审计行。"""
+
+    ensure_payout_allowed("complaint.escalate_complaint")
 
     if not reason.strip():
         raise ValueError("升级原因不能为空")

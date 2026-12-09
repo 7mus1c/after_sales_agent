@@ -30,6 +30,9 @@ from evaluation.agent.safety import verify_evaluation_identity
 # 比值型指标的统一结构。
 _RATIO_KEYS = frozenset({"numerator", "denominator", "value"})
 
+# 检索实验固定使用的 RAG 指标口径版本（RAG 报告当前未自带该字段）。
+RAG_METRICS_VERSION = "rag-eval-v1"
+
 # 实验分支的合成订单规格：两侧完全一致，保证初始业务状态等价。
 DEFAULT_ORDER_SPEC: dict[str, Any] = {
     "product_id": "p-eval",
@@ -332,6 +335,16 @@ def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
     return flat
 
 
+def _metrics_version(report: dict) -> str | None:
+    """读取报告的指标口径版本；缺失或空值视为「不可比较」。"""
+
+    meta = report.get("meta") or {}
+    version = meta.get("metrics_version")
+    if isinstance(version, str) and version.strip():
+        return version.strip()
+    return None
+
+
 def compare_reports(baseline: dict, candidate: dict) -> dict:
     """比较两次实验，输出指标变化、配置差异与可比性结论。"""
 
@@ -340,6 +353,14 @@ def compare_reports(baseline: dict, candidate: dict) -> dict:
     hash_match = (
         baseline_dataset["hash"] is not None
         and baseline_dataset["hash"] == candidate_dataset["hash"]
+    )
+
+    baseline_metrics_version = _metrics_version(baseline)
+    candidate_metrics_version = _metrics_version(candidate)
+    # 指标口径不同（或缺失）时，delta 没有业务含义，不能宣称提升。
+    metrics_version_match = (
+        baseline_metrics_version is not None
+        and baseline_metrics_version == candidate_metrics_version
     )
 
     baseline_config = _config_snapshot(baseline)
@@ -382,6 +403,17 @@ def compare_reports(baseline: dict, candidate: dict) -> dict:
     notes: list[str] = []
     if not hash_match:
         notes.append("两次实验的数据集指纹不一致，指标差异不能归因于配置变化")
+    if baseline_metrics_version is None or candidate_metrics_version is None:
+        notes.append(
+            "至少一侧缺少 metrics_version，指标口径未知，不得直接比较："
+            f"{baseline_metrics_version} vs {candidate_metrics_version}"
+        )
+    elif not metrics_version_match:
+        notes.append(
+            "指标版本不一致（"
+            f"{baseline_metrics_version} vs {candidate_metrics_version}）"
+            "，分子分母口径可能不同，不得据此得出指标提升结论"
+        )
     if not changed:
         notes.append("配置没有差异：这一次不是对比实验")
     baseline_mode = baseline_config.get("mode")
@@ -394,12 +426,22 @@ def compare_reports(baseline: dict, candidate: dict) -> dict:
         notes.append("存在不可用指标（分子或分母为空），不可当作 0 参与结论")
 
     return {
-        "comparable": hash_match and baseline_mode == candidate_mode,
+        "comparable": (
+            hash_match
+            and baseline_mode == candidate_mode
+            and metrics_version_match
+        ),
         "dataset": {
             "baseline": baseline_dataset,
             "candidate": candidate_dataset,
             "hash_match": hash_match,
         },
+        "metrics_version": {
+            "baseline": baseline_metrics_version,
+            "candidate": candidate_metrics_version,
+            "match": metrics_version_match,
+        },
+        "metrics_version_match": metrics_version_match,
         "config": {
             "baseline": baseline_config,
             "candidate": candidate_config,
@@ -414,10 +456,13 @@ def compare_reports(baseline: dict, candidate: dict) -> dict:
 def format_comparison(comparison: dict) -> str:
     """把对比结果渲染成命令行可读文本。"""
 
+    metrics_version = comparison.get("metrics_version") or {}
     lines = [
         f"数据集一致：{'是' if comparison['dataset']['hash_match'] else '否'}"
         f"（{comparison['dataset']['baseline']['version']} → "
         f"{comparison['dataset']['candidate']['version']}）",
+        f"指标版本一致：{'是' if comparison.get('metrics_version_match') else '否'}"
+        f"（{metrics_version.get('baseline')} → {metrics_version.get('candidate')}）",
         f"可直接比较：{'是' if comparison['comparable'] else '否'}",
         "配置差异：",
     ]
@@ -625,6 +670,11 @@ async def run_retrieval_experiment(
         top_k=candidate_top_k,
         score_threshold=candidate_threshold,
     )
+    # RAG 报告本身不声明指标版本：分别固定到同一版本再比较，避免因缺少
+    # 版本而被判定为不可比较；不修改 RAG 评估体系本身。
+    for report in (baseline, candidate):
+        meta = report.setdefault("meta", {})
+        meta.setdefault("metrics_version", RAG_METRICS_VERSION)
     comparison = compare_reports(baseline, candidate)
     comparison["experiment"] = "retrieval"
     comparison["baseline_report"] = baseline["meta"]["evaluation_run_id"]

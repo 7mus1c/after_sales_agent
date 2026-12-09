@@ -19,6 +19,10 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.payment import PaymentAdapter
+from app.core.evaluation_write_guard import (
+    ensure_draft_write_allowed,
+    ensure_payout_allowed,
+)
 from app.models.audit_log import AuditResult
 from app.models.external_operation import ExternalOperationStatus
 from app.models.order import REFUNDABLE_ORDER_STATUSES, Order
@@ -150,6 +154,9 @@ async def create_refund(
         raise ValueError("退款金额必须大于 0")
     if not reason.strip():
         raise ValueError("退款原因不能为空")
+
+    # 评估上下文只允许对合成订单建草稿；普通业务请求不受影响（策略为空）。
+    ensure_draft_write_allowed(order_id)
 
     order = await _lock_order(
         db, tenant_id=tenant_id, user_id=user_id, order_id=order_id
@@ -381,6 +388,8 @@ async def mark_processing(
 ) -> Refund:
     """审批通过后进入出款流程。"""
 
+    ensure_payout_allowed("refund.mark_processing")
+
     if refund.status == RefundStatus.PENDING:
         _ensure_transition(refund.status, RefundStatus.AWAITING_APPROVAL)
         refund.status = RefundStatus.AWAITING_APPROVAL
@@ -585,6 +594,8 @@ async def process_refund(
     该函数只依赖数据库状态，可被 Worker 在重启后重复调用：
     已成功的退款直接返回，未知的退款先对账。
     """
+
+    ensure_payout_allowed("refund.process_refund")
 
     if refund.status in (
         RefundStatus.SUCCEEDED,

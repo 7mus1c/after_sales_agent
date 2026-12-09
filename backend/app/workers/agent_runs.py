@@ -53,16 +53,23 @@ RECOVERY_ERROR = "Agent 恢复执行失败，请查看服务日志。"
 
 
 def _build_context(
-    run: AgentRun, *, recovery: RecoveryTask | None = None
+    run: AgentRun,
+    *,
+    recovery: RecoveryTask | None = None,
+    session_factory=None,
 ) -> TicketAgentContext:
-    """构造无长事务的运行上下文；工具自己创建独立短事务。"""
+    """构造无长事务的运行上下文；工具自己创建独立短事务。
+
+    ``session_factory`` 可注入：评估链路会把 Worker 的会话指向测试/评估库，
+    不再通过替换模块全局变量实现。
+    """
 
     return TicketAgentContext(
         tenant_id=run.tenant_id,
         user_id=run.user_id,
         run_id=run.id,
         attempt=run.attempt,
-        session_factory=AsyncSessionLocal,
+        session_factory=session_factory or AsyncSessionLocal,
         execution_token=run.execution_token,
         recovery_task_id=recovery.id if recovery is not None else None,
         fencing_token=recovery.fencing_token if recovery is not None else None,
@@ -70,10 +77,11 @@ def _build_context(
     )
 
 
-async def _check_executor(run: AgentRun) -> str | None:
+async def _check_executor(run: AgentRun, *, session_factory=None) -> str | None:
     """检查发起人和权限，返回错误文案或 None。"""
 
-    async with AsyncSessionLocal() as db:
+    factory = session_factory or AsyncSessionLocal
+    async with factory() as db:
         user = await get_active_user(db, run.user_id, run.tenant_id)
         if user is None:
             return "发起人或所属租户已停用。"
@@ -87,27 +95,30 @@ def _ticket_id(context: TicketAgentContext) -> UUID | None:
     return next(iter(context.ticket_ids)) if len(context.ticket_ids) == 1 else None
 
 
-async def _execute_attempt(graph, run: AgentRun) -> str | None:
+async def _execute_attempt(
+    graph, run: AgentRun, *, session_factory=None
+) -> str | None:
     """执行一次已领取的任务，返回需要记录的错误；None 表示已处理完成。"""
 
-    permission_error = await _check_executor(run)
+    factory = session_factory or AsyncSessionLocal
+    permission_error = await _check_executor(run, session_factory=factory)
     if permission_error is not None:
         return permission_error
 
-    context = _build_context(run)
+    context = _build_context(run, session_factory=factory)
     state = await run_ticket_agent(
         graph,
         run.message,
         context,
         run_id=run.id,
         attempt=run.attempt,
-        event_session_factory=AsyncSessionLocal,
+        event_session_factory=factory,
         thread_id=agent_run_service.langgraph_thread_id(run),
     )
 
     # 审批暂停不是失败：写入 WAITING_APPROVAL，等待人工决策。
     if state.get("__interrupt__"):
-        async with AsyncSessionLocal.begin() as db:
+        async with factory.begin() as db:
             paused = await agent_run_service.pause_run(
                 db, run, execution_token=run.execution_token
             )
@@ -120,7 +131,7 @@ async def _execute_attempt(graph, run: AgentRun) -> str | None:
     if state["task_status"] != "completed":
         return state["error"] or "Agent 执行失败。"
 
-    async with AsyncSessionLocal.begin() as db:
+    async with factory.begin() as db:
         completed = await agent_run_service.complete_run(
             db,
             run,
@@ -133,17 +144,33 @@ async def _execute_attempt(graph, run: AgentRun) -> str | None:
     return None
 
 
-async def execute_run(graph, run: AgentRun, timeout_seconds: int) -> None:
-    """执行并监控一次尝试，负责响应取消、限制执行时间和记录失败。"""
+async def execute_run(
+    graph,
+    run: AgentRun,
+    timeout_seconds: int,
+    *,
+    session_factory=None,
+    poll_interval: float | None = None,
+) -> None:
+    """执行并监控一次尝试，负责响应取消、限制执行时间和记录失败。
 
-    task = asyncio.create_task(_execute_attempt(graph, run))
+    ``session_factory`` / ``poll_interval`` 可注入：评估链路不再替换本模块的
+    全局变量，避免并发业务请求被评估配置污染。
+    """
+
+    factory = session_factory or AsyncSessionLocal
+    interval = POLL_INTERVAL if poll_interval is None else poll_interval
+
+    task = asyncio.create_task(
+        _execute_attempt(graph, run, session_factory=factory)
+    )
     try:
         async with asyncio.timeout(timeout_seconds):
             while not task.done():
-                done, _ = await asyncio.wait({task}, timeout=POLL_INTERVAL)
+                done, _ = await asyncio.wait({task}, timeout=interval)
                 if not done:
                     # 监控用自己的会话，执行中的 Agent 不共享这个连接。
-                    async with AsyncSessionLocal() as db:
+                    async with factory() as db:
                         if not await agent_run_service.is_running(db, run):
                             return
             error = task.result()
@@ -159,7 +186,7 @@ async def execute_run(graph, run: AgentRun, timeout_seconds: int) -> None:
         await asyncio.gather(task, return_exceptions=True)
 
     if error is not None:
-        async with AsyncSessionLocal.begin() as db:
+        async with factory.begin() as db:
             failed = await agent_run_service.fail_run(
                 db, run, error, execution_token=run.execution_token
             )

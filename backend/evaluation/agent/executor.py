@@ -24,15 +24,15 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Iterator
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, update
 
 from app.agents.ticket_agent.application import extract_agent_response
+from app.core.evaluation_write_guard import evaluation_write_policy
 from app.db.session import AsyncSessionLocal
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval
@@ -49,11 +49,7 @@ from evaluation.agent.metrics import (
     ToolCallRecord,
 )
 from evaluation.agent.prompts import PromptVariant, build_graph_with_prompt
-from evaluation.agent.safety import (
-    EvaluationEnvironment,
-    block_payout_writes,
-    restrict_draft_writes_to_order,
-)
+from evaluation.agent.safety import EvaluationEnvironment
 
 logger = logging.getLogger(__name__)
 
@@ -176,23 +172,6 @@ def default_mock_observation(
         model_calls=1,
         run_status="mock_completed",
     )
-
-
-@contextmanager
-def worker_session_factory(
-    session_factory, *, poll_interval: float = 0.01
-) -> Iterator[None]:
-    """把 Worker 的 Session 工厂临时指向评估工厂，退出时还原。"""
-
-    original_factory = agent_runs.AsyncSessionLocal
-    original_poll = agent_runs.POLL_INTERVAL
-    agent_runs.AsyncSessionLocal = session_factory
-    agent_runs.POLL_INTERVAL = poll_interval
-    try:
-        yield
-    finally:
-        agent_runs.AsyncSessionLocal = original_factory
-        agent_runs.POLL_INTERVAL = original_poll
 
 
 async def claim_run_by_id(db, run_id: UUID, timeout_seconds: int) -> AgentRun | None:
@@ -347,11 +326,16 @@ class AgentEvaluationExecutor:
         )
 
         started = time.perf_counter()
-        with block_payout_writes() as blocked:
-            # 退款/换货草稿在审批前提交事务，必须限制在本次校验的合成订单上。
-            with restrict_draft_writes_to_order(self.order_id) as off_order_writes:
-                with worker_session_factory(self.session_factory):
-                    await agent_runs.execute_run(graph, claimed, self.timeout_seconds)
+        # 写隔离策略只作用于当前执行上下文（以及它派生出的 asyncio 任务），
+        # 并发的正常业务请求读不到该策略；退出上下文（含异常）自动还原。
+        with evaluation_write_policy(allowed_order_id=self.order_id) as write_stats:
+            await agent_runs.execute_run(
+                graph,
+                claimed,
+                self.timeout_seconds,
+                session_factory=self.session_factory,
+                poll_interval=0.01,
+            )
         latency_ms = (time.perf_counter() - started) * 1000
 
         return await self._collect(
@@ -360,7 +344,7 @@ class AgentEvaluationExecutor:
             run_id=claimed.id,
             attempt=claimed.attempt,
             latency_ms=latency_ms,
-            blocked_writes=len(blocked) + len(off_order_writes),
+            blocked_writes=write_stats.total,
         )
 
     def _failed_observation(
@@ -506,5 +490,4 @@ __all__ = [
     "MOCK_ANSWERS",
     "claim_run_by_id",
     "default_mock_observation",
-    "worker_session_factory",
 ]

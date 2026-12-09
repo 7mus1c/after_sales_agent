@@ -12,6 +12,10 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.evaluation_write_guard import (
+    ensure_draft_write_allowed,
+    ensure_payout_allowed,
+)
 from app.models.exchange import (
     EXCHANGE_ALLOWED_TRANSITIONS,
     Exchange,
@@ -108,6 +112,9 @@ async def create_exchange(
         raise ValueError("换货数量必须大于 0")
     if not reason.strip():
         raise ValueError("换货原因不能为空")
+
+    # 评估上下文只允许对合成订单建草稿；普通业务请求不受影响（策略为空）。
+    ensure_draft_write_allowed(order_id)
 
     order = await db.scalar(
         select(Order)
@@ -344,6 +351,8 @@ async def process_exchange(
 
     该函数只依赖数据库状态，Worker 重试不会重复预留库存。
     """
+
+    ensure_payout_allowed("exchange.process_exchange")
 
     if exchange.status in (
         ExchangeStatus.SUCCEEDED,

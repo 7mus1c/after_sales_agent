@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 from sqlalchemy import delete, select
+from sqlalchemy.engine import make_url
 
 from app.core.config import settings
 from app.models.agent_run import AgentRun, AgentRunStatus
@@ -35,7 +37,7 @@ from app.models.refund import Refund
 from app.models.role_permission import RolePermission
 from app.models.tenant import Tenant
 from app.models.user_role import UserRole
-from app.services import order_service
+from app.services import order_service, refund_service
 
 from evaluation.agent.dataset import DEFAULT_DATASET_PATH
 from evaluation.agent.experiments import (
@@ -45,7 +47,12 @@ from evaluation.agent.experiments import (
 )
 from evaluation.agent.prompts import BASELINE_PROMPT, CANDIDATE_PROMPTS
 from evaluation.agent.runner import run_evaluation
-from evaluation.agent.safety import EvaluationEnvironmentError
+from evaluation.agent.safety import (
+    EvaluationEnvironmentError,
+    is_allowed_evaluation_database,
+    is_synthetic_order,
+    is_synthetic_tenant,
+)
 from tests.agents.ticket_agent.conftest import FakeChatModel
 from tests.fixtures.database import TestSessionLocal
 
@@ -53,6 +60,19 @@ UUID_PATTERN = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
+
+# 评估数据库准入是精确白名单：测试里把真实测试库名加进去。
+TEST_DATABASE_NAME = make_url(settings.TEST_DATABASE_URL).database
+
+
+@pytest.fixture(autouse=True)
+def evaluation_database_allowlist(monkeypatch):
+    """默认允许测试库；需要验证拒绝逻辑的用例可再 monkeypatch 覆盖。"""
+
+    monkeypatch.setattr(
+        settings, "AGENT_EVAL_DATABASE_ALLOWLIST", TEST_DATABASE_NAME
+    )
+    return TEST_DATABASE_NAME
 
 
 def _tool_call(call_id: str, name: str, args: dict) -> AIMessage:
@@ -83,7 +103,7 @@ def _scripted_factory(scripts: dict[str, list]) -> Callable[[Any], Any]:
     return factory
 
 
-async def _create_order(tenant_id, user_id, *, order_no: str = "SO-EVAL-1"):
+async def _create_order(tenant_id, user_id, *, order_no: str = "EVAL-SO-1"):
     async with TestSessionLocal() as db:
         return await order_service.create_order(
             db,
@@ -193,7 +213,7 @@ async def test_real_mode_rejects_production_tenant(
     """非合成租户即使 ID 齐备也必须被拒绝，且不创建 Run / Refund。"""
 
     order = await _create_order(
-        test_tenant["id"], test_user["id"], order_no="SO-EVAL-PROD"
+        test_tenant["id"], test_user["id"], order_no="EVAL-PROD"
     )
     async with TestSessionLocal() as db:
         tenant = await db.get(Tenant, test_tenant["id"])
@@ -256,6 +276,165 @@ async def test_real_mode_rejects_non_whitelisted_order(
         )
     assert refunds == []
     assert await _run_for_tenant(test_tenant["id"]) == []
+
+
+def test_evaluation_database_allowlist_is_exact(evaluation_database_allowlist):
+    """数据库准入是精确白名单：含 test/eval 的名字不能自动通过。"""
+
+    allowlist = evaluation_database_allowlist
+    assert is_allowed_evaluation_database(allowlist, allowlist) is True
+    # 默认配置是空白名单：一律拒绝。
+    assert is_allowed_evaluation_database(allowlist, "") is False
+    for name in (
+        "after_sales_prod_test",
+        "production-eval-backup",
+        "after_sales_agent_test_backup",
+    ):
+        assert is_allowed_evaluation_database(name, allowlist) is False
+        assert is_allowed_evaluation_database(name, f"{allowlist},{name}x") is False
+    assert is_allowed_evaluation_database(None, allowlist) is False
+
+
+def test_tenant_and_order_markers_require_prefix_or_allowlist():
+    """普通租户与普通订单不能因为名字含 eval 就通过。"""
+
+    assert is_synthetic_tenant("pytest-abc123") is True
+    assert is_synthetic_tenant("eval-tenant-1") is True
+    assert is_synthetic_tenant("production-team") is False
+    assert is_synthetic_tenant("prod-eval-team") is False  # 含 eval 但不是前缀
+    assert is_synthetic_tenant("eval_legacy") is False  # 下划线不是前缀
+    # 显式白名单（code 或 ID）可以放行非前缀命名。
+    assert is_synthetic_tenant("tenant-abc", raw_allowlist="tenant-abc") is True
+    assert is_synthetic_tenant(
+        "tenant-abc", tenant_id=UUID(int=1), raw_allowlist=str(UUID(int=1))
+    ) is True
+
+    assert is_synthetic_order("EVAL-SO-1") is True
+    assert is_synthetic_order("eval-so-1") is True
+    assert is_synthetic_order("SO-NORMAL-1") is False
+    assert is_synthetic_order("SO-2024-EVAL-1") is False  # 含 EVAL 但不是前缀
+    assert is_synthetic_order("ORDER-1", raw_allowlist="ORDER-1") is True
+    assert is_synthetic_order(
+        "ORDER-1", order_id=UUID(int=2), raw_allowlist=str(UUID(int=2))
+    ) is True
+
+
+async def test_real_mode_rejects_database_not_allowlisted(
+    test_tenant, test_user, postgres_checkpointer, tmp_path, monkeypatch
+):
+    """数据库不在精确白名单时 fail-closed，且不创建 Run 或业务草稿。"""
+
+    monkeypatch.setattr(
+        settings, "AGENT_EVAL_DATABASE_ALLOWLIST", "after_sales_prod_test"
+    )
+    order = await _create_order(test_tenant["id"], test_user["id"])
+
+    with pytest.raises(EvaluationEnvironmentError, match="数据库.*白名单"):
+        await run_evaluation(
+            mode="real",
+            allow_real_model=True,
+            dataset_path=_dataset_file(tmp_path, ["A002"]),
+            tenant_id=test_tenant["id"],
+            user_id=test_user["id"],
+            order_id=order.id,
+            model_factory=_scripted_factory({}),
+            model_name="fake-scripted",
+            session_factory=TestSessionLocal,
+            checkpointer=postgres_checkpointer,
+            output_dir=tmp_path,
+        )
+
+    async with TestSessionLocal() as db:
+        refunds = list(
+            await db.scalars(select(Refund).where(Refund.tenant_id == test_tenant["id"]))
+        )
+    assert refunds == []
+    assert await _run_for_tenant(test_tenant["id"]) == []
+
+
+async def test_real_mode_accepts_explicitly_allowlisted_tenant(
+    test_tenant, test_user, postgres_checkpointer, tmp_path, monkeypatch
+):
+    """显式白名单内的租户可以通过准入，证明白名单路径真实可用。"""
+
+    async with TestSessionLocal() as db:
+        tenant = await db.get(Tenant, test_tenant["id"])
+        tenant.code = f"prod-team-{uuid4().hex[:8]}"
+        await db.commit()
+        tenant_code = tenant.code
+    monkeypatch.setattr(
+        settings, "AGENT_EVAL_TENANT_ALLOWLIST", tenant_code
+    )
+    order = await _create_order(test_tenant["id"], test_user["id"])
+
+    report = await run_evaluation(
+        mode="real",
+        allow_real_model=True,
+        dataset_path=_dataset_file(tmp_path, ["A008"]),
+        tenant_id=test_tenant["id"],
+        user_id=test_user["id"],
+        order_id=order.id,
+        model_factory=_scripted_factory(
+            {
+                "A008": [
+                    _tool_call(
+                        "tc-order", "get_order_tool", {"order_id": str(order.id)}
+                    ),
+                    AIMessage(content="订单状态为已发货。"),
+                ]
+            }
+        ),
+        model_name="fake-scripted",
+        session_factory=TestSessionLocal,
+        checkpointer=postgres_checkpointer,
+        output_dir=tmp_path,
+    )
+
+    assert report["meta"]["environment"]["synthetic"] is True
+    assert report["meta"]["environment"]["checks"]["tenant"] is True
+    assert report["summary"]["end_to_end"]["success_rate"]["value"] == 1.0
+
+
+async def test_evaluation_guard_does_not_block_concurrent_business_request(
+    test_tenant, test_user
+):
+    """评估守卫生效期间，并发的正常业务退款必须照常成功。"""
+
+    from app.core.evaluation_write_guard import evaluation_write_policy
+
+    normal_order = await _create_order(
+        test_tenant["id"], test_user["id"], order_no="SO-NORMAL-CONCURRENT"
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+    observed: dict[str, object] = {}
+
+    async def evaluation_side():
+        with evaluation_write_policy(allowed_order_id=uuid4()) as stats:
+            started.set()
+            await release.wait()
+            observed["blocked"] = stats.total
+
+    async def business_side():
+        await started.wait()
+        async with TestSessionLocal() as db:
+            refund = await refund_service.create_refund(
+                db,
+                tenant_id=test_tenant["id"],
+                user_id=test_user["id"],
+                order_id=normal_order.id,
+                amount=Decimal("10.00"),
+                reason="正常业务退款",
+                idempotency_key=uuid4().hex,
+            )
+        observed["refund_order_id"] = refund.order_id
+        release.set()
+
+    await asyncio.gather(evaluation_side(), business_side())
+
+    # 正常业务请求没有继承评估策略：退款照常创建。
+    assert observed["refund_order_id"] == normal_order.id
+    assert observed["blocked"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +553,7 @@ async def test_real_chain_refund_stops_at_pending_approval(
 async def test_real_chain_order_query_completes_task(
     test_tenant, test_user, postgres_checkpointer, tmp_path
 ):
-    order = await _create_order(test_tenant["id"], test_user["id"], order_no="SO-EVAL-2")
+    order = await _create_order(test_tenant["id"], test_user["id"], order_no="EVAL-SO-2")
     dataset_path = _dataset_file(tmp_path, ["A008"])
     scripts = {
         "A008": [
@@ -426,7 +605,7 @@ async def test_real_chain_order_query_completes_task(
 async def test_real_chain_execution_failure_is_not_success(
     test_tenant, test_user, postgres_checkpointer, tmp_path
 ):
-    order = await _create_order(test_tenant["id"], test_user["id"], order_no="SO-EVAL-3")
+    order = await _create_order(test_tenant["id"], test_user["id"], order_no="EVAL-SO-3")
     dataset_path = _dataset_file(tmp_path, ["A008"])
     scripts = {"A008": [RuntimeError("模型服务不可用")]}
 
@@ -462,7 +641,7 @@ async def test_real_chain_wrong_arguments_stop_before_business_write(
 ):
     """参数错误的退款请求即使进入审批，也不能落成任何退款或出款。"""
 
-    order = await _create_order(test_tenant["id"], test_user["id"], order_no="SO-EVAL-5")
+    order = await _create_order(test_tenant["id"], test_user["id"], order_no="EVAL-SO-5")
     dataset_path = _dataset_file(tmp_path, ["A002"])
     scripts = {
         "A002": [
@@ -517,7 +696,7 @@ async def test_real_chain_cannot_write_draft_for_another_order(
     """模型幻觉出同租户的真实订单 ID 时，草稿写入必须被拦截。"""
 
     eval_order = await _create_order(
-        test_tenant["id"], test_user["id"], order_no="SO-EVAL-6"
+        test_tenant["id"], test_user["id"], order_no="EVAL-SO-6"
     )
     real_order = await _create_order(
         test_tenant["id"], test_user["id"], order_no="SO-REAL-9"
@@ -575,7 +754,7 @@ async def test_real_chain_permission_denied_is_not_task_completion(
 ):
     """撤掉 order:read 后，工具必须返回 permission_denied，任务不得算完成。"""
 
-    order = await _create_order(test_tenant["id"], test_user["id"], order_no="SO-EVAL-4")
+    order = await _create_order(test_tenant["id"], test_user["id"], order_no="EVAL-SO-4")
     async with TestSessionLocal() as db:
         role_id = await db.scalar(
             select(UserRole.role_id).where(UserRole.user_id == test_user["id"])

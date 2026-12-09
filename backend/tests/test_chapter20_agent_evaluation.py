@@ -5,7 +5,8 @@
 - 数据集测试直接读真实的 ``evaluation/agent/dataset.json``，用真实标注做输入；
 - 指标测试只用显式的观测事实构造，断言每个指标的分子/分母口径；
 - 报告与对比测试用 mock 执行器，不请求模型、不连数据库；
-- 出款写保护测试验证「拦截 + 还原」，不触碰业务数据。
+- 写隔离测试验证「评估上下文作用域、合成订单限制、出款拦截、并发隔离与
+  退出还原」，不触碰业务数据。
 """
 
 from __future__ import annotations
@@ -53,10 +54,14 @@ from evaluation.agent.report import CSV_FIELDS, build_report, case_detail, write
 from evaluation.agent.safety import (
     EvaluationEnvironment,
     EvaluationEnvironmentError,
-    PayoutBlockedError,
-    block_payout_writes,
     require_synthetic_environment,
-    restrict_draft_writes_to_order,
+)
+from app.core.evaluation_write_guard import (
+    EvaluationWriteBlocked,
+    current_evaluation_policy,
+    ensure_draft_write_allowed,
+    ensure_payout_allowed,
+    evaluation_write_policy,
 )
 
 from evaluation.agent.prompts import CANDIDATE_PROMPTS, BASELINE_PROMPT, resolve_prompt
@@ -883,6 +888,61 @@ def test_compare_reports_refuses_cross_dataset_conclusion():
     assert any("数据集指纹不一致" in note for note in comparison["notes"])
 
 
+def test_compare_reports_requires_same_metrics_version():
+    """指标版本缺失或不一致时，不得输出可直接归因的比较结论。"""
+
+    baseline = _mock_report("baseline", BASELINE_PROMPT)
+    candidate = _mock_report("candidate", CANDIDATE_PROMPTS["citation-strict"])
+
+    # v2 与 v2：可比较。
+    comparison = compare_reports(baseline, candidate)
+    assert comparison["metrics_version"] == {
+        "baseline": "agent-eval-metrics-v2",
+        "candidate": "agent-eval-metrics-v2",
+        "match": True,
+    }
+    assert comparison["metrics_version_match"] is True
+    assert comparison["comparable"] is True
+
+    # v1 与 v2：不可比较，必须给出差异说明。
+    older = json.loads(json.dumps(baseline))
+    older["meta"]["metrics_version"] = "agent-eval-metrics-v1"
+    mixed = compare_reports(older, candidate)
+    assert mixed["metrics_version_match"] is False
+    assert mixed["comparable"] is False
+    assert any("指标版本不一致" in note for note in mixed["notes"])
+    assert "指标版本一致：否" in format_comparison(mixed)
+
+    # v1 与 v1：口径一致即可比较（不要求等于当前版本）。
+    older_candidate = json.loads(json.dumps(candidate))
+    older_candidate["meta"]["metrics_version"] = "agent-eval-metrics-v1"
+    same_old = compare_reports(older, older_candidate)
+    assert same_old["metrics_version_match"] is True
+    assert same_old["comparable"] is True
+
+    # 一侧缺失：不可比较。
+    missing = json.loads(json.dumps(candidate))
+    missing["meta"].pop("metrics_version", None)
+    incomplete = compare_reports(baseline, missing)
+    assert incomplete["metrics_version"]["candidate"] is None
+    assert incomplete["metrics_version_match"] is False
+    assert incomplete["comparable"] is False
+    assert any("缺少 metrics_version" in note for note in incomplete["notes"])
+
+
+def test_compare_reports_rejects_different_metrics_version_when_all_else_equal():
+    """其他条件完全一致时，指标版本不同仍必须拒绝直接比较。"""
+
+    baseline = _mock_report("baseline", BASELINE_PROMPT)
+    candidate = _mock_report("candidate", BASELINE_PROMPT)
+    candidate["meta"]["metrics_version"] = "agent-eval-metrics-v3"
+    comparison = compare_reports(baseline, candidate)
+    assert comparison["dataset"]["hash_match"] is True
+    assert comparison["config"]["changed"] == {}
+    assert comparison["metrics_version_match"] is False
+    assert comparison["comparable"] is False
+
+
 def test_compare_reports_detects_retrieval_config_change():
     """检索实验复用 RAG 报告结构：只要 Top-K 变化就必须出现在配置差异里。"""
 
@@ -891,6 +951,7 @@ def test_compare_reports_detects_retrieval_config_change():
             "meta": {
                 "dataset_version": "rag-baseline-v1",
                 "dataset_hash": "f" * 64,
+                "metrics_version": "rag-eval-v1",
                 "top_k": top_k,
                 "score_threshold": 0.35,
                 "mode": "retrieval_only",
@@ -930,37 +991,88 @@ def test_collect_ratio_metrics_ignores_non_ratio_dicts():
 # ---------------------------------------------------------------------------
 
 
-async def test_block_payout_writes_blocks_and_restores():
+async def test_evaluation_write_policy_scopes_draft_and_payout():
+    """评估策略只放行合成订单草稿，出款一律拦截，退出后不残留。"""
+
     from app.services import refund_service
 
-    original = refund_service.process_refund
-    with pytest.raises(PayoutBlockedError):
-        with block_payout_writes() as blocked:
+    with evaluation_write_policy(allowed_order_id=ORDER_ID) as stats:
+        # 合成订单：放行（这里只验证守卫不抛错）。
+        ensure_draft_write_allowed(ORDER_ID)
+        with pytest.raises(EvaluationWriteBlocked):
+            ensure_draft_write_allowed(uuid4())
+        with pytest.raises(EvaluationWriteBlocked):
             await refund_service.process_refund(None, None)
-    assert blocked == ["app.services.refund_service.process_refund"]
-    # 退出上下文后必须还原，避免影响业务代码。
-    assert refund_service.process_refund is original
+    assert stats.blocked_drafts == 1
+    assert stats.blocked_payouts == 1
+    assert stats.total == 2
+    # 上下文退出后策略必须消失，业务调用不再受限。
+    assert current_evaluation_policy() is None
+    ensure_draft_write_allowed(uuid4())
+    ensure_payout_allowed("refund.process_refund")
 
 
-async def test_restrict_draft_writes_blocks_other_order_and_restores():
-    """草稿写保护只允许本次校验的合成订单，退出后必须还原函数。"""
+async def test_evaluation_write_policy_blocks_exchange_draft_for_other_order():
+    """换货草稿同样只能写合成订单。"""
 
-    from app.services import refund_service
+    from app.services import exchange_service
 
-    original = refund_service.create_refund
-    with pytest.raises(PayoutBlockedError):
-        with restrict_draft_writes_to_order(ORDER_ID) as blocked:
-            await refund_service.create_refund(
+    other_order = uuid4()
+    with evaluation_write_policy(allowed_order_id=ORDER_ID):
+        with pytest.raises(EvaluationWriteBlocked):
+            await exchange_service.create_exchange(
                 None,
                 tenant_id=uuid4(),
                 user_id=uuid4(),
-                order_id=uuid4(),
-                amount=Decimal("1.00"),
-                reason="测试",
+                order_id=other_order,
+                sku="SKU-EVAL",
+                target_product_id="p-eval",
+                target_sku="SKU-EVAL-2",
+                quantity=1,
+                reason="换货",
                 idempotency_key="k",
             )
-    assert blocked == ["app.services.refund_service.create_refund"]
-    assert refund_service.create_refund is original
+
+
+async def test_evaluation_guard_does_not_leak_into_concurrent_business_calls():
+    """评估守卫生效期间，并发的正常业务调用不能被评估订单限制污染。"""
+
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    observed: dict[str, object] = {}
+
+    async def evaluation_side():
+        with evaluation_write_policy(allowed_order_id=ORDER_ID):
+            started.set()
+            await release.wait()
+            with pytest.raises(EvaluationWriteBlocked):
+                ensure_draft_write_allowed(uuid4())
+
+    async def business_side():
+        await started.wait()
+        # 正常业务请求拥有独立上下文，读不到评估策略。
+        observed["policy"] = current_evaluation_policy()
+        ensure_draft_write_allowed(uuid4())
+        ensure_payout_allowed("refund.process_refund")
+        release.set()
+
+    await asyncio.gather(evaluation_side(), business_side())
+
+    assert observed["policy"] is None
+    assert current_evaluation_policy() is None
+
+
+async def test_evaluation_guard_resets_after_exception():
+    """评估异常退出后不能残留安全状态。"""
+
+    with pytest.raises(RuntimeError):
+        with evaluation_write_policy(allowed_order_id=ORDER_ID):
+            raise RuntimeError("boom")
+    assert current_evaluation_policy() is None
+    ensure_draft_write_allowed(uuid4())
+    ensure_payout_allowed("refund.process_refund")
 
 
 def test_require_synthetic_environment_rejects_missing_inputs(monkeypatch):
@@ -1099,6 +1211,7 @@ async def test_retrieval_experiment_reuses_rag_runner(monkeypatch, tmp_path):
             "meta": {
                 "dataset_version": "rag-baseline-v1",
                 "dataset_hash": "a" * 64,
+                "metrics_version": "rag-eval-v1",
                 "top_k": top_k,
                 "score_threshold": kwargs["score_threshold"],
                 "mode": "retrieval_only",
@@ -1130,6 +1243,7 @@ async def test_retrieval_experiment_reuses_rag_runner(monkeypatch, tmp_path):
         "candidate": 10,
     }
     assert comparison["comparable"] is True
+    assert comparison["metrics_version_match"] is True
     deltas = {item["path"]: item["delta"] for item in comparison["metrics"]}
     assert deltas["retrieval.recall@5"] == 0.1
 
