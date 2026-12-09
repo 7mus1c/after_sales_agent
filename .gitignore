@@ -32,3 +32,4 @@ Thumbs.db
 # RAG 评测报告（本地敏感产物，含答案原文，禁止入库）
 backend/evaluation/rag/reports/*.json
 backend/evaluation/rag/reports/*.csv
+backend/evaluation/multi_agent/reports/*.json

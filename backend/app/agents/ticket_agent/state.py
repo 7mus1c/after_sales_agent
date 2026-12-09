@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph import add_messages
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 
 class TicketAgentState(TypedDict):
@@ -27,3 +27,10 @@ class TicketAgentState(TypedDict):
 
     # 当前执行错误
     error: str | None
+
+    # 8.18 复杂投诉研判：结构化报告（JSON 可序列化，不含运行时对象）。
+    # 只有确定性路由判定为复杂投诉时才存在；普通请求保持缺省。
+    complaint_triage: NotRequired[dict | None]
+
+    # 研判状态：routed_to_triage / single_agent / skipped_* / succeeded 等。
+    complaint_triage_status: NotRequired[str | None]

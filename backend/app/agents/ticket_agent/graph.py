@@ -37,9 +37,11 @@ def build_ticket_agent_graph(model, checkpointer=None):
     model_with_tools = model.bind_tools(ALL_TOOLS)
 
     # LangChain：构建 Prompt 定义聊天模型的消息模板
+    # complaint_triage_section 只在复杂投诉研判后被填入结构化摘要；
+    # 普通请求为空字符串，保持原有 Prompt 与执行路径不变。
     prompt = ChatPromptTemplate.from_messages(
         [
-            ("system", SYSTEM_PROMPT),
+            ("system", SYSTEM_PROMPT + "\n{complaint_triage_section}"),
             # 包含用户请求和历史消息 需要将动态消息历史记录加入 Prompt。
             MessagesPlaceholder(variable_name="messages"),
         ]

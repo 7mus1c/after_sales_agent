@@ -39,8 +39,8 @@ ENV_FILE="$ROOT/.env"
 COMPOSE_FILE="$ROOT/docker/docker-compose.yml"
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 
-# 服务顺序：基础设施 → API → 前端 → Worker。
-SERVICES="api frontend knowledge-worker agent-run-worker outbox-worker after-sales-worker"
+# 服务顺序：基础设施 → API → 前端 → MCP 物流服务 → Worker。
+SERVICES="api frontend mcp-logistics-server knowledge-worker agent-run-worker outbox-worker after-sales-worker"
 WORKERS="knowledge-worker agent-run-worker outbox-worker after-sales-worker"
 
 BACKEND_PORT="${BACKEND_PORT:-8000}"
@@ -92,6 +92,7 @@ service_cmd() {
         # 直接执行 vite（而不是经 npm 包装），进程命令行与 PID 一一对应，
         # 便于状态校验与精准终止。
         frontend) info "./node_modules/.bin/vite --host 127.0.0.1 --port $FRONTEND_PORT --strictPort" ;;
+        mcp-logistics-server) info ".venv/bin/python -m app.mcp" ;;
         knowledge-worker) info ".venv/bin/python -m app.workers.knowledge_ingestion" ;;
         agent-run-worker) info ".venv/bin/python -m app.workers.agent_runs" ;;
         outbox-worker) info ".venv/bin/python -m app.workers.outbox" ;;
@@ -104,6 +105,7 @@ service_sig() {
     case "$1" in
         api) info "app.main:app" ;;
         frontend) info "vite" ;;
+        mcp-logistics-server) info "app.mcp" ;;
         knowledge-worker) info "app.workers.knowledge_ingestion" ;;
         agent-run-worker) info "app.workers.agent_runs" ;;
         outbox-worker) info "app.workers.outbox" ;;
@@ -492,7 +494,7 @@ cmd_up() {
         return 1
     fi
 
-    # 六个进程都不存活：清理陈旧 PID 文件后继续（此时没有有效 PID 会被覆盖）。
+    # 七个进程都不存活：清理陈旧 PID 文件后继续（此时没有有效 PID 会被覆盖）。
     ensure_lock_owned || return 1
     for name in $SERVICES; do
         rm -f "$(pid_file "$name")"
@@ -508,6 +510,15 @@ cmd_up() {
     if port_in_use "$FRONTEND_PORT"; then
         info "错误：端口 $FRONTEND_PORT 已被占用（前端）。请释放端口或设置 FRONTEND_PORT。"
         info "  lsof -nP -iTCP:$FRONTEND_PORT -sTCP:LISTEN"
+        release_lock
+        return 1
+    fi
+    local mcp_port
+    mcp_port="${MCP_LOGISTICS_PORT:-$(env_get MCP_LOGISTICS_PORT)}"
+    mcp_port="${mcp_port:-8100}"
+    if port_in_use "$mcp_port"; then
+        info "错误：端口 $mcp_port 已被占用（MCP 物流服务）。请释放端口或设置 MCP_LOGISTICS_PORT。"
+        info "  lsof -nP -iTCP:$mcp_port -sTCP:LISTEN"
         release_lock
         return 1
     fi
@@ -532,7 +543,7 @@ cmd_up() {
 
     info ""
     info "启动应用进程（日志：${LOG_DIR}）…"
-    for name in api frontend $WORKERS; do
+    for name in api frontend mcp-logistics-server $WORKERS; do
         ensure_lock_owned || return 1
         run_hook "before_start:$name"
         start_service "$name"
@@ -574,6 +585,21 @@ cmd_up() {
         return 1
     fi
     ok_line frontend "http://127.0.0.1:$FRONTEND_PORT"
+    if ! pid_alive mcp-logistics-server; then
+        info ""
+        info "错误：mcp-logistics-server 启动失败（通常缺少 MCP_INTERNAL_TOKEN_SECRET），最近日志（${LOG_DIR}/mcp-logistics-server.log）："
+        tail_log mcp-logistics-server
+        fail_start
+        return 1
+    fi
+    if ! wait_http "http://127.0.0.1:${mcp_port}/health" 30; then
+        info ""
+        info "错误：mcp-logistics-server 健康检查失败，最近日志（${LOG_DIR}/mcp-logistics-server.log）："
+        tail_log mcp-logistics-server
+        fail_start
+        return 1
+    fi
+    ok_line mcp-logistics-server "http://127.0.0.1:${mcp_port}/health"
     sleep 2
     for name in $WORKERS; do
         if ! pid_alive "$name"; then
@@ -737,6 +763,17 @@ cmd_status() {
         failed=1
     fi
 
+    local mcp_port
+    mcp_port="${MCP_LOGISTICS_PORT:-$(env_get MCP_LOGISTICS_PORT)}"
+    mcp_port="${mcp_port:-8100}"
+    code="$(http_code "http://127.0.0.1:$mcp_port/health")"
+    if [ "$code" = "200" ]; then
+        ok_line mcp-logistics-server "HTTP 200 http://127.0.0.1:$mcp_port/health"
+    else
+        fail_line mcp-logistics-server "HTTP ${code:-无响应}"
+        failed=1
+    fi
+
     info ""
     info "== Worker（仅进程存活校验，业务详情见 make dev-logs）=="
     for name in $WORKERS; do
@@ -764,7 +801,8 @@ usage() {
 
   up            启动基础设施、迁移、API、前端与全部 Worker（前台驻留，Ctrl+C 停止）
   down          停止本脚本启动的应用进程（不停止容器、不删除数据）
-  logs [服务]   查看并跟随日志；服务名可选：api / frontend / knowledge-worker /
+  logs [服务]   查看并跟随日志；服务名可选：api / frontend /
+                mcp-logistics-server / knowledge-worker /
                 agent-run-worker / outbox-worker / after-sales-worker
   status        检查基础设施、API、前端与 Worker 状态
 EOF

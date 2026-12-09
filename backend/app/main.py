@@ -9,6 +9,7 @@ from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.agents.ticket_agent.model import create_ticket_agent_model
 from app.api.deps import DBSession
 from app.api.v1 import api_router
+from app.core.tracing import configure_langsmith_tracing
 from app.models.tenant import Tenant
 from app.services.tenant_service import get_tenant_by_code
 
@@ -18,6 +19,9 @@ load_dotenv()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """管理应用级 Agent 资源的生命周期。"""
+
+    # 0. 导出 LangSmith 追踪配置（未配置时保持关闭）。
+    configure_langsmith_tracing()
 
     # 1. 初始化 PostgreSQL Checkpointer（API 与 Worker 进程各自持有一份连接池）
     checkpointer = await create_checkpointer()

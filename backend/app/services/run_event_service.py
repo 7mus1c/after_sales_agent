@@ -49,6 +49,18 @@ EXECUTING_STATUSES = frozenset({
 })
 
 
+def tool_event_key(
+    run_id: UUID, attempt: int, tool_id: UUID, event_type: RunEventType
+) -> str:
+    """Tool 生命周期事件的稳定逻辑键。
+
+    事件流消费方、工具事务与子 Agent 内的 MCP 工具都使用同一个键；
+    重复投递或重复写入只会产生一条 RunEvent。
+    """
+
+    return f"tool:{run_id}:{attempt}:{tool_id}:{event_type.value}"
+
+
 def _validate_event_structure(
     event_type: RunEventType,
     status: AgentRunStatus | None,

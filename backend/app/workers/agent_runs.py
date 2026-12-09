@@ -24,6 +24,7 @@ from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.ticket_agent.graph import build_ticket_agent_graph
 from app.agents.ticket_agent.model import create_ticket_agent_model
 from app.core.config import settings
+from app.core.tracing import configure_langsmith_tracing
 from app.db.session import AsyncSessionLocal, engine
 from app.models.agent_run import AgentRun, AgentRunStatus
 from app.models.approval import Approval, ApprovalStatus
@@ -830,6 +831,7 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
 async def serve() -> None:
     """初始化 Checkpointer 和图，循环处理过期、恢复任务与新 Run。"""
 
+    configure_langsmith_tracing()
     resources = await create_checkpointer()
     graph = build_ticket_agent_graph(
         create_ticket_agent_model(), checkpointer=resources.saver

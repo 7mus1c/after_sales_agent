@@ -12,4 +12,6 @@ def error_node(state: TicketAgentState):
         "messages": [AIMessage(content=f"抱歉，当前无法完成这次请求。{error_message}")],
         "task_status": "failed",
         "error": error_message,
+        "complaint_triage": state.get("complaint_triage"),
+        "complaint_triage_status": state.get("complaint_triage_status"),
     }

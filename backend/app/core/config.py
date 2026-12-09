@@ -36,6 +36,58 @@ class Settings(BaseSettings):
     AGENT_APPROVAL_ENABLED: bool = True
 
     # ------------------------------------------------------------------
+    # 8.18 复杂投诉研判（Deep Agents + Subagents）
+    # ------------------------------------------------------------------
+    # 只有确定性路由判定为复杂投诉时才进入多 Agent 研判；
+    # 普通查询继续走原有单 Agent 图。
+    COMPLAINT_TRIAGE_ENABLED: bool = True
+    # 研判协议版本：写入报告与 Trace Metadata，便于对比不同口径。
+    COMPLAINT_TRIAGE_PROTOCOL_VERSION: str = "1.0"
+
+    # ------------------------------------------------------------------
+    # LangSmith LLM 可观测性
+    # ------------------------------------------------------------------
+    # 默认关闭；开启后把下面三项导出为进程环境变量，供 LangChain/LangGraph 使用。
+    LANGSMITH_TRACING: bool = False
+    LANGSMITH_API_KEY: str | None = None
+    LANGSMITH_PROJECT: str = "after-sales-agent"
+    LANGSMITH_ENDPOINT: str | None = None
+
+    # ------------------------------------------------------------------
+    # MCP 独立物流服务（Streamable HTTP）
+    # ------------------------------------------------------------------
+    # 服务间身份令牌签名密钥：必须与用户 JWT 密钥分离，长度至少 32 字符。
+    # 未配置时 MCP Server 拒绝启动，MCP Client 明确报配置错误，绝不放行。
+    MCP_INTERNAL_TOKEN_SECRET: str | None = None
+    MCP_INTERNAL_TOKEN_ISSUER: str = "after-sales-agent"
+    MCP_INTERNAL_TOKEN_AUDIENCE: str = "after-sales-mcp"
+    # 内部令牌有效期（秒）：只覆盖一次只读查询，跨 Run 不复用。
+    MCP_INTERNAL_TOKEN_TTL_SECONDS: int = Field(default=60, gt=0, le=600)
+
+    MCP_LOGISTICS_HOST: str = "127.0.0.1"
+    MCP_LOGISTICS_PORT: int = Field(default=8100, gt=0, lt=65536)
+    MCP_LOGISTICS_PATH: str = "/mcp"
+    # 显式覆盖完整 URL；缺省由 host / port / path 拼接。
+    MCP_LOGISTICS_URL: str | None = None
+
+    # MCP Client 单次操作超时（秒）与只读工具有限重试次数。
+    MCP_CLIENT_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0, le=120)
+    MCP_CLIENT_MAX_RETRIES: int = Field(default=1, ge=0, le=3)
+
+    @property
+    def mcp_logistics_url(self) -> str:
+        """MCP 物流服务地址；生产环境可通过 MCP_LOGISTICS_URL 覆盖。"""
+
+        if self.MCP_LOGISTICS_URL:
+            return self.MCP_LOGISTICS_URL
+        path = self.MCP_LOGISTICS_PATH
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return (
+            f"http://{self.MCP_LOGISTICS_HOST}:{self.MCP_LOGISTICS_PORT}{path}"
+        )
+
+    # ------------------------------------------------------------------
     # RAG 知识库 / 火山引擎 Ark Embedding
     # ------------------------------------------------------------------
     # Ark API Key 与推理接入点 ID。缺失时 Embedding Provider 会显式报错，

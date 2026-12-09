@@ -55,11 +55,12 @@ make dev
 1. `docker compose up -d` 启动 PostgreSQL（pgvector）与 Redis；
 2. 等待 `pg_isready` 通过、Redis 返回 `PONG`；
 3. 执行 `alembic upgrade head`（幂等，不会删除数据）；
-4. 启动 API、前端与全部 Worker，并逐个做健康检查；
+4. 启动 API、前端、MCP 物流服务与全部 Worker，并逐个做健康检查；
 5. 前台驻留并打印每个服务的名称、PID 与状态。
 
-默认地址：前端 <http://127.0.0.1:5173>，API <http://127.0.0.1:8000/health>。
-可用 `FRONTEND_PORT`、`BACKEND_PORT` 覆盖端口。
+默认地址：前端 <http://127.0.0.1:5173>，API <http://127.0.0.1:8000/health>，
+MCP 物流服务 <http://127.0.0.1:8100/health>。
+可用 `FRONTEND_PORT`、`BACKEND_PORT`、`MCP_LOGISTICS_PORT` 覆盖端口。
 
 按 `Ctrl+C` 优雅停止；也可以在另一个终端执行 `make dev-down`。
 
@@ -82,6 +83,7 @@ make dev
 | --- | --- | --- |
 | api | `.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`（backend） | `GET /health` |
 | frontend | `./node_modules/.bin/vite --host 127.0.0.1 --port 5173 --strictPort`（frontend） | `GET /` |
+| mcp-logistics-server | `.venv/bin/python -m app.mcp`（backend） | `GET /health`（需与 API 共用数据库） |
 | knowledge-worker | `.venv/bin/python -m app.workers.knowledge_ingestion`（backend） | 进程存活 |
 | agent-run-worker | `.venv/bin/python -m app.workers.agent_runs`（backend） | 进程存活 |
 | outbox-worker | `.venv/bin/python -m app.workers.outbox`（backend） | 进程存活 |
@@ -97,6 +99,78 @@ make dev
 Worker 没有 HTTP 健康端点，`make dev-status` 只做「进程存活 + PID/命令行校验」，
 业务是否正常以 `make dev-logs` 中的日志为准。
 
+## 8.18 复杂投诉研判与 MCP 扩展
+
+普通订单、物流、政策咨询与简单投诉继续走原有单 Agent LangGraph；
+只有确定性路由判定为「复杂投诉」时，才会在进入原图之前执行多 Agent 研判：
+
+```text
+User Message
+  → classify_complaint_request（确定性路由）
+  → 非复杂：原 Ticket Agent 单图（行为不变）
+  → 复杂：Deep Agents Supervisor
+        ├─ policy_subagent（只读，复用 search_after_sales_knowledge）
+        └─ logistics_subagent（只读，通过 MCP Client 调独立 MCP Server）
+     → 结构化 HandoffResult → 服务端证据校验
+     → 结构化研判报告注入原 Ticket Agent（标记为不可信数据）
+     → 原 Ticket Agent 生成最终回答
+```
+
+关键约束：
+
+- 研判只做分析与建议，不执行退款、换货、投诉升级等写操作；
+- 子 Agent 工具为显式白名单，Policy 只有知识库检索、Logistics 只有物流查询；
+- 引用必须能对上真实 `citation_id/document_id/chunk_id`，物流证据必须能对上
+  本次 MCP 成功查询账本，否则证据被剔除并把交接降级为 `partial`；
+- 子 Agent 文本按不可信数据处理，检测到指令覆盖会移除并标记 `injection_suspected`；
+- 研判报告只以 JSON 数据注入主 Agent，且长度受限，不携带运行时对象。
+
+### 独立 MCP Server
+
+- 传输：MCP Streamable HTTP，独立进程，默认 `http://127.0.0.1:8100/mcp`；
+- 工具：`get_order_logistics(order_id)`，只读，复用 `order_service.query_logistics`；
+- 身份：`Authorization: Bearer <短期内部签名 Token>`，密钥为独立的
+  `MCP_INTERNAL_TOKEN_SECRET`（至少 32 字符，不得复用用户 JWT 密钥）；
+- 令牌包含 `iss/aud/sub/tenant_id/scope/run_id/attempt/exp/jti`，服务端校验签名、
+  issuer、audience、过期时间，并回查数据库确认用户有效、租户匹配、具备
+  `order:read`；
+- 工具参数只允许 `order_id`；`tenant_id/user_id/permission` 等一律来自令牌，
+  伪造参数不会改变真实身份；
+- 启动前必须配置密钥，否则进程拒绝启动（fail closed）。
+
+```bash
+cd backend
+MCP_INTERNAL_TOKEN_SECRET="<至少 32 字符随机串>" .venv/bin/python -m app.mcp
+```
+
+`make dev` 已把该服务纳入统一启动、健康检查与停止管理；日志位于
+`.dev/logs/mcp-logistics-server.log`。
+
+### LangSmith
+
+在 `.env` 配置：
+
+```dotenv
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=...
+LANGSMITH_PROJECT=after-sales-agent
+```
+
+API 与 Worker 启动时会导出环境变量；业务 `run_id` / `attempt` / 组件名会写入
+Trace Metadata，可在一条 Trace 中看到 Ticket Agent、投诉研判 Supervisor、
+两个 Subagent、MCP Tool 与模型调用。默认只应使用合成数据验收，避免把真实客户
+数据发送到外部 Trace 服务。
+
+### 单 Agent / 多 Agent 对比评估
+
+```bash
+cd backend
+.venv/bin/python -m evaluation.multi_agent.runner --help
+```
+
+评估脚本与指标口径见 `backend/evaluation/multi_agent/README.md`；
+报告区分 Mock 结构与真实模型结果，不虚构成功率或成本。
+
 ## 生命周期与安全
 
 - **只管理自己的进程**：PID 文件记录 `pid|进程启动时间|命令行特征`，停止前二次
@@ -104,7 +178,7 @@ Worker 没有 HTTP 健康端点，`make dev-status` 只做「进程存活 + PID/
 - **并发保护**：启动与停止共用一把锁，同一时间只允许一个实例执行；启动进行中再次
   执行 `make dev` 或 `make dev-down` 会明确提示并退出，不会重复启动服务，也不会
   误删对方的 PID 文件。
-- **不完整环境不静默成功**：六个应用进程中只有部分存活时，`make dev` 会报告缺失
+- **不完整环境不静默成功**：七个应用进程中只有部分存活时，`make dev` 会报告缺失
   清单并要求先执行 `make dev-down`，不会覆盖仍在运行进程的 PID 文件。
 - **启动阶段可中断**：`INT` / `TERM` / `HUP` 会停止后续启动、清理本次已拉起的进程
   与子进程、删除本次 PID 文件并释放锁，分别以 130 / 143 / 129 退出，不会伪装成
@@ -115,7 +189,7 @@ Worker 没有 HTTP 健康端点，`make dev-status` 只做「进程存活 + PID/
 - **异常收敛**：终端关闭、任一子进程退出、启动过程中断，脚本都会清理全部子进程，
   不留孤儿进程；启动失败时打印该服务日志尾部并返回非零退出码。
 - **幂等**：已有实例运行时再次执行 `make dev` 只提示当前状态，不会重复启动 Worker。
-- **端口冲突**：启动前检查 8000 / 5173，被其他进程占用时直接报错并给出排查命令。
+- **端口冲突**：启动前检查 8000 / 5173 / 8100，被其他进程占用时直接报错并给出排查命令。
 
 ## 启动失败排查
 

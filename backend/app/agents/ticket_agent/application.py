@@ -11,6 +11,8 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.complaint_triage.routing import classify_complaint_request
+from app.agents.complaint_triage.supervisor import run_complaint_triage
 from app.agents.ticket_agent.context.runtime import TicketAgentContext
 from app.agents.checkpoint_fence import (
     bind_checkpoint_fence,
@@ -19,6 +21,7 @@ from app.agents.checkpoint_fence import (
 from app.agents.ticket_agent.state import TicketAgentState
 from app.agents.ticket_agent.tool_call_binding import TOOL_CALL_ID_METADATA_KEY
 from app.agents.ticket_agent.tools import ALL_TOOLS
+from app.core.config import settings
 from app.models.model_call import ModelCallStatus
 from app.models.run_event import RunEvent, RunEventType
 from app.services import model_call_service, run_event_service
@@ -224,13 +227,9 @@ async def _persist_step_event(
 def _tool_event_key(
     run_id: UUID, attempt: int, tool_id: UUID, event_type: RunEventType
 ) -> str:
-    """Tool 生命周期事件的稳定逻辑键。
+    """兼容入口：实际逻辑统一由 run_event_service.tool_event_key 提供。"""
 
-    工具事务内（ToolExecution 同一事务）与事件流消费方使用同一个键，
-    重复投递或重复写入都只会产生一条 RunEvent。
-    """
-
-    return f"tool:{run_id}:{attempt}:{tool_id}:{event_type.value}"
+    return run_event_service.tool_event_key(run_id, attempt, tool_id, event_type)
 
 
 async def _persist_tool_event(
@@ -381,6 +380,42 @@ def extract_agent_response(messages: list[AnyMessage]) -> str:
     return str(content)
 
 
+async def _maybe_run_complaint_triage(
+    message: str,
+    context: TicketAgentContext,
+    *,
+    resume: dict | None,
+    continue_from_checkpoint: bool,
+    triage_model=None,
+    triage_runner=None,
+) -> tuple[dict | None, str]:
+    """复杂投诉研判入口。
+
+    只有确定性路由判定为复杂投诉时才启动 Deep Agents；
+    普通查询、物流查询、简单政策咨询与简单投诉保持原有单 Agent 路径。
+    审批恢复或从 Checkpoint 继续时不再重复研判。
+    """
+
+    if resume is not None or continue_from_checkpoint:
+        return None, "skipped_resume"
+    if not settings.COMPLAINT_TRIAGE_ENABLED:
+        return None, "skipped_disabled"
+
+    decision = classify_complaint_request(message)
+    if not decision.should_triage:
+        return None, decision.status
+
+    runner = triage_runner or run_complaint_triage
+    try:
+        report = await runner(message, context, model=triage_model)
+    except Exception:  # noqa: BLE001 - 研判失败不得让整个 Run 失败
+        logger.exception("复杂投诉研判异常，已降级为单 Agent 回答。")
+        return None, "failed"
+    if not isinstance(report, dict):
+        return None, "failed"
+    return report, str(report.get("status") or "failed")
+
+
 async def run_ticket_agent(
     graph,
     message: str,
@@ -392,6 +427,8 @@ async def run_ticket_agent(
     thread_id: str | None = None,
     resume: dict | None = None,
     continue_from_checkpoint: bool = False,
+    triage_model=None,
+    triage_runner=None,
 ) -> TicketAgentState:
     """用调用方提供的数据库会话和用户身份执行一次工单 Agent 图。
 
@@ -416,6 +453,21 @@ async def run_ticket_agent(
         "error": None,
     }
 
+    # 复杂投诉研判在进入原 Agent 图之前完成：结果只以结构化摘要进入 State，
+    # 普通请求不触发任何多 Agent 调用。
+    triage_report, triage_status = await _maybe_run_complaint_triage(
+        message,
+        context,
+        resume=resume,
+        continue_from_checkpoint=continue_from_checkpoint,
+        triage_model=triage_model,
+        triage_runner=triage_runner,
+    )
+    initial_state["complaint_triage"] = triage_report
+    initial_state["complaint_triage_status"] = triage_status
+    if triage_report is not None:
+        initial_state["intent"] = "complaint_triage"
+
     config: RunnableConfig = {"recursion_limit": 20}
     if thread_id is not None:
         # Checkpoint 线程由 Worker 按 Run + attempt 生成，不接受用户输入。
@@ -425,8 +477,13 @@ async def run_ticket_agent(
             raise ValueError(
                 "后台 Run 执行必须提供 attempt 和 event_session_factory。"
             )
-        # 给 LangSmith Trace 附上业务 Run ID，方便从任务记录找到模型和工具调用。
-        config["metadata"] = {"agent_run_id": str(run_id)}
+        # 给 LangSmith Trace 附上业务 Run ID / Attempt 与组件名，
+        # 方便从任务记录定位完整调用树（含多 Agent 子图）。
+        config["metadata"] = {
+            "agent_run_id": str(run_id),
+            "agent_attempt": attempt,
+            "agent_component": "ticket_agent",
+        }
         # 事件流会对 on_tool_start 登记 tool_call_id → tool_id；
         # 工具事务可以等待该登记，确保并发调用各取各的 tool_id。
         context.event_stream_active = True
