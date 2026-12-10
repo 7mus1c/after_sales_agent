@@ -1,16 +1,23 @@
 name: Staging Deploy
 
-# main 分支 CI 成功 → 部署 staging → 健康检查 → 浏览器 E2E → 诊断产物。
+# main 分支 CI 成功 → Release (GHCR) 发布成功 → 部署 staging → 健康检查 → 浏览器 E2E。
+#
+# 为什么依赖 Release 而不是直接依赖 CI：
+# 同一个 CI 完成事件会同时触发 Release 与 Staging，两者执行顺序无保证。
+# 直接依赖 CI 会在镜像尚未发布时开始部署，产生竞态。因此本工作流以
+# Release (GHCR) 的 completed 事件为触发点，并再次校验 Release 运行、
+# 发布 Job 与镜像 Tag 都对应同一个被 CI 验证的 Commit SHA。
 #
 # 安全边界：
-# - 只接受「当前仓库 main 分支 push 的 CI 成功」，PR / fork / 其他分支一律跳过；
+# - 只接受「当前仓库 main 分支、由 workflow_run 触发且成功」的 Release；
+# - PR / fork / 其他分支 / 手动 workflow_dispatch 的 Release 一律跳过；
 # - 只使用 GitHub Environment `staging` 的 Variables / Secrets，与 production 完全隔离；
 # - 镜像 Tag 与 CI 验证的 Commit SHA 一致（12 位不可变 Tag）；
-# - 缺少任何 staging 配置时 fail closed，不执行 SSH，也不伪装部署成功；
-# - 浏览器 E2E 失败会让本工作流失败，镜像发布成功本身不代表 staging 验收成功。
+# - 镜像未发布、发布 Job 未成功、配置缺失、健康检查失败、浏览器 E2E 失败都会 fail closed；
+# - 生产部署仍由人工 workflow_dispatch + Environment 审批，不受本工作流影响。
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: ["Release (GHCR)"]
     types: [completed]
     branches: [main]
 
@@ -25,7 +32,7 @@ jobs:
   deploy-staging:
     name: Deploy staging + verify browser flow
     if: >
-      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.event == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
@@ -35,6 +42,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     env:
       DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
@@ -43,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! printf '%s' "$DEPLOY_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "FAIL: 上游 CI 的 head_sha 非法：'$DEPLOY_SHA'" >&2
+            echo "FAIL: Release 运行的 head_sha 非法：'$DEPLOY_SHA'" >&2
             exit 1
           fi
           registry="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
@@ -51,6 +59,68 @@ jobs:
           echo "sha=$DEPLOY_SHA" >> "$GITHUB_OUTPUT"
           echo "registry=$registry" >> "$GITHUB_OUTPUT"
           echo "部署版本：${DEPLOY_SHA:0:12}（$DEPLOY_SHA）"
+
+      # 竞态修复：确认本次 Release 运行、发布 Job 与镜像 Tag 对应同一个 SHA
+      - name: Verify Release run and publish job for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          EXPECTED_SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          set -euo pipefail
+          api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" "$api" \
+            -o /tmp/release-run.json
+          curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${api}/jobs?per_page=50" -o /tmp/release-jobs.json
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          expected_sha = os.environ["EXPECTED_SHA"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          with open("/tmp/release-run.json", encoding="utf-8") as handle:
+              run = json.load(handle)
+          with open("/tmp/release-jobs.json", encoding="utf-8") as handle:
+              jobs = json.load(handle).get("jobs", [])
+
+          checks = {
+              "name": "Release (GHCR)",
+              "event": "workflow_run",
+              "head_branch": "main",
+              "head_sha": expected_sha,
+              "conclusion": "success",
+          }
+          for key, expected in checks.items():
+              actual = run.get(key)
+              if actual != expected:
+                  raise SystemExit(
+                      f"FAIL: Release 运行字段 {key}={actual!r}，期望 {expected!r}"
+                  )
+
+          head_repo = run.get("head_repository") or {}
+          if head_repo.get("full_name") != repository:
+              raise SystemExit(
+                  f"FAIL: Release 运行来自 {head_repo.get('full_name')!r}，"
+                  f"不是当前仓库 {repository!r}"
+              )
+
+          publish = [
+              job for job in jobs if job.get("name") == "Build and push images"
+          ]
+          if not publish:
+              raise SystemExit("FAIL: Release 运行中不存在镜像发布 Job")
+          if publish[0].get("conclusion") != "success":
+              raise SystemExit(
+                  "FAIL: 镜像发布 Job 未成功："
+                  f"{publish[0].get('conclusion')!r}"
+              )
+          print(f"Release 运行与发布 Job 校验通过：{expected_sha}")
+          PY
 
       # fail closed：没有 staging 服务器配置就直接失败，不跳过、不伪装成功
       - name: Require staging configuration

@@ -1,8 +1,10 @@
 """浏览器 E2E 的合成数据初始化（可重复执行）。
 
-只允许连接独立的测试数据库：
+只允许连接明确允许的本地隔离测试数据库：
 - 必须显式提供 DATABASE_URL / E2E_DATABASE_URL；
-- 若数据库名不含 test/e2e，直接拒绝（fail closed）。
+- 两者同时存在时必须完全一致；
+- 校验使用的 URL 与实际创建引擎使用的 URL 必须是同一个；
+- 只接受 loopback 主机 + 明确允许的测试库名，不依赖“库名含 test/e2e”。
 
 执行：
     DATABASE_URL=postgresql+asyncpg://.../after_sales_agent_e2e \
@@ -14,14 +16,21 @@ import asyncio
 import json
 import os
 import uuid
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from pathlib import Path
 
 from dotenv import load_dotenv
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core.security import hash_password
-from app.db.session import AsyncSessionLocal
 from app.models.order import Order, OrderItem
 from app.models.permission import Permission
 from app.models.role import Role
@@ -74,15 +83,85 @@ AGENT_PERMISSIONS = [
 SUPERVISOR_PERMISSIONS = [code for code, _ in PERMISSION_CATALOG]
 
 
-def _require_test_database() -> None:
-    url = os.environ.get("E2E_DATABASE_URL") or os.environ.get("DATABASE_URL")
-    if not url:
-        raise SystemExit("缺少 DATABASE_URL / E2E_DATABASE_URL，拒绝初始化。")
-    database = url.rsplit("/", 1)[-1].split("?")[0].lower()
-    if "test" not in database and "e2e" not in database:
-        raise SystemExit(
-            f"数据库 {database!r} 不是测试/E2E 库，拒绝写入合成数据。"
+class SeedConfigurationError(RuntimeError):
+    """种子数据的数据库配置不安全或不一致。"""
+
+
+# 明确允许的隔离测试库：不接受“名字里恰好含 test/e2e”的任意库。
+ALLOWED_DATABASE_NAMES = frozenset(
+    {
+        "after_sales_agent_test",
+        "after_sales_agent_e2e",
+    }
+)
+ALLOWED_DATABASE_PREFIXES = ("after_sales_agent_test_", "after_sales_agent_e2e_")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+ALLOWED_DRIVER = "postgresql+asyncpg"
+
+SessionFactory = Callable[[], AsyncSession]
+
+
+def resolve_database_url(env: Mapping[str, str] | None = None) -> str:
+    """解析并校验种子数据库 URL。
+
+    - DATABASE_URL 与 E2E_DATABASE_URL 同时存在时必须完全一致；
+    - 只返回一个 URL，调用方必须用这个 URL 创建数据库引擎；
+    - 校验失败时抛出异常，不会建立任何数据库连接。
+    """
+
+    source = os.environ if env is None else env
+    database_url = (source.get("DATABASE_URL") or "").strip()
+    e2e_database_url = (source.get("E2E_DATABASE_URL") or "").strip()
+
+    if not database_url and not e2e_database_url:
+        raise SeedConfigurationError(
+            "缺少 DATABASE_URL / E2E_DATABASE_URL，拒绝初始化种子数据。"
         )
+    if database_url and e2e_database_url and database_url != e2e_database_url:
+        raise SeedConfigurationError(
+            "DATABASE_URL 与 E2E_DATABASE_URL 指向不同数据库，"
+            "拒绝初始化，避免校验一个库却写入另一个库。"
+        )
+
+    url = e2e_database_url or database_url
+    validate_isolated_database_url(url)
+    return url
+
+
+def validate_isolated_database_url(database_url: str) -> None:
+    """只允许 loopback 主机 + 明确允许的测试数据库名。"""
+
+    try:
+        url = make_url(database_url)
+    except Exception as exc:  # noqa: BLE001 - 统一转换为配置错误
+        raise SeedConfigurationError(f"数据库 URL 无法解析：{exc}") from exc
+
+    if url.drivername != ALLOWED_DRIVER:
+        raise SeedConfigurationError(
+            f"数据库驱动 {url.drivername!r} 不受支持，只允许 {ALLOWED_DRIVER}。"
+        )
+    if url.host is None or url.host.lower() not in LOOPBACK_HOSTS:
+        raise SeedConfigurationError(
+            f"数据库主机 {url.host!r} 不是本地隔离测试主机（只允许 loopback）。"
+        )
+
+    database = (url.database or "").lower()
+    allowed = database in ALLOWED_DATABASE_NAMES or database.startswith(
+        ALLOWED_DATABASE_PREFIXES
+    )
+    if not allowed:
+        raise SeedConfigurationError(
+            f"数据库 {database!r} 不在明确允许的测试库清单内，拒绝写入。"
+        )
+
+
+def create_seed_session_factory(database_url: str) -> tuple[SessionFactory, AsyncEngine]:
+    """使用与校验完全相同的 URL 创建独立引擎；返回 (sessionmaker, engine)。"""
+
+    validate_isolated_database_url(database_url)
+    engine = create_async_engine(database_url, pool_pre_ping=True)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    return factory, engine
 
 
 async def _ensure_permissions(db) -> dict[str, Permission]:
@@ -129,12 +208,41 @@ async def _create_user(db, tenant_id, username, password) -> User:
     return user
 
 
-async def seed(password: str, output: Path) -> None:
+async def seed(
+    password: str,
+    output: Path,
+    *,
+    database_url: str,
+    session_factory: SessionFactory | None = None,
+) -> None:
+    """写入合成数据。
+
+    连接配置必须显式传入；校验与执行使用同一个 database_url。
+    测试可注入 session_factory，此时不会创建真实连接。
+    """
+
+    validate_isolated_database_url(database_url)
+
+    engine: AsyncEngine | None = None
+    factory = session_factory
+    if factory is None:
+        factory, engine = create_seed_session_factory(database_url)
+
+    try:
+        await _seed_with_factory(password, output, factory)
+    finally:
+        if engine is not None:
+            await engine.dispose()
+
+
+async def _seed_with_factory(
+    password: str, output: Path, session_factory: SessionFactory
+) -> None:
     suffix = uuid.uuid4().hex[:8]
     tenant_code = f"e2e-{suffix}"
     other_code = f"e2e-other-{suffix}"
 
-    async with AsyncSessionLocal() as db, db.begin():
+    async with session_factory() as db, db.begin():
         catalog = await _ensure_permissions(db)
 
         tenant = Tenant(name="E2E 合成企业", code=tenant_code)
@@ -215,7 +323,11 @@ async def seed(password: str, output: Path) -> None:
 
 def main() -> None:
     load_dotenv()
-    _require_test_database()
+
+    try:
+        database_url = resolve_database_url()
+    except SeedConfigurationError as exc:
+        raise SystemExit(str(exc)) from exc
 
     parser = argparse.ArgumentParser(description="初始化浏览器 E2E 合成数据")
     parser.add_argument(
@@ -229,7 +341,9 @@ def main() -> None:
     if len(password) < 8:
         raise SystemExit("E2E_PASSWORD 至少 8 位。")
 
-    asyncio.run(seed(password, Path(args.output)))
+    asyncio.run(
+        seed(password, Path(args.output), database_url=database_url)
+    )
 
 
 if __name__ == "__main__":
