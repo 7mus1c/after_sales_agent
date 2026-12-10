@@ -73,15 +73,73 @@ jobs:
             grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -4 | while IFS= read -r line; do
               echo "::error::${line}"
             done
-            grep -nE "error_type|Unauthorized|Too many|OperationalError" /tmp/pytest.log | head -4 | while IFS= read -r line; do
-              echo "::error::detail: ${line}"
-            done
-            sed -n '/=========================== FAILURES ===========================/,/short test summary/p' /tmp/pytest.log \
-              | grep -vE '^\s*$' | head -40 | while IFS= read -r line; do
-              echo "::error::tb: ${line}"
-            done
+            # 完整异常链压成单条多行 annotation（GitHub 每步最多保留 10 条）
+            block=$(grep -A40 "Exception Group Traceback" /tmp/pytest.log | head -60 \
+              | sed 's/%/%25/g' | awk 'BEGIN{ORS=""} {print $0 "%0A"}')
+            if [ -n "$block" ]; then
+              echo "::error::${block}"
+            else
+              tail -40 /tmp/pytest.log | sed 's/%/%25/g' | awk '{print "::error::tail: " $0}'
+            fi
           fi
           exit "$status"
+
+      - name: MCP auth probe (diagnostic)
+        if: failure()
+        run: |
+          set +e
+          export MCP_INTERNAL_TOKEN_SECRET="integration-mcp-secret-$(python3 -c 'print("z"*32)')"
+          export DATABASE_URL="$TEST_DATABASE_URL"
+          export MCP_LOGISTICS_PORT=18099
+          uv run python -m app.mcp > /tmp/mcp_server.log 2>&1 &
+          srv=$!
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:18099/health >/dev/null && break
+            sleep 0.5
+          done
+          IDS=$(uv run python - <<'PY'
+          import asyncio
+          from sqlalchemy import text
+          from app.db.session import AsyncSessionLocal
+
+          async def main():
+              async with AsyncSessionLocal() as db:
+                  row = (await db.execute(text(
+                      "select u.id, u.tenant_id from users u "
+                      "join user_roles ur on ur.user_id = u.id "
+                      "join role_permissions rp on rp.role_id = ur.role_id "
+                      "join permissions p on p.id = rp.permission_id "
+                      "where p.code = 'order:read' limit 1"))).first()
+                  print("" if row is None else f"{row[0]} {row[1]}")
+
+          asyncio.run(main())
+          PY
+          )
+          echo "::error::probe ids=${IDS:-<none>}"
+          TOKEN=$(IDS="$IDS" uv run python - <<'PY'
+          import os
+          from uuid import UUID, uuid4
+          from app.mcp.tokens import issue_internal_token
+
+          parts = os.environ.get("IDS", "").split()
+          if len(parts) == 2:
+              print(issue_internal_token(
+                  user_id=UUID(parts[0]), tenant_id=UUID(parts[1]),
+                  run_id=uuid4(), attempt=0,
+              ))
+          PY
+          )
+          CODE=$(curl -s -o /tmp/mcp_resp.txt -w '%{http_code}' -X POST \
+            http://127.0.0.1:18099/mcp \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}')
+          echo "::error::probe http=${CODE}"
+          head -c 500 /tmp/mcp_resp.txt | sed 's/%/%25/g' | awk '{print "::error::probe resp: " $0}'
+          tail -25 /tmp/mcp_server.log | sed 's/%/%25/g' | awk '{print "::error::probe srv: " $0}'
+          kill "$srv" 2>/dev/null
+          exit 0
   # ------------------------------------------------------------------
   # 数据库迁移：全新空库完整升级 + 已有数据库升级（独立验证）
   # ------------------------------------------------------------------
