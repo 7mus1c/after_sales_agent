@@ -16,6 +16,11 @@ RUN npm run build
 
 FROM nginx:1.29-alpine AS runtime
 
+# 安全修复：基础镜像内置的 brotli-libs 1.2.0-r0 存在 CRITICAL 漏洞
+# （CVE-2026-111497，Out-of-Bounds Write），Alpine v3.23 已发布 1.2.1-r0。
+# 只升级该包，避免整机升级带来不可控变更；Trivy 仍以 CRITICAL 阻断构建。
+RUN apk upgrade --no-cache brotli-libs
+
 # SPA 静态资源服务与 history fallback 配置
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 
