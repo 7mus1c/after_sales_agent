@@ -73,9 +73,11 @@ jobs:
             grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
+            tail -12 /tmp/pytest.log | while IFS= read -r line; do
+              echo "::error::trace: ${line}"
+            done
           fi
           exit "$status"
-
   # ------------------------------------------------------------------
   # 数据库迁移：全新空库完整升级 + 已有数据库升级（独立验证）
   # ------------------------------------------------------------------
@@ -173,6 +175,9 @@ jobs:
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: after-sales-backend:ci
+          # 只扫描漏洞（vuln）。Trivy 默认还扫 secret，会把第三方依赖
+          # 自带的 GCP 服务账号示例文件判为 CRITICAL 误报，导致漏洞阻断失真。
+          scanners: vuln
           format: table
           exit-code: "1"
           severity: CRITICAL
@@ -193,6 +198,7 @@ jobs:
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: after-sales-frontend:ci
+          scanners: vuln
           format: table
           exit-code: "1"
           severity: CRITICAL
