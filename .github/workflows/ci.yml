@@ -74,7 +74,7 @@ jobs:
               echo "::error::${line}"
             done
             # 完整异常链压成单条多行 annotation（GitHub 每步最多保留 10 条）
-            block=$(grep -A40 "Exception Group Traceback" /tmp/pytest.log | head -60 \
+            block=$(grep -A120 "Exception Group Traceback" /tmp/pytest.log | head -130 \
               | sed 's/%/%25/g' | awk 'BEGIN{ORS=""} {print $0 "%0A"}')
             if [ -n "$block" ]; then
               echo "::error::${block}"
@@ -99,18 +99,57 @@ jobs:
           done
           IDS=$(uv run python - <<'PY'
           import asyncio
-          from sqlalchemy import text
+          import uuid
+
+          from sqlalchemy import select
+
+          from app.core.security import hash_password
           from app.db.session import AsyncSessionLocal
+          from app.models.permission import Permission
+          from app.models.role import Role
+          from app.models.role_permission import RolePermission
+          from app.models.tenant import Tenant
+          from app.models.user import User
+          from app.models.user_role import UserRole
+
 
           async def main():
               async with AsyncSessionLocal() as db:
-                  row = (await db.execute(text(
-                      "select u.id, u.tenant_id from users u "
-                      "join user_roles ur on ur.user_id = u.id "
-                      "join role_permissions rp on rp.role_id = ur.role_id "
-                      "join permissions p on p.id = rp.permission_id "
-                      "where p.code = 'order:read' limit 1"))).first()
-                  print("" if row is None else f"{row[0]} {row[1]}")
+                  perm = await db.scalar(
+                      select(Permission).where(Permission.code == "order:read")
+                  )
+                  if perm is None:
+                      perm = Permission(name="订单读取", code="order:read")
+                      db.add(perm)
+                      await db.flush()
+                  tenant = Tenant(name="probe", code=f"probe-{uuid.uuid4().hex[:10]}")
+                  db.add(tenant)
+                  await db.flush()
+                  role = Role(
+                      tenant_id=tenant.id,
+                      name="probe",
+                      code=f"probe-{uuid.uuid4().hex[:6]}",
+                  )
+                  db.add(role)
+                  await db.flush()
+                  db.add(RolePermission(role_id=role.id, permission_id=perm.id))
+                  user = User(
+                      tenant_id=tenant.id,
+                      username=f"probe_{uuid.uuid4().hex[:8]}",
+                      email=f"probe_{uuid.uuid4().hex[:8]}@example.com",
+                      password=hash_password("TestPassword123"),
+                      is_active=True,
+                  )
+                  db.add(user)
+                  await db.flush()
+                  db.add(
+                      UserRole(
+                          tenant_id=tenant.id, user_id=user.id, role_id=role.id
+                      )
+                  )
+                  await db.commit()
+                  print(f"{user.id} {tenant.id}")
+
 
           asyncio.run(main())
           PY
@@ -119,6 +158,7 @@ jobs:
           TOKEN=$(IDS="$IDS" uv run python - <<'PY'
           import os
           from uuid import UUID, uuid4
+
           from app.mcp.tokens import issue_internal_token
 
           parts = os.environ.get("IDS", "").split()
@@ -137,7 +177,7 @@ jobs:
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}')
           echo "::error::probe http=${CODE}"
           head -c 500 /tmp/mcp_resp.txt | sed 's/%/%25/g' | awk '{print "::error::probe resp: " $0}'
-          tail -25 /tmp/mcp_server.log | sed 's/%/%25/g' | awk '{print "::error::probe srv: " $0}'
+          tail -30 /tmp/mcp_server.log | sed 's/%/%25/g' | awk '{print "::error::probe srv: " $0}'
           kill "$srv" 2>/dev/null
           exit 0
   # ------------------------------------------------------------------
