@@ -7,7 +7,8 @@ from app.core.config import settings
 # 创建异步数据库引擎，负责管理 PostgreSQL 连接池
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=True,  # 开发环境打印 SQL
+    # 开发期打印 SQL（DEBUG=true）；生产环境保持 False，避免噪声与信息泄漏
+    echo=settings.DEBUG,
     pool_pre_ping=True,  # 使用连接前检查连接是否有效
 )
 

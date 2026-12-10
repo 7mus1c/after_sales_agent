@@ -1,0 +1,15 @@
+# 依赖与构建产物
+node_modules/
+dist/
+coverage/
+
+# 本地环境：Secret 不进入镜像
+.env
+.env.*
+
+# 源码之外的内容
+.git/
+docs/
+*.md
+.DS_Store
+.vscode/

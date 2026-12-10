@@ -45,7 +45,11 @@ from app.models.knowledge import (
     IngestionTaskStatus,
     KnowledgeIngestionTask,
 )
+from app.observability import setup_worker_observability, shutdown_observability
+from app.observability.health import dependency_probe_loop, stop_metrics_server
+from app.observability.heartbeat import HeartbeatLoop
 from app.services import knowledge_ingestion_service
+from app.workers.lifecycle import DrainOutcome, GracefulShutdown
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL = 1
@@ -380,15 +384,26 @@ async def _assert_index_dimension() -> None:
         )
 
 
-async def serve() -> None:
-    """Worker 主循环：收尾耗尽任务 → 领取 → 处理。"""
+async def serve(shutdown: GracefulShutdown | None = None) -> None:
+    """Worker 主循环：收尾耗尽任务 → 领取 → 处理。
 
+    收到退出信号后停止领取新任务；当前摄取任务在宽限期内尽量完成，
+    超时取消后交由租约过期与重试机制接管（切片写入是单事务，取消安全）。
+    """
+
+    shutdown = shutdown or GracefulShutdown()
+    shutdown.install()
     # Provider 在启动时初始化：缺少 ARK 配置会立即显式失败。
     provider = embedding_module.get_embedding_provider()
     await _assert_index_dimension()
+    # 观测接入：/healthz 基于心跳判定存活，/metrics 供 Prometheus 抓取。
+    health, metrics_server = setup_worker_observability(engine)
+    probe_task = asyncio.create_task(dependency_probe_loop(engine))
+    heartbeat = HeartbeatLoop(health)
+    await heartbeat.start()
     logger.info("Knowledge Ingestion Worker started (%s)", LEASE_OWNER)
     try:
-        while True:
+        while not shutdown.requested:
             try:
                 async with AsyncSessionLocal.begin() as db:
                     await knowledge_ingestion_service.fail_exhausted_tasks(db)
@@ -401,16 +416,31 @@ async def serve() -> None:
                     logger.info(
                         "摄取任务 %s 已领取（第 %s 次）。", task.id, task.attempts
                     )
-                    await process_task(task, provider)
+                    outcome, _ = await shutdown.drain(
+                        process_task(task, provider)
+                    )
+                    if outcome == DrainOutcome.TIMEOUT:
+                        # 摄取任务被取消：租约过期后其他 Worker 重新领取，
+                        # 写入前会清理半成品切片，不会重复提交 Embedding 费用。
+                        return
                     continue
             except SQLAlchemyError:
                 logger.exception("Knowledge Ingestion Worker 数据库操作失败。")
-            await asyncio.sleep(POLL_INTERVAL)
+            # 可中断空闲等待：信号到达时立即进入退出流程。
+            await shutdown.wait(POLL_INTERVAL)
     finally:
+        await heartbeat.stop()
+        probe_task.cancel()
+        try:
+            await probe_task
+        except asyncio.CancelledError:
+            pass
+        stop_metrics_server(metrics_server)
         close = getattr(provider, "aclose", None)
         if close is not None:
             await close()
         await engine.dispose()
+        shutdown_observability()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,196 @@
+name: CI
+
+# 触发：PR 与 push 到 main。CI 失败时发布工作流不会执行。
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # 后端测试数据库：由 services 中的 PostgreSQL + pgvector 提供，与生产隔离
+  TEST_DATABASE_URL: postgresql+asyncpg://ci:ci_password@127.0.0.1:5432/ci_test_db
+  DATABASE_URL: postgresql+asyncpg://ci:ci_password@127.0.0.1:5432/ci_test_db
+  # 测试不依赖真实模型 API Key：使用占位符即可（测试内部用 Fake Provider）
+  DEEPSEEK_API_KEY: ci-placeholder-key
+  JWT_SECRET_KEY: ci-placeholder-jwt-secret-key-for-tests-only
+  MCP_INTERNAL_TOKEN_SECRET: ci-placeholder-mcp-internal-token-secret-32chars
+  ARK_API_KEY: ""
+  ARK_EMBEDDING_ENDPOINT_ID: ""
+  AGENT_EVAL_DATABASE_ALLOWLIST: ci_test_db
+
+jobs:
+  # ------------------------------------------------------------------
+  # 后端：Ruff + 完整 pytest（真实 PostgreSQL 17 + pgvector 服务）
+  # ------------------------------------------------------------------
+  backend:
+    name: Backend (pytest)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: ci_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d ci_test_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install uv
+        run: pipx install uv
+      - name: Lint (ruff)
+        run: uv run --frozen ruff check app tests migrations/env.py
+      - name: Sync dependencies (frozen)
+        run: uv sync --frozen
+      - name: Init test database (pgvector extension + schema)
+        run: uv run python tests/init_test_db.py
+      - name: Run full test suite
+        run: uv run pytest -q
+
+  # ------------------------------------------------------------------
+  # 数据库迁移：全新空库完整升级 + 已有数据库升级（独立验证）
+  # ------------------------------------------------------------------
+  migrations:
+    name: Migrations (fresh + existing DB)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VERIFY_PG_HOST: 127.0.0.1
+      VERIFY_PG_PORT: 5432
+      VERIFY_PG_USER: ci
+      VERIFY_PG_PASSWORD: ci_password
+      # 迁移执行需要 Settings 可实例化；使用占位密钥
+      JWT_SECRET_KEY: ci-placeholder-jwt-secret-key-for-tests-only
+      DEEPSEEK_API_KEY: ci-placeholder-key
+      MCP_INTERNAL_TOKEN_SECRET: ci-placeholder-mcp-internal-token-secret-32chars
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install uv
+        run: pipx install uv
+      - name: Verify migrations (fresh empty DB + existing DB)
+        run: bash scripts/verify_migrations.sh
+
+  # ------------------------------------------------------------------
+  # 前端：npm test + lint + build
+  # ------------------------------------------------------------------
+  frontend:
+    name: Frontend (test / lint / build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Lint
+        run: npm run lint
+      - name: Production build (tsc + vite)
+        run: npm run build
+
+  # ------------------------------------------------------------------
+  # Docker：构建前后端镜像 + Compose 配置校验 + 镜像安全扫描
+  # ------------------------------------------------------------------
+  docker:
+    name: Docker build / scan / compose config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build -t after-sales-backend:ci backend
+      - name: Build frontend image
+        run: docker build -t after-sales-frontend:ci frontend
+      - name: Compose config validation
+        env:
+          BACKEND_IMAGE: after-sales-backend
+          BACKEND_IMAGE_TAG: ci
+          FRONTEND_IMAGE: after-sales-frontend
+          FRONTEND_IMAGE_TAG: ci
+          POSTGRES_DB: ci_db
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_password
+          JWT_SECRET_KEY: ci-placeholder-jwt-secret-key-for-tests-only
+          DEEPSEEK_API_KEY: ci-placeholder-key
+          ARK_API_KEY: ci-placeholder-key
+          ARK_EMBEDDING_ENDPOINT_ID: ci-placeholder-endpoint
+          MCP_INTERNAL_TOKEN_SECRET: ci-placeholder-mcp-internal-token-secret-32chars
+        run: |
+          docker compose -f docker/compose.production.yml config >/dev/null
+          echo "compose config 校验通过"
+      - name: Backend image security scan (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: after-sales-backend:ci
+          format: table
+          exit-code: "1"
+          severity: CRITICAL
+          ignore-unfixed: true
+      - name: Frontend image security scan (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: after-sales-frontend:ci
+          format: table
+          exit-code: "1"
+          severity: CRITICAL
+          ignore-unfixed: true
+
+  # ------------------------------------------------------------------
+  # 镜像运行用户与 Secret 泄漏检查
+  # ------------------------------------------------------------------
+  image-audit:
+    name: Image audit (user / secrets)
+    runs-on: ubuntu-latest
+    needs: [docker]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rebuild images (cached)
+        run: |
+          docker build -t after-sales-backend:ci backend
+          docker build -t after-sales-frontend:ci frontend
+      - name: Backend runs as non-root
+        run: |
+          user=$(docker run --rm --entrypoint id after-sales-backend:ci -u)
+          [ "$user" != "0" ] || { echo "FAIL: 后端镜像以 root 运行"; exit 1; }
+          echo "后端镜像运行用户 uid=$user"
+      - name: No .env / secrets baked into images
+        run: |
+          ! docker run --rm --entrypoint ls after-sales-backend:ci /app/.env
+          ! docker run --rm --entrypoint sh after-sales-frontend:ci -c "ls /usr/share/nginx/html | grep -E '\.env$'"
+          echo "镜像中不存在 .env / Secret 文件"

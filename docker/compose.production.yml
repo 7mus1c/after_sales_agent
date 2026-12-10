@@ -1,0 +1,314 @@
+# 生产环境 Compose 编排（8.22）。
+#
+# 与 docker/docker-compose.yml（本地开发基础设施）职责分离：
+#   - 本文件只用于生产部署，包含全部应用服务；
+#   - 本地开发的 PostgreSQL / Redis 由 docker/docker-compose.yml 负责；
+#   - 8.21 可观测性栈保持独立（observability/docker-compose.yml），
+#     生产未部署 Collector 时业务不受影响（OBSERVABILITY_TRACING_ENABLED=false）。
+#
+# 使用方式（由 scripts/deploy.sh 编排，也可手动执行）：
+#   docker compose -f docker/compose.production.yml --env-file .env.production up -d
+#
+# 镜像版本：必须显式提供不可变 Tag（Commit SHA），fail closed：
+#   BACKEND_IMAGE / BACKEND_IMAGE_TAG / FRONTEND_IMAGE / FRONTEND_IMAGE_TAG
+# 缺失时 compose 直接报错，绝不回退到 latest。
+#
+# 网络：只有一个默认 bridge 网络；postgres / redis / api 不发布宿主机端口，
+# 仅 nginx 对外暴露，对外入口收敛到 nginx 一层。
+
+name: after-sales-agent-production
+
+x-backend-environment: &backend-environment
+  APP_ENV: ${APP_ENV:-production}
+  DEBUG: ${DEBUG:-false}
+  # 数据库：容器网络内部服务名 postgres
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER 未设置}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 未设置}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB 未设置}
+  # JWT 与模型密钥：缺失时应用启动即失败（fail closed），不设弱默认值
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY 未设置}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY 未设置}
+  ARK_API_KEY: ${ARK_API_KEY:?ARK_API_KEY 未设置}
+  ARK_EMBEDDING_ENDPOINT_ID: ${ARK_EMBEDDING_ENDPOINT_ID:?ARK_EMBEDDING_ENDPOINT_ID 未设置}
+  # MCP 服务间令牌：独立密钥，不得复用 JWT_SECRET_KEY
+  MCP_INTERNAL_TOKEN_SECRET: ${MCP_INTERNAL_TOKEN_SECRET:?MCP_INTERNAL_TOKEN_SECRET 未设置}
+  MCP_LOGISTICS_URL: http://mcp-logistics-server:8100/mcp
+  # Redis：仅用于依赖健康探测，不承载业务
+  REDIS_URL: redis://redis:6379/0
+  # 可观测性：未部署 Collector 时保持关闭，业务不受影响
+  OBSERVABILITY_TRACING_ENABLED: ${OBSERVABILITY_TRACING_ENABLED:-false}
+  OBSERVABILITY_OTLP_ENDPOINT: ${OBSERVABILITY_OTLP_ENDPOINT:-http://127.0.0.1:4318}
+  OBSERVABILITY_ENVIRONMENT: ${OBSERVABILITY_ENVIRONMENT:-production}
+  # 评估白名单：生产环境默认为空（一律拒绝真实评估连接业务库）
+  AGENT_EVAL_DATABASE_ALLOWLIST: ${AGENT_EVAL_DATABASE_ALLOWLIST:-}
+  # LangSmith（可选）
+  LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+  LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+  LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-after-sales-agent}
+
+# 后端容器内的 Python HTTP 健康探测（无 curl/wget 依赖）
+x-python-healthcheck: &python-healthcheck
+  test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen(sys.argv[1], timeout=5).status == 200 else 1)"]
+
+services:
+  # ------------------------------------------------------------------
+  # 基础设施
+  # ------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB 未设置}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER 未设置}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 未设置}
+    # 不发布宿主机端口：数据库只在容器网络内可达
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  redis:
+    image: redis:8
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.5"
+
+  # ------------------------------------------------------------------
+  # 后端应用（同一镜像，不同启动命令）
+  # ------------------------------------------------------------------
+  api:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      # API 只在内部网络由 nginx 代理；启用 X-Forwarded-* 解析
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "*"
+    environment: *backend-environment
+    volumes:
+      # RAG 原始文件：API 上传写入，持久化 Volume
+      - knowledge_storage:/app/storage/knowledge
+    healthcheck:
+      <<: *python-healthcheck
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  agent-run-worker:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.agent_runs"]
+    environment: *backend-environment
+    volumes:
+      - knowledge_storage:/app/storage/knowledge
+    healthcheck:
+      <<: *python-healthcheck
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9101/healthz', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # 覆盖宽限期（默认 30s）：给当前 Run 留足收尾时间
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  knowledge-worker:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.knowledge_ingestion"]
+    environment: *backend-environment
+    volumes:
+      # 摄取 Worker 读取原始文件：与 API 共享同一持久化 Volume
+      - knowledge_storage:/app/storage/knowledge
+    healthcheck:
+      <<: *python-healthcheck
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9102/healthz', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  outbox-worker:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.outbox"]
+    environment: *backend-environment
+    healthcheck:
+      <<: *python-healthcheck
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9103/healthz', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 45s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "0.5"
+
+  after-sales-worker:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.after_sales"]
+    environment: *backend-environment
+    healthcheck:
+      <<: *python-healthcheck
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9104/healthz', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # 退款/换货推进需要外部调用：给足优雅退出时间
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  mcp-logistics-server:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    command: ["python", "-m", "app.mcp"]
+    environment:
+      <<: *backend-environment
+      # 容器内必须监听 0.0.0.0 才能被其他服务访问
+      MCP_LOGISTICS_HOST: 0.0.0.0
+    healthcheck:
+      <<: *python-healthcheck
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    stop_grace_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "0.5"
+
+  # ------------------------------------------------------------------
+  # 前端与入口
+  # ------------------------------------------------------------------
+  frontend:
+    image: ${FRONTEND_IMAGE:?FRONTEND_IMAGE 未设置}:${FRONTEND_IMAGE_TAG:?FRONTEND_IMAGE_TAG 未设置}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
+  nginx:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+    volumes:
+      - ./nginx/production.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      # 验证前端代理与 API 代理均可用（/health/live 经 nginx 转发到 API）
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/", "&&", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      api:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    stop_grace_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
+volumes:
+  postgres_data:
+  redis_data:
+  knowledge_storage:

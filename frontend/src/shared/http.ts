@@ -1,3 +1,5 @@
+import { getApiV1Url } from './apiBase'
+
 export class ApiError extends Error {
   constructor(message: string, status: number) {
     super(message)
@@ -35,7 +37,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   let response: Response
   try {
-    response = await fetch(`/api/v1${path}`, {
+    response = await fetch(getApiV1Url(path), {
       method: options.method,
       headers,
       body: buildBody(options),
@@ -72,7 +74,7 @@ export async function requestBlob(
 
   let response: Response
   try {
-    response = await fetch(`/api/v1${path}`, { headers, signal: options.signal })
+    response = await fetch(getApiV1Url(path), { headers, signal: options.signal })
   } catch (error) {
     if (options.signal?.aborted) throw error
     throw new Error('无法连接服务，请稍后重试。')

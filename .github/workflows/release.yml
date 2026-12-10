@@ -1,0 +1,95 @@
+name: Release (GHCR)
+
+# main 分支 CI 通过后构建并推送镜像到 GHCR。
+# PR 不会触发本工作流（workflow_run 限定 main），PR 无生产发布权限。
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE: ghcr.io/${{ github.repository }}-backend
+  FRONTEND_IMAGE: ghcr.io/${{ github.repository }}-frontend
+
+jobs:
+  publish:
+    name: Build and push images
+    # 仅在 CI 成功后发布；失败/取消一律不发布
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute immutable tags
+        id: tags
+        run: |
+          echo "sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.BACKEND_IMAGE }}:${{ steps.tags.outputs.sha }}
+          # 保留镜像 Digest，供部署端按 Digest 精确拉取
+          outputs: type=image,push=true,annotation_index.org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ env.FRONTEND_IMAGE }}:${{ steps.tags.outputs.sha }}
+
+      - name: Record image digests
+        run: |
+          echo "backend digest: $(docker buildx imagetools inspect ${{ env.BACKEND_IMAGE }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
+          echo "frontend digest: $(docker buildx imagetools inspect ${{ env.FRONTEND_IMAGE }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
+
+  deploy:
+    name: Manual production deploy (environment gated)
+    needs: [publish]
+    # 手动触发：需要在 GitHub Environment 中真实配置生产服务器与凭据后才可执行。
+    # 没有配置时保持空实现提示，不伪造任何服务器地址或密钥。
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to production server
+        if: ${{ vars.PRODUCTION_SSH_HOST != '' }}
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ vars.PRODUCTION_SSH_HOST }}
+          username: ${{ vars.PRODUCTION_SSH_USER }}
+          key: ${{ secrets.PRODUCTION_SSH_KEY }}
+          script: |
+            cd ${{ vars.PRODUCTION_DEPLOY_DIR }}
+            BACKEND_IMAGE=${{ env.BACKEND_IMAGE }} \
+            FRONTEND_IMAGE=${{ env.FRONTEND_IMAGE }} \
+            IMAGE_TAG=${{ github.sha }} \
+            ./scripts/deploy.sh deploy "${{ github.sha }}"
+      - name: No production server configured
+        if: ${{ vars.PRODUCTION_SSH_HOST == '' }}
+        run: |
+          echo "GitHub Environment 'production' 尚未配置 PRODUCTION_SSH_HOST。"
+          echo "镜像已发布到 GHCR（Tag: ${GITHUB_SHA::12}），部署动作在真实凭据配置后通过手动触发执行。"

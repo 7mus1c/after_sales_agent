@@ -1,0 +1,26 @@
+# 构建产物与本地状态，绝不进入镜像
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 本地环境与密钥：Secret 不进入镜像
+.env
+.env.*
+!.env.example
+
+# 测试与评估：生产镜像不需要
+tests/
+evaluation/
+**/reports/*.json
+**/reports/*.csv
+
+# 本地运行数据：RAG 原始文件挂载 Volume，不进镜像
+storage/
+.dev/
+
+# 文档与缓存
+docs/
+.DS_Store

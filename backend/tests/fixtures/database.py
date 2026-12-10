@@ -14,6 +14,12 @@ from sqlalchemy.pool import NullPool
 # NullPool：禁用连接池。pytest-asyncio 每个测试用独立的事件循环，
 # 池中复用的连接会绑定到旧循环导致 "attached to a different loop" 报错；
 # 每次现建现用连接则天然属于当前循环，规避此问题。
+# fail closed：测试配置缺失时立即报错，而不是连到错误的数据库。
+if not settings.TEST_DATABASE_URL:
+    raise RuntimeError(
+        "缺少 TEST_DATABASE_URL：请在测试环境显式配置（生产服务无需此配置）。"
+    )
+
 test_engine = create_async_engine(
     settings.TEST_DATABASE_URL,
     echo=False,

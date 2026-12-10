@@ -64,6 +64,7 @@ from app.services import (
 )
 from app.services.permission_service import get_user_permissions
 from app.services.user_service import get_active_user
+from app.workers.lifecycle import DrainOutcome, GracefulShutdown
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL = 1
@@ -996,9 +997,16 @@ async def recover_task(graph, task: RecoveryTask, timeout_seconds: int) -> None:
     logger.info("Recovery task %s completed", task.id)
 
 
-async def serve() -> None:
-    """初始化 Checkpointer 和图，循环处理过期、恢复任务与新 Run。"""
+async def serve(shutdown: GracefulShutdown | None = None) -> None:
+    """初始化 Checkpointer 和图，循环处理过期、恢复任务与新 Run。
 
+    收到 SIGTERM / SIGINT 后停止领取新任务；当前 Run（执行或恢复）在
+    宽限期内尽量完成，超时取消后交由租约过期与崩溃恢复机制接管
+    （取消 == 崩溃：execution_token / fencing token 保证旧执行无法写回）。
+    """
+
+    shutdown = shutdown or GracefulShutdown()
+    shutdown.install()
     # 可观测性初始化：日志/Trace/指标失败都不会阻断 Worker 启动。
     health, metrics_server = setup_worker_observability(engine)
     probe_task = asyncio.create_task(dependency_probe_loop(engine))
@@ -1017,7 +1025,7 @@ async def serve() -> None:
     logger.info("Agent Run Worker started (%s)", LEASE_OWNER)
     tick = 0
     try:
-        while True:
+        while not shutdown.requested:
             try:
                 tick += 1
                 async with AsyncSessionLocal.begin() as db:
@@ -1050,18 +1058,30 @@ async def serve() -> None:
                     ).inc()
                     if task.kind == RecoveryTaskKind.CRASH:
                         WORKER_RUNS_RECOVERED.inc()
-                    await recover_task(graph, task, timeout_seconds)
+                    outcome, _ = await shutdown.drain(
+                        recover_task(graph, task, timeout_seconds)
+                    )
+                    if outcome == DrainOutcome.TIMEOUT:
+                        # 恢复任务被取消：任务租约过期后由其他 Worker 重新认领。
+                        return
                     continue
                 if run is not None:
                     WORKER_RUNS_CLAIMED.inc()
                     logger.info(
                         "Agent Run %s attempt %s running", run.id, run.attempt
                     )
-                    await execute_run(graph, run, timeout_seconds)
+                    outcome, _ = await shutdown.drain(
+                        execute_run(graph, run, timeout_seconds)
+                    )
+                    if outcome == DrainOutcome.TIMEOUT:
+                        # Run 被取消：停留在 running 状态，执行权令牌校验
+                        # 与租约过期机制保证它由恢复流程接管，不会被重复执行。
+                        return
                     continue
             except SQLAlchemyError:
                 logger.exception("Agent Run Worker database operation failed")
-            await asyncio.sleep(POLL_INTERVAL)
+            # 可中断空闲等待：信号到达时立即进入退出流程。
+            await shutdown.wait(POLL_INTERVAL)
     finally:
         await heartbeat.stop()
         probe_task.cancel()

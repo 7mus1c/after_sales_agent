@@ -6,9 +6,24 @@
 
 - backend：Python + FastAPI（API、Agent、Worker、迁移）
 - frontend：React + TypeScript + Vite
-- docker：本地基础设施（PostgreSQL + pgvector、Redis）
+- docker：本地基础设施（PostgreSQL + pgvector、Redis）与生产编排（compose.production.yml）
 - docs：文档
-- scripts：开发脚本（统一启动入口 `scripts/dev.sh`）
+- scripts：开发脚本（统一启动入口 `scripts/dev.sh`）与生产部署脚本（`scripts/deploy.sh`）
+
+## 生产部署（8.22）
+
+使用版本化镜像完整部署：Docker 多阶段构建、生产 Compose、Nginx 反代与 SSE、
+GitHub Actions CI、GHCR 镜像发布、数据库独立迁移、Worker 优雅退出、回滚。
+
+```bash
+cp .env.production.example .env.production   # 填写必填配置
+./scripts/deploy.sh deploy <image_tag>       # 备份 → 迁移 → 部署 → 健康检查
+./scripts/deploy.sh rollback <image_tag>     # 应用回滚（不做数据库 downgrade）
+```
+
+完整说明见 [docs/8.22-deployment.md](docs/8.22-deployment.md)。
+
+以下本地开发流程不受影响。
 
 ## 环境准备
 

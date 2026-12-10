@@ -6,9 +6,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """项目配置管理类。"""
 
+    # 调试开关：控制 SQL echo 等开发期行为；生产环境保持 False。
+    DEBUG: bool = False
+
     # PostgreSQL 异步连接地址
     DATABASE_URL: str
-    TEST_DATABASE_URL: str
+    # 测试数据库连接地址：仅测试进程与初始化脚本使用。
+    # 生产 API / Worker 不需要持有测试库凭据，因此不再作为必填配置；
+    # tests/fixtures 与 tests/init_test_db.py 会在缺失时显式报错（fail closed）。
+    TEST_DATABASE_URL: str | None = None
 
     # JWT 身份认证配置
     # JWT 签名密钥
@@ -77,6 +83,9 @@ class Settings(BaseSettings):
     )
     # 依赖健康探测周期（秒）。
     OBSERVABILITY_HEALTH_INTERVAL_SECONDS: int = Field(default=15, ge=5, le=300)
+    # 优雅退出宽限期（秒）：SIGTERM 后允许当前任务继续执行的最长时间；
+    # 超时后取消任务，交由租约过期与崩溃恢复机制接管。
+    WORKER_SHUTDOWN_GRACE_SECONDS: float = Field(default=30.0, gt=0, le=600)
     # 服务名与环境：写入 Resource 与日志字段，不作为高基数 Label。
     OBSERVABILITY_SERVICE_NAME: str = "after-sales-agent"
     OBSERVABILITY_ENVIRONMENT: str = "development"

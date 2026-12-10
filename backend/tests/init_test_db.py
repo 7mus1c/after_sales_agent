@@ -15,6 +15,12 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 
 async def main():
+    # fail closed：未配置测试库地址时直接报错，绝不退回业务库建表。
+    if not settings.TEST_DATABASE_URL:
+        raise SystemExit(
+            "缺少 TEST_DATABASE_URL：请在 .env 或环境中显式配置测试数据库地址。"
+        )
+
     # 创建指向测试数据库的异步引擎（与业务库隔离，避免污染开发数据）
     engine = create_async_engine(
         settings.TEST_DATABASE_URL,

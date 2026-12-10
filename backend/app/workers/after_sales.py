@@ -22,6 +22,9 @@ from app.models.approval import ApprovalStatus
 from app.models.exchange import Exchange, ExchangeStatus
 from app.models.refund import Refund, RefundStatus
 from app.models.workflow import BusinessType, WorkflowStatus, WorkflowStep
+from app.observability import setup_worker_observability, shutdown_observability
+from app.observability.health import dependency_probe_loop, stop_metrics_server
+from app.observability.heartbeat import HeartbeatLoop
 from app.services import (
     business_approval_service,
     exchange_service,
@@ -29,6 +32,7 @@ from app.services import (
     workflow_service,
 )
 from app.services.workflow_service import safe_error
+from app.workers.lifecycle import DrainOutcome, GracefulShutdown
 
 logger = logging.getLogger(__name__)
 
@@ -287,19 +291,42 @@ async def _write_failure(
             logger.exception("Workflow %s 失败写回异常", workflow_id)
 
 
-async def serve() -> None:
+async def serve(shutdown: GracefulShutdown | None = None) -> None:
+    """主循环：收到退出信号后停止领取，完成当前 Workflow 后退出。"""
+
+    shutdown = shutdown or GracefulShutdown()
+    shutdown.install()
+    # 观测接入：/healthz 基于心跳判定存活，/metrics 供 Prometheus 抓取。
+    # 端口被占用（本地多 Worker 共跑）时只告警，不阻断业务。
+    health, metrics_server = setup_worker_observability(engine)
+    probe_task = asyncio.create_task(dependency_probe_loop(engine))
+    heartbeat = HeartbeatLoop(health)
+    await heartbeat.start()
     logger.info("After-sales Workflow Worker started")
     try:
-        while True:
+        while not shutdown.requested:
             try:
-                processed = await process_workflow_once()
+                outcome, processed = await shutdown.drain(process_workflow_once())
+                if outcome == DrainOutcome.TIMEOUT:
+                    # 当前 Workflow 被取消：租约过期后由其他 Worker 接管，
+                    # 退款/换货推进本身具备幂等与 fencing 保护，直接退出。
+                    return
                 if processed == 0:
-                    await asyncio.sleep(POLL_INTERVAL)
+                    # 可中断空闲等待：信号到达时立即进入退出流程。
+                    await shutdown.wait(POLL_INTERVAL)
             except SQLAlchemyError:
                 logger.exception("Workflow Worker 数据库操作失败")
-                await asyncio.sleep(POLL_INTERVAL)
+                await shutdown.wait(POLL_INTERVAL)
     finally:
+        await heartbeat.stop()
+        probe_task.cancel()
+        try:
+            await probe_task
+        except asyncio.CancelledError:
+            pass
+        stop_metrics_server(metrics_server)
         await engine.dispose()
+        shutdown_observability()
 
 
 if __name__ == "__main__":

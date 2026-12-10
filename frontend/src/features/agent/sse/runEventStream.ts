@@ -11,6 +11,7 @@ import {
   SSE_STABLE_CONNECTION_MS,
   TERMINAL_STATUSES,
 } from './types'
+import { getApiV1Url } from '../../../shared/apiBase'
 import type {
   RunEventPayload,
   RunEventStatus,
@@ -20,7 +21,7 @@ import type {
 } from './types'
 
 const STREAM_PATH = (runId: string) =>
-  `/api/v1/agent/runs/${encodeURIComponent(runId)}/events/stream`
+  getApiV1Url(`/agent/runs/${encodeURIComponent(runId)}/events/stream`)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
