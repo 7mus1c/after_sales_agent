@@ -66,18 +66,19 @@ jobs:
       - name: Run full test suite
         run: |
           set +e
-          uv run pytest -q --tb=short 2>&1 | tee /tmp/pytest.log
+          uv run pytest -q --tb=long 2>&1 | tee /tmp/pytest.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             # 失败细节以 annotation 回传，便于在无 job 日志读取权限时定位
             grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -4 | while IFS= read -r line; do
               echo "::error::${line}"
             done
-            grep -nE "error_type|Unauthorized|ExceptionGroup|McpError|HTTPStatusError|too many clients|OperationalError" /tmp/pytest.log | head -8 | while IFS= read -r line; do
+            grep -nE "error_type|Unauthorized|Too many|OperationalError" /tmp/pytest.log | head -4 | while IFS= read -r line; do
               echo "::error::detail: ${line}"
             done
-            tail -20 /tmp/pytest.log | while IFS= read -r line; do
-              echo "::error::trace: ${line}"
+            sed -n '/=========================== FAILURES ===========================/,/short test summary/p' /tmp/pytest.log \
+              | grep -vE '^\s*$' | head -40 | while IFS= read -r line; do
+              echo "::error::tb: ${line}"
             done
           fi
           exit "$status"
