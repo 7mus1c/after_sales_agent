@@ -177,8 +177,14 @@ jobs:
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}')
           echo "::error::probe http=${CODE}"
           head -c 500 /tmp/mcp_resp.txt | sed 's/%/%25/g' | awk '{print "::error::probe resp: " $0}'
-          tail -30 /tmp/mcp_server.log | sed 's/%/%25/g' | awk '{print "::error::probe srv: " $0}'
+          tail -10 /tmp/mcp_server.log | sed 's/%/%25/g' | awk '{print "::error::probe srv: " $0}'
           kill "$srv" 2>/dev/null
+          # 判定失败是否与全量运行的顺序/状态有关：单独再跑一次该用例
+          unset MCP_INTERNAL_TOKEN_SECRET DATABASE_URL MCP_LOGISTICS_PORT
+          uv run pytest tests/test_chapter18_mcp_integration.py::test_mcp_server_process_end_to_end \
+            -q --tb=short > /tmp/single.log 2>&1
+          echo "::error::single exit=$?"
+          tail -15 /tmp/single.log | sed 's/%/%25/g' | awk '{print "::error::single: " $0}'
           exit 0
   # ------------------------------------------------------------------
   # 数据库迁移：全新空库完整升级 + 已有数据库升级（独立验证）
