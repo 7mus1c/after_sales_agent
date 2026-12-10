@@ -28,8 +28,19 @@ _SECRET_FIELD_PATTERN = (
     r"|access[-_]token|refresh[-_]token|id[-_]token|token|jwt|session[-_]id"
     r"|database[-_]url|db[-_]password)"
 )
+
+# 字段名判定：直接命中，或带常见前缀（user_password / my-api-key 等）。
+_SECRET_KEY_RE = re.compile(
+    rf"(?i)^(?:[a-z0-9]+[-_])*(?:{_SECRET_FIELD_PATTERN})$"
+)
+
+# 文本中的“键: 值”与“键=值”；键允许被引号包裹（JSON / Python 字典），
+# 值允许被引号包裹，从而覆盖 {"password": "xxx"} 这类序列化形式。
 _KEY_VALUE_RE = re.compile(
-    rf"(?i)\b({_SECRET_FIELD_PATTERN})\b\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;}}\]]+)"
+    r"(?i)(?P<prefix>[\"']?\b(?:"
+    + _SECRET_FIELD_PATTERN
+    + r")\b[\"']?)(?P<sep>\s*[:=]\s*)"
+    + r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;}\]"']+)"""
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b")
@@ -75,6 +86,30 @@ _RESERVED_RECORD_KEYS = frozenset(
 )
 
 
+def is_secret_key(key: Any) -> bool:
+    """判断字段名本身是否是敏感键（大小写、下划线、连字符形式都识别）。"""
+
+    key_text = str(key).strip()
+    if not key_text:
+        return False
+    return bool(_SECRET_KEY_RE.fullmatch(key_text))
+
+
+def _replace_secret_pair(match: re.Match[str]) -> str:
+    """保留键名与分隔符风格，只替换敏感值，兼顾可读性与安全。"""
+
+    key = match.group("prefix")
+    separator = match.group("sep")
+    value = match.group("value")
+    # 键被引号包裹时保持原始分隔符（JSON / Python 字典形态），否则统一为 `=`。
+    if not key.endswith(("\"", "'")):
+        separator = "="
+    if value[:1] in ("\"", "'"):
+        quote = value[0]
+        return f"{key}{separator}{quote}{REDACTED}{quote}"
+    return f"{key}{separator}{REDACTED}"
+
+
 def redact_text(value: str) -> str:
     """对任意文本做敏感信息脱敏，返回可安全写入日志的内容。"""
 
@@ -90,9 +125,7 @@ def redact_text(value: str) -> str:
         ),
         value,
     )
-    value = _KEY_VALUE_RE.sub(
-        lambda match: f"{match.group(1)}={REDACTED}", value
-    )
+    value = _KEY_VALUE_RE.sub(_replace_secret_pair, value)
     return value
 
 
@@ -109,7 +142,7 @@ def redact_value(value: Any, *, depth: int = 0) -> Any:
         result = {}
         for key, item in value.items():
             key_text = str(key)
-            if re.fullmatch(_SECRET_FIELD_PATTERN, key_text, flags=re.IGNORECASE):
+            if is_secret_key(key_text):
                 result[key_text] = REDACTED
             else:
                 result[key_text] = redact_value(item, depth=depth + 1)
@@ -117,6 +150,14 @@ def redact_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, list | tuple | set):
         return [redact_value(item, depth=depth + 1) for item in list(value)[:20]]
     return redact_text(str(value))[:_MAX_FIELD_LENGTH]
+
+
+def redact_field(key: str, value: Any) -> Any:
+    """脱敏单个结构化字段：先看字段名，再看字段值。"""
+
+    if is_secret_key(key):
+        return REDACTED
+    return redact_value(value)
 
 
 class JsonFormatter(std_logging.Formatter):
@@ -152,7 +193,8 @@ class JsonFormatter(std_logging.Formatter):
             if key in payload and payload[key] is not None:
                 # 显式 extra 优先于上下文默认值，但不覆盖已经存在的非空上下文。
                 continue
-            payload[key] = redact_value(value)
+            # 字段名本身是敏感键时整体丢弃值，不能只看字段内容。
+            payload[key] = redact_field(key, value)
 
         if record.exc_info:
             payload["exception"] = redact_text(self.formatException(record.exc_info))

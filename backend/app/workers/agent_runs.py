@@ -44,6 +44,7 @@ from app.observability import (
     span,
 )
 from app.observability.health import dependency_probe_loop, stop_metrics_server
+from app.observability.heartbeat import HeartbeatLoop
 from app.observability.metrics import (
     AGENT_APPROVALS_WAITING,
     WORKER_IN_PROGRESS,
@@ -53,7 +54,6 @@ from app.observability.metrics import (
     WORKER_RUNS_COMPLETED,
     WORKER_RUNS_FAILED,
     WORKER_RUNS_RECOVERED,
-    mark_worker_heartbeat,
     record_worker_run_duration,
 )
 from app.services import (
@@ -1002,6 +1002,10 @@ async def serve() -> None:
     # 可观测性初始化：日志/Trace/指标失败都不会阻断 Worker 启动。
     health, metrics_server = setup_worker_observability(engine)
     probe_task = asyncio.create_task(dependency_probe_loop(engine))
+    # 心跳由独立任务维护：执行长任务期间主循环无法回到顶部，
+    # 不能依赖每轮循环里的 beat()。
+    heartbeat = HeartbeatLoop(health)
+    await heartbeat.start()
 
     configure_langsmith_tracing()
     resources = await create_checkpointer()
@@ -1015,8 +1019,6 @@ async def serve() -> None:
     try:
         while True:
             try:
-                health.beat()
-                mark_worker_heartbeat()
                 tick += 1
                 async with AsyncSessionLocal.begin() as db:
                     expired = await agent_run_service.expire_runs(db)
@@ -1061,7 +1063,7 @@ async def serve() -> None:
                 logger.exception("Agent Run Worker database operation failed")
             await asyncio.sleep(POLL_INTERVAL)
     finally:
-        mark_worker_heartbeat(alive=False)
+        await heartbeat.stop()
         probe_task.cancel()
         with suppress(asyncio.CancelledError):
             await probe_task

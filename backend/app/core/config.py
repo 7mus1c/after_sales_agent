@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     # Worker 指标与健康检查的本地监听地址（Prometheus 直接抓取）。
     OBSERVABILITY_WORKER_METRICS_HOST: str = "127.0.0.1"
     OBSERVABILITY_WORKER_METRICS_PORT: int = Field(default=9101, gt=0, lt=65536)
+    # 独立心跳任务的周期（秒）：必须明显小于 WorkerHealth 的 30 秒阈值，
+    # 这样执行长任务时也不会被误判为失活。
+    OBSERVABILITY_WORKER_HEARTBEAT_INTERVAL_SECONDS: float = Field(
+        default=5.0, gt=0, le=300
+    )
     # 依赖健康探测周期（秒）。
     OBSERVABILITY_HEALTH_INTERVAL_SECONDS: int = Field(default=15, ge=5, le=300)
     # 服务名与环境：写入 Resource 与日志字段，不作为高基数 Label。

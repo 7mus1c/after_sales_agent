@@ -19,6 +19,7 @@ import logging
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ import pytest
 from app.core.config import settings
 from app.observability.context import bind_request_context, bind_run_context
 from app.observability.health import WorkerHealth, start_metrics_server, stop_metrics_server
+from app.observability.heartbeat import HeartbeatLoop
 from app.observability.logging_setup import (
     JsonFormatter,
     configure_structured_logging,
@@ -194,6 +196,159 @@ def test_json_logger_keeps_exception_but_redacts_secrets():
     assert "Traceback" in payload["exception"]
     assert "boom" == payload["message"]
     assert "db-secret" not in payload["exception"]
+
+
+def test_json_logger_redacts_secret_extra_keys():
+    payload = json.loads(
+        JsonFormatter().format(
+            _make_record(
+                "request",
+                extra={
+                    "password": "plain-secret",
+                    "api_key": "secret-key",
+                    "authorization": "Bearer secret-token",
+                    "X-Api-Key": "secret-header",
+                    "PASSWORD": "upper-secret",
+                },
+            )
+        )
+    )
+
+    raw = json.dumps(payload, ensure_ascii=False)
+    for secret in (
+        "plain-secret",
+        "secret-key",
+        "secret-token",
+        "secret-header",
+        "upper-secret",
+    ):
+        assert secret not in raw
+    assert payload["password"] == "***"
+    assert payload["api_key"] == "***"
+    assert payload["authorization"] == "***"
+    assert payload["X-Api-Key"] == "***"
+    assert payload["PASSWORD"] == "***"
+
+
+def test_json_logger_redacts_nested_extra_dicts_and_lists():
+    payload = json.loads(
+        JsonFormatter().format(
+            _make_record(
+                "request",
+                extra={
+                    "meta": {
+                        "password": "nested-secret",
+                        "client": {
+                            "client_secret": "client-secret",
+                            "name": "demo-company",
+                        },
+                    },
+                    "items": [
+                        {"api_key": "list-secret"},
+                        {"label": "正常列表字段"},
+                    ],
+                },
+            )
+        )
+    )
+
+    raw = json.dumps(payload, ensure_ascii=False)
+    for secret in ("nested-secret", "client-secret", "list-secret"):
+        assert secret not in raw
+    assert payload["meta"]["password"] == "***"
+    assert payload["meta"]["client"]["client_secret"] == "***"
+    assert payload["meta"]["client"]["name"] == "demo-company"
+    assert payload["items"][0]["api_key"] == "***"
+    assert payload["items"][1]["label"] == "正常列表字段"
+
+
+def test_json_logger_keeps_normal_extra_fields():
+    payload = json.loads(
+        JsonFormatter().format(
+            _make_record(
+                "request",
+                extra={
+                    "order_no": "SO-EVAL-0001",
+                    "duration_ms": 12,
+                    "user_note": "正常业务字段",
+                },
+            )
+        )
+    )
+
+    assert payload["order_no"] == "SO-EVAL-0001"
+    assert payload["duration_ms"] == 12
+    assert payload["user_note"] == "正常业务字段"
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ('{"password": "json-secret"}', "json-secret"),
+        ('{"api_key": "json-key-secret"}', "json-key-secret"),
+        ("{'authorization': 'Bearer py-secret'}", "py-secret"),
+        ("password=kv-secret", "kv-secret"),
+        ("api_key: kv-colon-secret", "kv-colon-secret"),
+    ],
+)
+def test_redact_text_hides_serialized_secret_pairs(raw, secret):
+    redacted = redact_text(raw)
+
+    assert secret not in redacted
+    assert "***" in redacted
+
+
+def test_redact_text_keeps_json_shape_readable():
+    redacted = redact_text('{"password": "json-secret", "order_no": "SO-1"}')
+
+    assert '"password": "***"' in redacted
+    assert '"order_no": "SO-1"' in redacted
+
+
+def test_exception_stack_json_secrets_are_redacted():
+    try:
+        raise ValueError(
+            '下游返回 {"password": "stack-secret", "api_key": "stack-key"}'
+        )
+    except ValueError:
+        exc_info = sys.exc_info()
+
+    payload = json.loads(
+        JsonFormatter().format(_make_record("boom", exc_info=exc_info))
+    )
+
+    assert "Traceback" in payload["exception"]
+    assert "stack-secret" not in payload["exception"]
+    assert "stack-key" not in payload["exception"]
+
+
+def test_otlp_log_handler_uses_same_redacted_formatter():
+    from app.observability.logging_setup import _OtlpJsonLogHandler
+
+    class _StubLogger:
+        def __init__(self) -> None:
+            self.bodies: list[str] = []
+
+        def emit(self, **kwargs) -> None:
+            self.bodies.append(kwargs["body"])
+
+    class _StubProvider:
+        def __init__(self) -> None:
+            self.logger = _StubLogger()
+
+        def get_logger(self, name: str):
+            return self.logger
+
+    provider = _StubProvider()
+    handler = _OtlpJsonLogHandler(provider)
+    assert isinstance(handler.formatter, JsonFormatter)
+
+    handler.emit(_make_record("request", extra={"password": "otlp-secret"}))
+
+    assert provider.logger.bodies, "OTLP 处理器应发送日志"
+    body = provider.logger.bodies[0]
+    assert "otlp-secret" not in body
+    assert json.loads(body)["password"] == "***"
 
 
 def test_configure_structured_logging_installs_json_formatter():
@@ -624,6 +779,96 @@ def test_worker_metrics_and_health_endpoints():
         assert "after_sales_worker_alive" in body
     finally:
         stop_metrics_server(server)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_keeps_worker_alive_during_long_task():
+    """执行时间远超健康阈值的长任务时，心跳任务仍然持续更新。"""
+
+    health = WorkerHealth(max_age_seconds=0.2)
+    loop = HeartbeatLoop(health, interval_seconds=0.02)
+    await loop.start()
+    server = start_metrics_server("127.0.0.1", 0, health)
+    assert server is not None
+    port = server.server_address[1]
+    try:
+        first_heartbeat = health.last_heartbeat
+        # 模拟长任务：总耗时约 0.75 秒，远超 0.2 秒的健康阈值。
+        for _ in range(15):
+            await asyncio.sleep(0.05)
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/healthz", timeout=5
+            ) as response:
+                assert response.status == 200
+            assert REGISTRY.get_sample_value("after_sales_worker_alive") == 1.0
+
+        assert health.is_alive() is True
+        assert health.last_heartbeat > first_heartbeat
+        heartbeat_metric = REGISTRY.get_sample_value(
+            "after_sales_worker_last_heartbeat_timestamp_seconds"
+        )
+        assert heartbeat_metric is not None
+        assert heartbeat_metric >= first_heartbeat
+    finally:
+        await loop.stop()
+        stop_metrics_server(server)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_stops_after_cancel_and_reports_stale():
+    health = WorkerHealth(max_age_seconds=0.1)
+    loop = HeartbeatLoop(health, interval_seconds=0.02)
+    await loop.start()
+    server = start_metrics_server("127.0.0.1", 0, health)
+    assert server is not None
+    port = server.server_address[1]
+    try:
+        await asyncio.sleep(0.15)
+        assert health.is_alive() is True
+
+        await loop.stop()
+        stopped_heartbeat = health.last_heartbeat
+        assert loop.running is False
+        assert REGISTRY.get_sample_value("after_sales_worker_alive") == 0.0
+
+        # 取消后不再有心跳，超过阈值后健康状态变为 stale。
+        await asyncio.sleep(0.2)
+        assert health.last_heartbeat == stopped_heartbeat
+        assert health.is_alive() is False
+        assert health.snapshot()["status"] == "stale"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/healthz", timeout=5
+            )
+        assert excinfo.value.code == 503
+    finally:
+        stop_metrics_server(server)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_task_survives_beat_errors(monkeypatch):
+    """心跳内部异常只记录日志，任务与 Worker 都不退出。"""
+
+    health = WorkerHealth(max_age_seconds=1)
+    original_beat = health.beat
+    calls = {"count": 0}
+
+    def flaky_beat() -> None:
+        calls["count"] += 1
+        if calls["count"] % 2 == 0:
+            raise RuntimeError("metrics backend unavailable")
+        original_beat()
+
+    monkeypatch.setattr(health, "beat", flaky_beat)
+    loop = HeartbeatLoop(health, interval_seconds=0.01)
+    await loop.start()
+    try:
+        await asyncio.sleep(0.12)
+        assert calls["count"] > 3
+        assert loop.running is True
+        assert health.is_alive() is True
+    finally:
+        await loop.stop()
 
 
 # ---------------------------------------------------------------------------
