@@ -155,7 +155,7 @@ jobs:
           docker compose -f docker/compose.production.yml config >/dev/null
           echo "compose config 校验通过"
       - name: Backend image security scan (Trivy)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: after-sales-backend:ci
           format: table
@@ -163,7 +163,7 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
       - name: Frontend image security scan (Trivy)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: after-sales-frontend:ci
           format: table
@@ -191,6 +191,13 @@ jobs:
           echo "后端镜像运行用户 uid=$user"
       - name: No .env / secrets baked into images
         run: |
-          ! docker run --rm --entrypoint ls after-sales-backend:ci /app/.env
-          ! docker run --rm --entrypoint sh after-sales-frontend:ci -c "ls /usr/share/nginx/html | grep -E '\.env$'"
+          set -euo pipefail
+          if docker run --rm --entrypoint ls after-sales-backend:ci /app/.env; then
+            echo "FAIL: 后端镜像包含 .env" >&2
+            exit 1
+          fi
+          if docker run --rm --entrypoint sh after-sales-frontend:ci -c "ls /usr/share/nginx/html | grep -Eq '\.env$'"; then
+            echo "FAIL: 前端镜像包含 .env" >&2
+            exit 1
+          fi
           echo "镜像中不存在 .env / Secret 文件"

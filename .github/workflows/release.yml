@@ -1,28 +1,43 @@
 name: Release (GHCR)
 
-# main 分支 CI 通过后构建并推送镜像到 GHCR。
-# PR 不会触发本工作流（workflow_run 限定 main），PR 无生产发布权限。
+# 两条相互独立的链路：
+#
+# 1) workflow_run：main 分支 CI 成功后自动构建并推送镜像（只发布，不部署）。
+#    PR 不会触发本工作流；CI 失败 / 取消同样不发布。
+# 2) workflow_dispatch：人工指定「已发布的镜像 Tag」，在 production
+#    Environment 审批通过后部署。CI 成功绝不会自动触发生产部署。
+#
+# 注意：publish 与 deploy 的 if 条件互斥且相互独立，deploy 不依赖 publish，
+# 因此 workflow_dispatch 触发的运行不会因为 publish 被跳过而连带跳过部署。
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "已发布的镜像 Tag：12 位或 40 位十六进制 Commit SHA"
+        required: true
+        type: string
 
 permissions:
   contents: read
-  packages: write
-
-env:
-  REGISTRY: ghcr.io
 
 jobs:
+  # ------------------------------------------------------------------
+  # 镜像发布：仅 main 分支 CI 成功后执行
+  # ------------------------------------------------------------------
   publish:
     name: Build and push images
-    # 仅在 CI 成功后发布；失败/取消一律不发布
     if: >
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       # workflow_run 的默认 checkout 是默认分支 HEAD，可能领先于本次验证的提交；
       # 必须显式检出 CI 实际验证过的那个 SHA，保证镜像内容 = 通过测试的代码。
@@ -36,7 +51,7 @@ jobs:
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -45,10 +60,12 @@ jobs:
         run: |
           prefix="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           sha="${{ github.event.workflow_run.head_sha }}"
-          echo "sha=${sha:0:12}" >> "$GITHUB_OUTPUT"
-          echo "full_sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "backend=${prefix}-backend" >> "$GITHUB_OUTPUT"
-          echo "frontend=${prefix}-frontend" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=${sha:0:12}"
+            echo "full_sha=$sha"
+            echo "backend=${prefix}-backend"
+            echo "frontend=${prefix}-frontend"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push backend image
         uses: docker/build-push-action@v6
@@ -72,25 +89,76 @@ jobs:
           echo "backend digest: $(docker buildx imagetools inspect ${{ steps.tags.outputs.backend }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
           echo "frontend digest: $(docker buildx imagetools inspect ${{ steps.tags.outputs.frontend }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
 
+  # ------------------------------------------------------------------
+  # 生产部署：只能由人工 workflow_dispatch 触发
+  # ------------------------------------------------------------------
   deploy:
     name: Manual production deploy (environment gated)
-    needs: [publish]
-    # 手动触发：需要在 GitHub Environment 中真实配置生产服务器与凭据后才可执行。
-    # 没有配置时保持空实现提示，不伪造任何服务器地址或密钥。
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # 保留 Environment 审批保护：未在 production 环境获批不会执行
     environment: production
+    permissions:
+      contents: read
+      packages: read
     steps:
+      # 输入校验：拒绝空值 / 空白 / 非 12 或 40 位小写十六进制 SHA 的 Tag
+      - name: Validate image_tag
+        id: validate
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IMAGE_TAG:-}" ]; then
+            echo "FAIL: image_tag 不能为空" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$IMAGE_TAG" | grep -Eq '^([0-9a-f]{12}|[0-9a-f]{40})$'; then
+            echo "FAIL: image_tag='$IMAGE_TAG' 非法；只接受 12 位或 40 位小写十六进制 Commit SHA" >&2
+            exit 1
+          fi
+          echo "tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "镜像 Tag 校验通过: $IMAGE_TAG"
+
+      # checkout 与部署版本保持一致：检出被部署的那个 Commit
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ steps.validate.outputs.tag }}
+
       - name: Compute image references
         id: tags
         run: |
+          set -euo pipefail
           prefix="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          sha="${{ github.event.workflow_run.head_sha }}"
-          echo "sha=${sha:0:12}" >> "$GITHUB_OUTPUT"
-          echo "backend=${prefix}-backend" >> "$GITHUB_OUTPUT"
-          echo "frontend=${prefix}-frontend" >> "$GITHUB_OUTPUT"
+          tag="${{ steps.validate.outputs.tag }}"
+          {
+            echo "backend=${prefix}-backend"
+            echo "frontend=${prefix}-frontend"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      # 只允许部署已经发布的镜像：未推送过的 Tag 直接终止
+      - name: Login to GHCR (read-only)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Verify both images exist with the same tag
+        run: |
+          set -euo pipefail
+          backend="${{ steps.tags.outputs.backend }}"
+          frontend="${{ steps.tags.outputs.frontend }}"
+          tag="${{ steps.tags.outputs.tag }}"
+          for image in "$backend" "$frontend"; do
+            if ! docker buildx imagetools inspect "$image:$tag" >/dev/null 2>&1; then
+              echo "FAIL: 镜像 $image:$tag 未发布，拒绝部署" >&2
+              exit 1
+            fi
+            echo "已确认镜像存在: $image:$tag"
+          done
+          # 前后端镜像引用由同一个 $tag 拼出，保证部署版本一致
+          echo "前后端镜像统一使用 Tag: $tag"
+
       - name: Deploy to production server
         if: ${{ vars.PRODUCTION_SSH_HOST != '' }}
         uses: appleboy/ssh-action@v1
@@ -99,13 +167,17 @@ jobs:
           username: ${{ vars.PRODUCTION_SSH_USER }}
           key: ${{ secrets.PRODUCTION_SSH_KEY }}
           script: |
+            set -euo pipefail
             cd ${{ vars.PRODUCTION_DEPLOY_DIR }}
             BACKEND_IMAGE=${{ steps.tags.outputs.backend }} \
             FRONTEND_IMAGE=${{ steps.tags.outputs.frontend }} \
-            IMAGE_TAG=${{ steps.tags.outputs.sha }} \
-            ./scripts/deploy.sh deploy "${{ steps.tags.outputs.sha }}"
-      - name: No production server configured
+            IMAGE_TAG=${{ steps.tags.outputs.tag }} \
+            ./scripts/deploy.sh deploy "${{ steps.tags.outputs.tag }}"
+
+      # 缺少生产服务器配置时 fail closed：不执行 SSH，也不伪装部署成功
+      - name: Abort when production server is not configured
         if: ${{ vars.PRODUCTION_SSH_HOST == '' }}
         run: |
-          echo "GitHub Environment 'production' 尚未配置 PRODUCTION_SSH_HOST。"
-          echo "镜像已发布到 GHCR（Tag: ${{ steps.tags.outputs.sha }}），部署动作在真实凭据配置后通过手动触发执行。"
+          echo "FAIL: GitHub Environment 'production' 未配置 PRODUCTION_SSH_HOST，" >&2
+          echo "镜像 ${{ steps.tags.outputs.tag }} 已发布但未部署。" >&2
+          exit 1
