@@ -10,10 +10,13 @@
 
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -1470,11 +1473,18 @@ async def test_trace_records_crash_recovery_attempt(client, test_token):
 async def test_migration_single_head_and_new_schema():
     """迁移：单一 head，model_calls 表与 tool_executions.tool_id 已生效。"""
 
+    # 以迁移脚本的真实 head 为准。写死具体版本号会在后续新增迁移后误报，
+    # 且无法区分「测试库落后」与「测试库超前」两种真实问题。
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    script = ScriptDirectory.from_config(config)
+    heads = script.get_heads()
+    assert len(heads) == 1, f"迁移存在多个 head: {heads}"
+
     async with TestSessionLocal() as db:
         versions = (
             await db.execute(text("SELECT version_num FROM alembic_version"))
         ).scalars().all()
-        assert versions == ["b7d2e4f8a1c3"]
+        assert versions == heads
 
         columns = (
             await db.execute(

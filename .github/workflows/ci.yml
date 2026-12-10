@@ -10,16 +10,17 @@ permissions:
   contents: read
 
 env:
-  # 后端测试数据库：由 services 中的 PostgreSQL + pgvector 提供，与生产隔离
-  TEST_DATABASE_URL: postgresql+asyncpg://ci:ci_password@127.0.0.1:5432/ci_test_db
-  DATABASE_URL: postgresql+asyncpg://ci:ci_password@127.0.0.1:5432/ci_test_db
+  # 后端测试数据库：由 services 中的 PostgreSQL + pgvector 提供，与生产隔离。
+  # 库名必须与 tests/test_api.py 的既有断言一致（after_sales_agent_test）。
+  TEST_DATABASE_URL: postgresql+asyncpg://ci:ci_password@127.0.0.1:5432/after_sales_agent_test
+  DATABASE_URL: postgresql+asyncpg://ci:ci_password@127.0.0.1:5432/after_sales_agent_test
   # 测试不依赖真实模型 API Key：使用占位符即可（测试内部用 Fake Provider）
   DEEPSEEK_API_KEY: ci-placeholder-key
   JWT_SECRET_KEY: ci-placeholder-jwt-secret-key-for-tests-only
   MCP_INTERNAL_TOKEN_SECRET: ci-placeholder-mcp-internal-token-secret-32chars
   ARK_API_KEY: ""
   ARK_EMBEDDING_ENDPOINT_ID: ""
-  AGENT_EVAL_DATABASE_ALLOWLIST: ci_test_db
+  AGENT_EVAL_DATABASE_ALLOWLIST: after_sales_agent_test
 
 jobs:
   # ------------------------------------------------------------------
@@ -34,11 +35,11 @@ jobs:
         env:
           POSTGRES_USER: ci
           POSTGRES_PASSWORD: ci_password
-          POSTGRES_DB: ci_test_db
+          POSTGRES_DB: after_sales_agent_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U ci -d ci_test_db"
+          --health-cmd "pg_isready -U ci -d after_sales_agent_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -56,6 +57,10 @@ jobs:
         run: uv run --frozen ruff check app tests migrations/env.py
       - name: Sync dependencies (frozen)
         run: uv sync --frozen
+      # 先跑 Alembic 迁移：测试库必须与生产一致地由迁移建表，
+      # 否则 alembic_version / 迁移一致性相关用例在空库上必然失败。
+      - name: Apply migrations to test database
+        run: uv run alembic upgrade head
       - name: Init test database (pgvector extension + schema)
         run: uv run python tests/init_test_db.py
       - name: Run full test suite
