@@ -64,7 +64,17 @@ jobs:
       - name: Init test database (pgvector extension + schema)
         run: uv run python tests/init_test_db.py
       - name: Run full test suite
-        run: uv run pytest -q
+        run: |
+          set +e
+          uv run pytest -q --tb=line 2>&1 | tee /tmp/pytest.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # 失败用例以 annotation 形式回传，方便在无日志访问权限时定位
+            grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
+          exit "$status"
 
   # ------------------------------------------------------------------
   # 数据库迁移：全新空库完整升级 + 已有数据库升级（独立验证）
@@ -167,6 +177,18 @@ jobs:
           exit-code: "1"
           severity: CRITICAL
           ignore-unfixed: true
+          output: trivy-backend.txt
+
+      - name: Report backend scan result
+        if: always()
+        run: |
+          if [ -s trivy-backend.txt ]; then
+            grep -E "CRITICAL|Total:|FATAL|failed to" trivy-backend.txt | head -6 | while IFS= read -r line; do
+              echo "::error::trivy: ${line}"
+            done
+          else
+            echo "::notice::Trivy 未生成报告文件（可能扫描前失败）"
+          fi
       - name: Frontend image security scan (Trivy)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
