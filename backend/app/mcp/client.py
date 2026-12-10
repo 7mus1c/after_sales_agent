@@ -143,6 +143,24 @@ def _http_status(exc: BaseException) -> int | None:
     return None
 
 
+def _find_exception(
+    exc: BaseException, types: tuple[type[BaseException], ...]
+) -> BaseException | None:
+    """在 ExceptionGroup 中递归查找指定类型的底层异常。
+
+    传输层异常（连接失败、读超时）同样会被 anyio 的 TaskGroup 包装成
+    ExceptionGroup；不展开就会把「服务不可达」误判为协议异常。
+    """
+
+    if isinstance(exc, types):
+        return exc
+    for sub_exception in getattr(exc, "exceptions", ()) or ():
+        found = _find_exception(sub_exception, types)
+        if found is not None:
+            return found
+    return None
+
+
 async def _fetch_once(
     *,
     order_id: UUID,
@@ -264,6 +282,20 @@ async def call_get_order_logistics(
             if status in (502, 503, 504):
                 # 网关/代理无法到达 MCP Server，属于服务不可用。
                 last_error = MCPUnavailable("MCP Server 暂时不可用")
+                if index == max_attempts - 1:
+                    raise last_error from exc
+                await asyncio.sleep(0.2 * (index + 1))
+                continue
+            # 连接失败/超时在 CI 上会以 ExceptionGroup 形式出现，
+            # 必须展开后按「服务不可用/超时」处理，不能报成协议异常。
+            if _find_exception(exc, (httpx.ConnectError,)) is not None:
+                last_error = MCPUnavailable("无法连接 MCP Server")
+                if index == max_attempts - 1:
+                    raise last_error from exc
+                await asyncio.sleep(0.2 * (index + 1))
+                continue
+            if _find_exception(exc, (httpx.TimeoutException,)) is not None:
+                last_error = MCPTimeout("MCP HTTP 请求超时")
                 if index == max_attempts - 1:
                     raise last_error from exc
                 await asyncio.sleep(0.2 * (index + 1))

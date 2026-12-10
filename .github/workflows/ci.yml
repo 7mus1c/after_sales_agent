@@ -66,136 +66,16 @@ jobs:
       - name: Run full test suite
         run: |
           set +e
-          uv run pytest -q --tb=long 2>&1 | tee /tmp/pytest.log
+          uv run pytest -q --tb=short 2>&1 | tee /tmp/pytest.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            # 失败细节以 annotation 回传，便于在无 job 日志读取权限时定位
-            grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -4 | while IFS= read -r line; do
+            # 失败用例与日志尾部以 annotation 回传，便于快速定位
+            grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
-            # 完整异常链压成单条多行 annotation（GitHub 每步最多保留 10 条）
-            block=$(grep -A120 "Exception Group Traceback" /tmp/pytest.log | head -130 \
-              | sed 's/%/%25/g' | awk 'BEGIN{ORS=""} {print $0 "%0A"}')
-            if [ -n "$block" ]; then
-              echo "::error::${block}"
-            else
-              tail -40 /tmp/pytest.log | sed 's/%/%25/g' | awk '{print "::error::tail: " $0}'
-            fi
+            tail -20 /tmp/pytest.log | awk '{print "::error::trace: " $0}'
           fi
           exit "$status"
-
-      - name: MCP auth probe (diagnostic)
-        if: failure()
-        run: |
-          set +e
-          export MCP_INTERNAL_TOKEN_SECRET="integration-mcp-secret-$(python3 -c 'print("z"*32)')"
-          export DATABASE_URL="$TEST_DATABASE_URL"
-          export MCP_LOGISTICS_PORT=18099
-          uv run python -m app.mcp > /tmp/mcp_server.log 2>&1 &
-          srv=$!
-          for _ in $(seq 1 60); do
-            curl -sf http://127.0.0.1:18099/health >/dev/null && break
-            sleep 0.5
-          done
-          IDS=$(uv run python - <<'PY'
-          import asyncio
-          import uuid
-
-          from sqlalchemy import select
-
-          from app.core.security import hash_password
-          from app.db.session import AsyncSessionLocal
-          from app.models.permission import Permission
-          from app.models.role import Role
-          from app.models.role_permission import RolePermission
-          from app.models.tenant import Tenant
-          from app.models.user import User
-          from app.models.user_role import UserRole
-
-
-          async def main():
-              async with AsyncSessionLocal() as db:
-                  perm = await db.scalar(
-                      select(Permission).where(Permission.code == "order:read")
-                  )
-                  if perm is None:
-                      perm = Permission(name="订单读取", code="order:read")
-                      db.add(perm)
-                      await db.flush()
-                  tenant = Tenant(name="probe", code=f"probe-{uuid.uuid4().hex[:10]}")
-                  db.add(tenant)
-                  await db.flush()
-                  role = Role(
-                      tenant_id=tenant.id,
-                      name="probe",
-                      code=f"probe-{uuid.uuid4().hex[:6]}",
-                  )
-                  db.add(role)
-                  await db.flush()
-                  db.add(RolePermission(role_id=role.id, permission_id=perm.id))
-                  user = User(
-                      tenant_id=tenant.id,
-                      username=f"probe_{uuid.uuid4().hex[:8]}",
-                      email=f"probe_{uuid.uuid4().hex[:8]}@example.com",
-                      password=hash_password("TestPassword123"),
-                      is_active=True,
-                  )
-                  db.add(user)
-                  await db.flush()
-                  db.add(
-                      UserRole(
-                          tenant_id=tenant.id, user_id=user.id, role_id=role.id
-                      )
-                  )
-                  await db.commit()
-                  print(f"{user.id} {tenant.id}")
-
-
-          asyncio.run(main())
-          PY
-          )
-          echo "::error::probe ids=${IDS:-<none>}"
-          TOKEN=$(IDS="$IDS" uv run python - <<'PY'
-          import os
-          from uuid import UUID, uuid4
-
-          from app.mcp.tokens import issue_internal_token
-
-          parts = os.environ.get("IDS", "").split()
-          if len(parts) == 2:
-              print(issue_internal_token(
-                  user_id=UUID(parts[0]), tenant_id=UUID(parts[1]),
-                  run_id=uuid4(), attempt=0,
-              ))
-          PY
-          )
-          CODE=$(curl -s -o /tmp/mcp_resp.txt -w '%{http_code}' -X POST \
-            http://127.0.0.1:18099/mcp \
-            -H "Authorization: Bearer ${TOKEN}" \
-            -H 'Content-Type: application/json' \
-            -H 'Accept: application/json, text/event-stream' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}')
-          echo "::error::probe http=${CODE}"
-          head -c 300 /tmp/mcp_resp.txt | sed 's/%/%25/g' | awk '{print "::error::probe resp: " $0}'
-          tail -3 /tmp/mcp_server.log | sed 's/%/%25/g' | awk '{print "::error::probe srv: " $0}'
-          kill "$srv" 2>/dev/null
-          exit 0
-
-      - name: MCP single-test rerun (diagnostic)
-        if: failure()
-        run: |
-          set +e
-          uv run pytest tests/test_chapter18_mcp_integration.py::test_mcp_server_process_end_to_end \
-            -q --tb=long > /tmp/single.log 2>&1
-          code=$?
-          echo "::error::single exit=${code}"
-          block=$(sed -n '/=========================== FAILURES ===========================/,/short test summary/p' /tmp/single.log \
-            | grep -vE '^\s*$' | head -70 | sed 's/%/%25/g' | awk 'BEGIN{ORS=""} {print $0 "%0A"}')
-          if [ -n "$block" ]; then
-            echo "::error::${block}"
-          fi
-          tail -8 /tmp/single.log | sed 's/%/%25/g' | awk '{print "::error::single: " $0}'
-          exit 0
   # ------------------------------------------------------------------
   # 数据库迁移：全新空库完整升级 + 已有数据库升级（独立验证）
   # ------------------------------------------------------------------

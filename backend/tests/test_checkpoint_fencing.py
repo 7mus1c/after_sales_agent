@@ -207,8 +207,18 @@ async def test_old_worker_cannot_overwrite_checkpoint_after_takeover(
     )
     try:
         await asyncio.wait_for(blocked.wait(), timeout=10)
-        snapshot = await graph_a.aget_state(_config(run))
-        assert snapshot.next == ("agent",)
+        # Checkpoint 写入与模型阻塞是并发发生的：较慢的 runner 上读取可能
+        # 早于写入完成，这里做有界轮询而不是单次断言，避免时序假失败。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while True:
+            snapshot = await graph_a.aget_state(_config(run))
+            if snapshot.next == ("agent",):
+                break
+            assert loop.time() < deadline, (
+                f"Checkpoint 未在超时前写入: {snapshot.next}"
+            )
+            await asyncio.sleep(0.05)
 
         # 模拟超时接管：execution_token 递增，Run 进入 recovering。
         await _expire(run_id)
