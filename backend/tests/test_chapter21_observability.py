@@ -305,6 +305,75 @@ def test_redact_text_keeps_json_shape_readable():
     assert '"order_no": "SO-1"' in redacted
 
 
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ('{"user_password": "json-user-secret"}', "json-user-secret"),
+        ('{"my-api-key": "json-dash-secret"}', "json-dash-secret"),
+        ("{'service_access_token': 'py-token-secret'}", "py-token-secret"),
+        (
+            "app_database_url=postgresql://app:app-db-secret@db:5432/app",
+            "app-db-secret",
+        ),
+        ("my-api-key: kv-dash-secret", "kv-dash-secret"),
+        ('{"authorization": "Bearer prefix-bearer-secret"}', "prefix-bearer-secret"),
+        ("client_secret=plain-client-secret", "plain-client-secret"),
+    ],
+)
+def test_redact_text_handles_prefixed_secret_keys(raw, secret):
+    redacted = redact_text(raw)
+
+    assert secret not in redacted
+    assert "***" in redacted
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "order_no=SO-EVAL-0001",
+        '{"order_no": "SO-EVAL-0001"}',
+        "order_no: SO-EVAL-0001",
+        "token_count=12",
+        '{"cache": {"order_no": "SO-EVAL-0002"}}',
+    ],
+)
+def test_redact_text_does_not_touch_normal_fields(raw):
+    assert redact_text(raw) == raw
+
+
+def test_exception_stack_prefixed_secret_keys_are_redacted():
+    try:
+        raise ValueError(
+            '上游返回 {"user_password": "stack-user-secret", '
+            '"service_access_token": "stack-token-secret"}'
+        )
+    except ValueError:
+        exc_info = sys.exc_info()
+
+    payload = json.loads(
+        JsonFormatter().format(_make_record("boom", exc_info=exc_info))
+    )
+
+    assert "Traceback" in payload["exception"]
+    assert "stack-user-secret" not in payload["exception"]
+    assert "stack-token-secret" not in payload["exception"]
+
+
+def test_json_logger_redacts_prefixed_secret_keys_in_message():
+    payload = json.loads(
+        JsonFormatter().format(
+            _make_record(
+                'payload {"user_password": "msg-user-secret", '
+                '"my-api-key": "msg-dash-secret"}'
+            )
+        )
+    )
+
+    raw = json.dumps(payload, ensure_ascii=False)
+    assert "msg-user-secret" not in raw
+    assert "msg-dash-secret" not in raw
+
+
 def test_exception_stack_json_secrets_are_redacted():
     try:
         raise ValueError(

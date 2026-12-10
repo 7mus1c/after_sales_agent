@@ -29,17 +29,22 @@ _SECRET_FIELD_PATTERN = (
     r"|database[-_]url|db[-_]password)"
 )
 
-# 字段名判定：直接命中，或带常见前缀（user_password / my-api-key 等）。
-_SECRET_KEY_RE = re.compile(
-    rf"(?i)^(?:[a-z0-9]+[-_])*(?:{_SECRET_FIELD_PATTERN})$"
+# 敏感键主体：允许常见前缀（user_password / my-api-key / service_access_token
+# / app_database_url 等），前缀必须以 `_` 或 `-` 分隔。
+# 结构化字段判断与文本脱敏共用这一份规则，避免两条路径不一致。
+_SECRET_KEY_BODY = (
+    r"(?:[a-z0-9]+[-_])*(?:" + _SECRET_FIELD_PATTERN + r")"
 )
+
+# 字段名判定：整串命中敏感键主体。
+_SECRET_KEY_RE = re.compile(rf"(?i)^{_SECRET_KEY_BODY}$")
 
 # 文本中的“键: 值”与“键=值”；键允许被引号包裹（JSON / Python 字典），
 # 值允许被引号包裹，从而覆盖 {"password": "xxx"} 这类序列化形式。
 _KEY_VALUE_RE = re.compile(
-    r"(?i)(?P<prefix>[\"']?\b(?:"
-    + _SECRET_FIELD_PATTERN
-    + r")\b[\"']?)(?P<sep>\s*[:=]\s*)"
+    r"(?i)(?P<prefix>[\"']?\b"
+    + _SECRET_KEY_BODY
+    + r"\b[\"']?)(?P<sep>\s*[:=]\s*)"
     + r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;}\]"']+)"""
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
