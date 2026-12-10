@@ -2,8 +2,9 @@ name: Release (GHCR)
 
 # 两条相互独立的链路：
 #
-# 1) workflow_run：main 分支 CI 成功后自动构建并推送镜像（只发布，不部署）。
-#    PR 不会触发本工作流；CI 失败 / 取消同样不发布。
+# 1) workflow_run：仅「当前仓库 main 分支的 push CI 成功」才自动构建并推送镜像
+#    （只发布，不部署）。PR（包括来自 fork 的 PR）、fork 仓库自身分支、
+#    其他分支、其他事件类型、CI 失败/取消都不会发布。
 # 2) workflow_dispatch：人工指定「已发布的镜像 Tag」，在 production
 #    Environment 审批通过后部署。CI 成功绝不会自动触发生产部署。
 #
@@ -17,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "已发布的镜像 Tag：12 位或 40 位十六进制 Commit SHA"
+        description: "已发布的镜像 Tag：12 位小写十六进制 Commit SHA"
         required: true
         type: string
 
@@ -32,8 +33,11 @@ jobs:
     name: Build and push images
     if: >
       github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_branch == 'main'
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_repository.id == github.repository_id
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,7 +106,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      # 输入校验：拒绝空值 / 空白 / 非 12 或 40 位小写十六进制 SHA 的 Tag
+      # 输入校验：拒绝空值 / 空白 / 非 12 位小写十六进制 SHA 的 Tag
       - name: Validate image_tag
         id: validate
         env:
@@ -113,8 +117,8 @@ jobs:
             echo "FAIL: image_tag 不能为空" >&2
             exit 1
           fi
-          if ! printf '%s' "$IMAGE_TAG" | grep -Eq '^([0-9a-f]{12}|[0-9a-f]{40})$'; then
-            echo "FAIL: image_tag='$IMAGE_TAG' 非法；只接受 12 位或 40 位小写十六进制 Commit SHA" >&2
+          if ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[0-9a-f]{12}$'; then
+            echo "FAIL: image_tag='$IMAGE_TAG' 非法；只接受 12 位小写十六进制 Commit SHA" >&2
             exit 1
           fi
           echo "tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
