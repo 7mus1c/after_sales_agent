@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str
     # DeepSeek 模型
     DEEPSEEK_MODEL: str = "deepseek-flash"
+    # 模型提供方：默认接入真实 DeepSeek。
+    # 仅 E2E / 预发环境可显式切换为 fake（确定性输出，不发起外部请求）；
+    # 默认值必须是 deepseek，绝不能因为缺少配置而静默降级成测试模型。
+    AGENT_MODEL_PROVIDER: str = "deepseek"
 
     AGENT_RUN_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
 
@@ -153,6 +157,10 @@ class Settings(BaseSettings):
     # 绝不静默回退到 Fake Provider。
     ARK_API_KEY: str | None = None
     ARK_EMBEDDING_ENDPOINT_ID: str | None = None
+    # Embedding 提供方：默认 ark。仅 E2E / 预发环境可显式切换为 fake，
+    # 使用确定性向量（维度仍与 ARK_EMBEDDING_DIMENSION 一致），
+    # 保证 pgvector 检索链路真实执行但不依赖外部配额。
+    EMBEDDING_PROVIDER: str = "ark"
     # Ark 多模态 Embedding 服务地址与模型标识。
     ARK_EMBEDDING_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
     ARK_EMBEDDING_MODEL: str = "doubao-embedding-vision-250615"

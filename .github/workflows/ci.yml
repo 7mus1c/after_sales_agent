@@ -244,3 +244,42 @@ jobs:
             exit 1
           fi
           echo "镜像中不存在 .env / Secret 文件"
+
+  # ------------------------------------------------------------------
+  # 浏览器 E2E：真实前端生产构建 + API + Worker + PostgreSQL + Playwright
+  # 模型使用确定性 Fake Provider，但业务链路全部是真实实现。
+  # ------------------------------------------------------------------
+  e2e:
+    name: Browser E2E (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install uv
+        run: pipx install uv
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Run isolated stack + browser E2E
+        env:
+          E2E_PASSWORD: e2e-ci-password
+        run: ./scripts/e2e.sh run
+      - name: Upload Playwright diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-diagnostics
+          path: |
+            artifacts/
+            .e2e/*.log
+          retention-days: 14

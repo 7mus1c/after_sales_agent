@@ -14,9 +14,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-COMPOSE="docker compose -f docker/compose.production.yml --env-file .env.production"
-ENV_FILE=".env.production"
-DEPLOY_DIR=".production"
+COMPOSE_FILE="${COMPOSE_FILE:-docker/compose.production.yml}"
+ENV_FILE="${DEPLOY_ENV_FILE:-.env.production}"
+DEPLOY_DIR="${DEPLOY_DIR:-.production}"
+COMPOSE="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE"
 BACKUP_DIR="$DEPLOY_DIR/backups"
 VERSION_FILE="$DEPLOY_DIR/deployed-version"
 HEALTH_TIMEOUT=180

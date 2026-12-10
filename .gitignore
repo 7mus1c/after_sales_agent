@@ -29,6 +29,12 @@ Thumbs.db
 
 # 本地开发运行产物（PID、日志），不进入仓库
 .dev/
+# 浏览器 E2E 运行产物与合成账号（本地生成，禁止入库）
+.e2e/
+artifacts/
+frontend/e2e/.seed.json
+# 测试环境（staging）本地部署产物：数据库备份、版本记录
+.staging/
 # 生产部署运行产物（数据库备份、部署版本记录），不进入仓库
 .production/
 # RAG 评测报告（本地敏感产物，含答案原文，禁止入库）

@@ -289,6 +289,18 @@ def get_embedding_provider() -> EmbeddingProvider:
 
     global _provider
     if _provider is None:
+        # 只有显式配置 fake 时才使用确定性向量（E2E / 预发）；
+        # 其他任何取值都必须走 Ark，缺少凭据时由 Ark Provider 显式报错。
+        if settings.EMBEDDING_PROVIDER == "fake":
+            _provider = FakeEmbeddingProvider(
+                dimension=settings.ARK_EMBEDDING_DIMENSION
+            )
+            return _provider
+        if settings.EMBEDDING_PROVIDER != "ark":
+            raise EmbeddingConfigurationError(
+                "EMBEDDING_PROVIDER 只支持 ark / fake，"
+                f"当前为 {settings.EMBEDDING_PROVIDER!r}"
+            )
         _provider = ArkEmbeddingProvider(
             api_key=settings.ARK_API_KEY or "",
             endpoint_id=settings.ARK_EMBEDDING_ENDPOINT_ID or "",

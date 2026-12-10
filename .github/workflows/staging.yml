@@ -1,0 +1,234 @@
+name: Staging Deploy
+
+# main 分支 CI 成功 → 部署 staging → 健康检查 → 浏览器 E2E → 诊断产物。
+#
+# 安全边界：
+# - 只接受「当前仓库 main 分支 push 的 CI 成功」，PR / fork / 其他分支一律跳过；
+# - 只使用 GitHub Environment `staging` 的 Variables / Secrets，与 production 完全隔离；
+# - 镜像 Tag 与 CI 验证的 Commit SHA 一致（12 位不可变 Tag）；
+# - 缺少任何 staging 配置时 fail closed，不执行 SSH，也不伪装部署成功；
+# - 浏览器 E2E 失败会让本工作流失败，镜像发布成功本身不代表 staging 验收成功。
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    name: Deploy staging + verify browser flow
+    if: >
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_repository.id == github.repository_id
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Validate deployed SHA
+        id: version
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$DEPLOY_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "FAIL: 上游 CI 的 head_sha 非法：'$DEPLOY_SHA'" >&2
+            exit 1
+          fi
+          registry="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "tag=${DEPLOY_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "sha=$DEPLOY_SHA" >> "$GITHUB_OUTPUT"
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+          echo "部署版本：${DEPLOY_SHA:0:12}（$DEPLOY_SHA）"
+
+      # fail closed：没有 staging 服务器配置就直接失败，不跳过、不伪装成功
+      - name: Require staging configuration
+        env:
+          SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
+          SSH_USER: ${{ vars.STAGING_SSH_USER }}
+          DEPLOY_DIR: ${{ vars.STAGING_DEPLOY_DIR }}
+          BASE_URL: ${{ vars.STAGING_BASE_URL }}
+          SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          DB_PASSWORD: ${{ secrets.STAGING_DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.STAGING_JWT_SECRET_KEY }}
+          MCP_SECRET: ${{ secrets.STAGING_MCP_INTERNAL_TOKEN_SECRET }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for pair in \
+            "vars.STAGING_SSH_HOST=${SSH_HOST}" \
+            "vars.STAGING_SSH_USER=${SSH_USER}" \
+            "vars.STAGING_DEPLOY_DIR=${DEPLOY_DIR}" \
+            "vars.STAGING_BASE_URL=${BASE_URL}" \
+            "secrets.STAGING_SSH_KEY=${SSH_KEY}" \
+            "secrets.STAGING_DB_PASSWORD=${DB_PASSWORD}" \
+            "secrets.STAGING_JWT_SECRET_KEY=${JWT_SECRET}" \
+            "secrets.STAGING_MCP_INTERNAL_TOKEN_SECRET=${MCP_SECRET}"; do
+            name="${pair%%=*}"
+            value="${pair#*=}"
+            if [ -z "$value" ]; then
+              echo "FAIL: 缺少 staging 配置 $name" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "FAIL: staging 环境未配置完整，拒绝部署（未执行任何 SSH）。" >&2
+            exit 1
+          fi
+
+      - name: Login to GHCR (read-only)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Verify release images exist for the CI commit
+        run: |
+          set -euo pipefail
+          prefix="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          tag="${{ steps.version.outputs.tag }}"
+          for image in "${prefix}-backend" "${prefix}-frontend"; do
+            if ! docker buildx imagetools inspect "$image:$tag" >/dev/null 2>&1; then
+              echo "FAIL: 镜像 $image:$tag 未发布，拒绝部署 staging。" >&2
+              exit 1
+            fi
+            echo "已确认镜像存在：$image:$tag"
+          done
+
+      - name: Deploy to staging over SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          DEPLOY_SHA: ${{ steps.version.outputs.sha }}
+          IMAGE_TAG: ${{ steps.version.outputs.tag }}
+          REGISTRY: ${{ steps.version.outputs.registry }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_DIR: ${{ vars.STAGING_DEPLOY_DIR }}
+          STAGING_DB_PASSWORD: ${{ secrets.STAGING_DB_PASSWORD }}
+          STAGING_JWT_SECRET_KEY: ${{ secrets.STAGING_JWT_SECRET_KEY }}
+          STAGING_DEEPSEEK_API_KEY: ${{ secrets.STAGING_DEEPSEEK_API_KEY }}
+          STAGING_ARK_API_KEY: ${{ secrets.STAGING_ARK_API_KEY }}
+          STAGING_ARK_EMBEDDING_ENDPOINT_ID: ${{ secrets.STAGING_ARK_EMBEDDING_ENDPOINT_ID }}
+          STAGING_MCP_INTERNAL_TOKEN_SECRET: ${{ secrets.STAGING_MCP_INTERNAL_TOKEN_SECRET }}
+          NGINX_HTTP_PORT: ${{ vars.STAGING_NGINX_HTTP_PORT }}
+          POSTGRES_DB: ${{ vars.STAGING_POSTGRES_DB }}
+          POSTGRES_USER: ${{ vars.STAGING_POSTGRES_USER }}
+        with:
+          host: ${{ vars.STAGING_SSH_HOST }}
+          username: ${{ vars.STAGING_SSH_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          envs: DEPLOY_SHA,IMAGE_TAG,REGISTRY,GHCR_USER,GHCR_TOKEN,DEPLOY_DIR,STAGING_DB_PASSWORD,STAGING_JWT_SECRET_KEY,STAGING_DEEPSEEK_API_KEY,STAGING_ARK_API_KEY,STAGING_ARK_EMBEDDING_ENDPOINT_ID,STAGING_MCP_INTERNAL_TOKEN_SECRET,NGINX_HTTP_PORT,POSTGRES_DB,POSTGRES_USER
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_DIR"
+            # 部署脚本必须与被部署的 Commit 一致
+            git fetch --prune origin main
+            git checkout --force "$DEPLOY_SHA"
+
+            for var in STAGING_DB_PASSWORD STAGING_JWT_SECRET_KEY \
+                       STAGING_DEEPSEEK_API_KEY STAGING_ARK_API_KEY \
+                       STAGING_ARK_EMBEDDING_ENDPOINT_ID \
+                       STAGING_MCP_INTERNAL_TOKEN_SECRET; do
+              [ -n "${!var:-}" ] || { echo "FAIL: 缺少 $var" >&2; exit 1; }
+            done
+
+            umask 077
+            cat > .env.staging <<EOF
+            BACKEND_IMAGE=${REGISTRY}-backend
+            BACKEND_IMAGE_TAG=${IMAGE_TAG}
+            FRONTEND_IMAGE=${REGISTRY}-frontend
+            FRONTEND_IMAGE_TAG=${IMAGE_TAG}
+            POSTGRES_DB=${POSTGRES_DB:-after_sales_agent_staging}
+            POSTGRES_USER=${POSTGRES_USER:-staging}
+            POSTGRES_PASSWORD=${STAGING_DB_PASSWORD}
+            JWT_SECRET_KEY=${STAGING_JWT_SECRET_KEY}
+            DEEPSEEK_API_KEY=${STAGING_DEEPSEEK_API_KEY}
+            ARK_API_KEY=${STAGING_ARK_API_KEY}
+            ARK_EMBEDDING_ENDPOINT_ID=${STAGING_ARK_EMBEDDING_ENDPOINT_ID}
+            MCP_INTERNAL_TOKEN_SECRET=${STAGING_MCP_INTERNAL_TOKEN_SECRET}
+            NGINX_HTTP_PORT=${NGINX_HTTP_PORT:-8080}
+            AGENT_MODEL_PROVIDER=fake
+            EMBEDDING_PROVIDER=fake
+            OBSERVABILITY_ENVIRONMENT=staging
+            EOF
+
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            DEPLOY_ENV_FILE=.env.staging DEPLOY_DIR=.staging \
+              NGINX_HTTP_PORT="${NGINX_HTTP_PORT:-8080}" \
+              ./scripts/deploy.sh deploy "$IMAGE_TAG"
+
+      - name: Health check staging endpoints
+        env:
+          BASE_URL: ${{ vars.STAGING_BASE_URL }}
+        run: |
+          set -euo pipefail
+          for path in "/" "/health/live" "/health/ready"; do
+            ok=0
+            for _ in $(seq 1 36); do
+              if curl -fsS "${BASE_URL}${path}" -o /dev/null; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "FAIL: staging 健康检查失败：${BASE_URL}${path}" >&2
+              exit 1
+            fi
+            echo "健康检查通过：${BASE_URL}${path}"
+          done
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.version.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Playwright dependencies
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Browser E2E against staging
+        working-directory: frontend
+        env:
+          E2E_BASE_URL: ${{ vars.STAGING_BASE_URL }}
+          E2E_TENANT_CODE: ${{ vars.STAGING_E2E_TENANT_CODE }}
+          E2E_CUSTOMER_USERNAME: ${{ vars.STAGING_E2E_CUSTOMER_USERNAME }}
+          E2E_SUPERVISOR_USERNAME: ${{ vars.STAGING_E2E_SUPERVISOR_USERNAME }}
+          E2E_AGENT_USERNAME: ${{ vars.STAGING_E2E_AGENT_USERNAME }}
+          E2E_OTHER_USERNAME: ${{ vars.STAGING_E2E_OTHER_USERNAME }}
+          E2E_OTHER_TENANT_CODE: ${{ vars.STAGING_E2E_OTHER_TENANT_CODE }}
+          E2E_ORDER_ID: ${{ vars.STAGING_E2E_ORDER_ID }}
+          E2E_PASSWORD: ${{ secrets.STAGING_E2E_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in E2E_TENANT_CODE E2E_CUSTOMER_USERNAME \
+                     E2E_SUPERVISOR_USERNAME E2E_OTHER_USERNAME \
+                     E2E_OTHER_TENANT_CODE E2E_PASSWORD; do
+            [ -n "${!var:-}" ] || { echo "FAIL: 缺少 staging E2E 配置 $var" >&2; exit 1; }
+          done
+          npm run test:e2e
+
+      - name: Upload staging E2E diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-playwright-diagnostics
+          path: artifacts/
+          retention-days: 14

@@ -28,6 +28,10 @@ x-backend-environment: &backend-environment
   DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY 未设置}
   ARK_API_KEY: ${ARK_API_KEY:?ARK_API_KEY 未设置}
   ARK_EMBEDDING_ENDPOINT_ID: ${ARK_EMBEDDING_ENDPOINT_ID:?ARK_EMBEDDING_ENDPOINT_ID 未设置}
+  # 模型 / Embedding 提供方：默认必须使用真实服务；
+  # 仅测试环境（staging E2E）显式设置为 fake。
+  AGENT_MODEL_PROVIDER: ${AGENT_MODEL_PROVIDER:-deepseek}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-ark}
   # MCP 服务间令牌：独立密钥，不得复用 JWT_SECRET_KEY
   MCP_INTERNAL_TOKEN_SECRET: ${MCP_INTERNAL_TOKEN_SECRET:?MCP_INTERNAL_TOKEN_SECRET 未设置}
   MCP_LOGISTICS_URL: http://mcp-logistics-server:8100/mcp
