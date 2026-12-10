@@ -66,14 +66,17 @@ jobs:
       - name: Run full test suite
         run: |
           set +e
-          uv run pytest -q --tb=line 2>&1 | tee /tmp/pytest.log
+          uv run pytest -q --tb=short 2>&1 | tee /tmp/pytest.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            # 失败用例以 annotation 形式回传，方便在无日志访问权限时定位
-            grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -8 | while IFS= read -r line; do
+            # 失败细节以 annotation 回传，便于在无 job 日志读取权限时定位
+            grep -E "^(FAILED|ERROR)" /tmp/pytest.log | head -4 | while IFS= read -r line; do
               echo "::error::${line}"
             done
-            tail -12 /tmp/pytest.log | while IFS= read -r line; do
+            grep -nE "error_type|Unauthorized|ExceptionGroup|McpError|HTTPStatusError|too many clients|OperationalError" /tmp/pytest.log | head -8 | while IFS= read -r line; do
+              echo "::error::detail: ${line}"
+            done
+            tail -20 /tmp/pytest.log | while IFS= read -r line; do
               echo "::error::trace: ${line}"
             done
           fi
@@ -203,6 +206,18 @@ jobs:
           exit-code: "1"
           severity: CRITICAL
           ignore-unfixed: true
+          output: trivy-frontend.txt
+
+      - name: Report frontend scan result
+        if: always()
+        run: |
+          if [ -s trivy-frontend.txt ]; then
+            grep -E "CRITICAL|Total:|FATAL|failed to|Error" trivy-frontend.txt | head -6 | while IFS= read -r line; do
+              echo "::error::trivy-frontend: ${line}"
+            done
+          else
+            echo "::notice::Trivy 未生成前端报告文件（可能扫描前失败）"
+          fi
 
   # ------------------------------------------------------------------
   # 镜像运行用户与 Secret 泄漏检查
