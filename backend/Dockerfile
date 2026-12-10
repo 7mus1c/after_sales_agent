@@ -21,6 +21,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./
+# 全新生产库的一次性引导脚本（权限目录 / 租户 / 管理员）
+COPY bootstrap.py ./
 COPY README.md ./
 RUN uv sync --frozen --no-dev
 
@@ -46,6 +48,7 @@ COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/app ./app
 COPY --from=builder /app/migrations ./migrations
 COPY --from=builder /app/alembic.ini ./alembic.ini
+COPY --from=builder /app/bootstrap.py ./bootstrap.py
 
 # RAG 原始文件目录：生产 Compose 挂载持久化 Volume 到这里
 RUN mkdir -p /app/storage/knowledge && chown -R appuser:appuser /app/storage

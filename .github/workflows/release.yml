@@ -14,8 +14,6 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  BACKEND_IMAGE: ghcr.io/${{ github.repository }}-backend
-  FRONTEND_IMAGE: ghcr.io/${{ github.repository }}-frontend
 
 jobs:
   publish:
@@ -26,7 +24,11 @@ jobs:
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     steps:
+      # workflow_run 的默认 checkout 是默认分支 HEAD，可能领先于本次验证的提交；
+      # 必须显式检出 CI 实际验证过的那个 SHA，保证镜像内容 = 通过测试的代码。
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -41,30 +43,34 @@ jobs:
       - name: Compute immutable tags
         id: tags
         run: |
-          echo "sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          prefix="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          sha="${{ github.event.workflow_run.head_sha }}"
+          echo "sha=${sha:0:12}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "backend=${prefix}-backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=${prefix}-frontend" >> "$GITHUB_OUTPUT"
 
       - name: Build and push backend image
         uses: docker/build-push-action@v6
         with:
           context: ./backend
           push: true
-          tags: |
-            ${{ env.BACKEND_IMAGE }}:${{ steps.tags.outputs.sha }}
-          # 保留镜像 Digest，供部署端按 Digest 精确拉取
-          outputs: type=image,push=true,annotation_index.org.opencontainers.image.revision=${{ github.sha }}
+          # 只推送不可变 Tag（Commit SHA），不推 latest
+          tags: ${{ steps.tags.outputs.backend }}:${{ steps.tags.outputs.sha }}
+          labels: org.opencontainers.image.revision=${{ steps.tags.outputs.full_sha }}
 
       - name: Build and push frontend image
         uses: docker/build-push-action@v6
         with:
           context: ./frontend
           push: true
-          tags: |
-            ${{ env.FRONTEND_IMAGE }}:${{ steps.tags.outputs.sha }}
+          tags: ${{ steps.tags.outputs.frontend }}:${{ steps.tags.outputs.sha }}
+          labels: org.opencontainers.image.revision=${{ steps.tags.outputs.full_sha }}
 
       - name: Record image digests
         run: |
-          echo "backend digest: $(docker buildx imagetools inspect ${{ env.BACKEND_IMAGE }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
-          echo "frontend digest: $(docker buildx imagetools inspect ${{ env.FRONTEND_IMAGE }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
+          echo "backend digest: $(docker buildx imagetools inspect ${{ steps.tags.outputs.backend }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
+          echo "frontend digest: $(docker buildx imagetools inspect ${{ steps.tags.outputs.frontend }}:${{ steps.tags.outputs.sha }} --format '{{json .Manifest.Digest}}')"
 
   deploy:
     name: Manual production deploy (environment gated)
@@ -75,6 +81,16 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Compute image references
+        id: tags
+        run: |
+          prefix="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          sha="${{ github.event.workflow_run.head_sha }}"
+          echo "sha=${sha:0:12}" >> "$GITHUB_OUTPUT"
+          echo "backend=${prefix}-backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=${prefix}-frontend" >> "$GITHUB_OUTPUT"
       - name: Deploy to production server
         if: ${{ vars.PRODUCTION_SSH_HOST != '' }}
         uses: appleboy/ssh-action@v1
@@ -84,12 +100,12 @@ jobs:
           key: ${{ secrets.PRODUCTION_SSH_KEY }}
           script: |
             cd ${{ vars.PRODUCTION_DEPLOY_DIR }}
-            BACKEND_IMAGE=${{ env.BACKEND_IMAGE }} \
-            FRONTEND_IMAGE=${{ env.FRONTEND_IMAGE }} \
-            IMAGE_TAG=${{ github.sha }} \
-            ./scripts/deploy.sh deploy "${{ github.sha }}"
+            BACKEND_IMAGE=${{ steps.tags.outputs.backend }} \
+            FRONTEND_IMAGE=${{ steps.tags.outputs.frontend }} \
+            IMAGE_TAG=${{ steps.tags.outputs.sha }} \
+            ./scripts/deploy.sh deploy "${{ steps.tags.outputs.sha }}"
       - name: No production server configured
         if: ${{ vars.PRODUCTION_SSH_HOST == '' }}
         run: |
           echo "GitHub Environment 'production' 尚未配置 PRODUCTION_SSH_HOST。"
-          echo "镜像已发布到 GHCR（Tag: ${GITHUB_SHA::12}），部署动作在真实凭据配置后通过手动触发执行。"
+          echo "镜像已发布到 GHCR（Tag: ${{ steps.tags.outputs.sha }}），部署动作在真实凭据配置后通过手动触发执行。"

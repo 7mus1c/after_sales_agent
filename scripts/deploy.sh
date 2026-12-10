@@ -133,6 +133,10 @@ cmd_deploy() {
   check_secret_strength JWT_SECRET_KEY 32
   check_secret_strength MCP_INTERNAL_TOKEN_SECRET 32
 
+  # 命令行 Tag 优先于 .env.production：所有 compose 调用都必须使用同一版本
+  export BACKEND_IMAGE_TAG="$tag"
+  export FRONTEND_IMAGE_TAG="$tag"
+
   log "发布版本: ${tag}（API 与 Worker 使用 ${BACKEND_IMAGE}:${tag}）"
 
   # 1. 启动基础设施（幂等；首次部署也需要 postgres 在线才能备份与迁移）
@@ -143,10 +147,9 @@ cmd_deploy() {
   # 2. 备份数据库（发布前强制）
   backup_db
 
-  # 2. 拉取指定版本镜像（显式 Tag，绝不使用 latest 兜底）
+  # 3. 拉取指定版本镜像（显式 Tag，绝不使用 latest 兜底）
   log "拉取镜像..."
-  compose pull --ignore-pull-failures api || true
-  compose pull --ignore-pull-failures frontend || true
+  compose pull --ignore-pull-failures api frontend || true
   docker image inspect "$BACKEND_IMAGE:$tag" >/dev/null 2>&1 \
     || fail "镜像 $BACKEND_IMAGE:$tag 不存在，请确认已发布。"
   docker image inspect "$FRONTEND_IMAGE:$tag" >/dev/null 2>&1 \
@@ -180,12 +183,12 @@ cmd_rollback() {
 
   backup_db
 
-  compose up -d --no-build --force-recreate api agent-run-worker knowledge-worker outbox-worker after-sales-worker mcp-logistics-server frontend nginx \
-    || fail "回滚失败"
-  # 覆盖镜像 Tag 指定旧版本
-  BACKEND_IMAGE="$BACKEND_IMAGE" BACKEND_IMAGE_TAG="$tag" \
-    FRONTEND_IMAGE="$FRONTEND_IMAGE" FRONTEND_IMAGE_TAG="$tag" \
-    $COMPOSE up -d --no-build --force-recreate api agent-run-worker knowledge-worker outbox-worker after-sales-worker mcp-logistics-server frontend nginx \
+  # 回滚同样必须显式指定目标 Tag，避免回滚到 .env.production 里的当前版本
+  export BACKEND_IMAGE_TAG="$tag"
+  export FRONTEND_IMAGE_TAG="$tag"
+  compose up -d --no-build --force-recreate \
+    api agent-run-worker knowledge-worker outbox-worker after-sales-worker \
+    mcp-logistics-server frontend nginx \
     || fail "回滚失败"
   wait_healthy
   smoke_test

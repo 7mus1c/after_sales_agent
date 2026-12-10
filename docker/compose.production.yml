@@ -166,7 +166,10 @@ services:
     image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
     restart: unless-stopped
     command: ["python", "-m", "app.workers.knowledge_ingestion"]
-    environment: *backend-environment
+    environment:
+      <<: *backend-environment
+      # 每个 Worker 单独一个健康/指标端口（同一容器内互不冲突，健康检查按端口区分）
+      OBSERVABILITY_WORKER_METRICS_PORT: "9102"
     volumes:
       # 摄取 Worker 读取原始文件：与 API 共享同一持久化 Volume
       - knowledge_storage:/app/storage/knowledge
@@ -193,7 +196,9 @@ services:
     image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
     restart: unless-stopped
     command: ["python", "-m", "app.workers.outbox"]
-    environment: *backend-environment
+    environment:
+      <<: *backend-environment
+      OBSERVABILITY_WORKER_METRICS_PORT: "9103"
     healthcheck:
       <<: *python-healthcheck
       test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9103/healthz', timeout=5).status == 200 else 1)"]
@@ -217,7 +222,9 @@ services:
     image: ${BACKEND_IMAGE:?BACKEND_IMAGE 未设置}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG 未设置}
     restart: unless-stopped
     command: ["python", "-m", "app.workers.after_sales"]
-    environment: *backend-environment
+    environment:
+      <<: *backend-environment
+      OBSERVABILITY_WORKER_METRICS_PORT: "9104"
     healthcheck:
       <<: *python-healthcheck
       test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9104/healthz', timeout=5).status == 200 else 1)"]
@@ -290,8 +297,11 @@ services:
     volumes:
       - ./nginx/production.conf:/etc/nginx/nginx.conf:ro
     healthcheck:
-      # 验证前端代理与 API 代理均可用（/health/live 经 nginx 转发到 API）
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/", "&&", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health/live"]
+      # 验证前端代理与 API 代理均可用（/health/live 经 nginx 转发到 API）。
+      # 必须用 CMD-SHELL：CMD 形式不会解析 &&，wget 会把 && 当成 URL。
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1/ && wget -q -O /dev/null http://127.0.0.1/health/live
       interval: 15s
       timeout: 5s
       retries: 5
